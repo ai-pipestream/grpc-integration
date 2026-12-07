@@ -1,0 +1,503 @@
+syntax = "proto3";
+
+package ai.pipestream.integration.v1;
+
+import "ai/pipestream/integration/v1/connector.proto";
+import "ai/pipestream/integration/v1/entity.proto";
+import "ai/pipestream/integration/v1/hook.proto";
+import "ai/pipestream/integration/v1/sink.proto";
+import "ai/pipestream/integration/v1/transform.proto";
+import "google/protobuf/any.proto";
+import "google/protobuf/descriptor.proto";
+import "google/protobuf/field_mask.proto";
+import "google/protobuf/timestamp.proto";
+
+option java_multiple_files = true;
+option java_package = "ai.pipestream.integration.v1";
+
+// ============================================================================
+// CATALOG - what the core knows about: connectors, hooks, sinks, transforms
+// and connections.
+//
+// Replaces ai.pipestream.sync.v1.ConnectionService. ConnectionKind (enum) and
+// the per-source fields on Connection are gone: a connection names its
+// connector by string id and carries the connector's typed settings and a
+// separate write-only typed secrets message. Secrets are never returned.
+//
+// Schema fingerprints: on RegisterConnector the core fingerprints the
+// descriptor set and checks a refresh for compatibility against the stored
+// one (FAILED_PRECONDITION / SCHEMA_INCOMPATIBLE unless allow_breaking). Every
+// descriptor set ever registered (connectors, hooks, sinks, transforms) is
+// retained by fingerprint in the schema registry and readable with
+// GetSchema, so a ledger row or revision recorded under an older set still
+// decodes after a breaking refresh. Every transform version is retained the
+// same way, keyed by Transform.fingerprint. The reference core backs this
+// with protomolt's content-addressed descriptor exchange; any store that
+// keeps fingerprints immutable conforms. The core compiles against its own
+// copy of this package; a producer's set is only used to resolve that
+// producer's types.
+//
+// Ids: connector_id, hook_id, transform_id and sink_id share one namespace
+// and must not contain ':'; registering an id already used by another kind
+// of producer is ALREADY_EXISTS.
+//
+// List rpcs that can grow paginate per AIP-158 (page_size, page_token,
+// next_page_token). Connector and sink registrations are bounded by
+// operator action and are not paginated.
+// ============================================================================
+
+// Whether the last probe left the connection usable.
+enum ConnectionStatus {
+  // Zero value; never probed.
+  CONNECTION_STATUS_UNSPECIFIED = 0;
+  // Last probe succeeded.
+  CONNECTION_STATUS_READY = 1;
+  // Last probe failed; see last_error.
+  CONNECTION_STATUS_ERROR = 2;
+}
+
+// A registered connector: where it runs plus its cached descriptor.
+message ConnectorRegistration {
+  // gRPC target of the ConnectorService ("dns:///confluence:9095").
+  string endpoint = 1;
+  // Descriptor fetched from Describe when registered or last refreshed.
+  ConnectorDescriptor connector = 2;
+  // Fingerprint of connector.types, core-computed.
+  string schema_fingerprint = 3;
+  // When Describe was last read.
+  google.protobuf.Timestamp described_at = 4;
+}
+
+// A registered sink: where it runs plus its cached descriptor.
+message SinkRegistration {
+  // gRPC target of the SinkService.
+  string endpoint = 1;
+  // Descriptor fetched from DescribeSink.
+  SinkDescriptor sink = 2;
+  // Fingerprint of sink.types, core-computed.
+  string schema_fingerprint = 3;
+  // When Describe was last read.
+  google.protobuf.Timestamp described_at = 4;
+}
+
+// One upstream site the platform can read.
+message Connection {
+  // Stable id; EntityRef.connection_id. No ':'.
+  string connection_id = 1;
+  // Connector this connection belongs to (ConnectorDescriptor.connector_id).
+  string connector_id = 2;
+  // Human name.
+  string display_name = 3;
+  // Connector-owned settings (ConnectorDescriptor.settings_type). Returned
+  // on reads.
+  google.protobuf.Any settings = 4;
+  // Connector-owned secrets (ConnectorDescriptor.secrets_type). Write-only:
+  // accepted on Create and Update, always cleared on reads.
+  google.protobuf.Any secrets = 5;
+  // Field names of secrets_type that hold a stored value, so a UI can show
+  // "token set" without the value.
+  repeated string stored_secrets = 6;
+  // Last probe result.
+  ConnectionStatus status = 7;
+  // Failure detail when status is ERROR. Never contains secrets.
+  string last_error = 8;
+  // When the row was created.
+  google.protobuf.Timestamp created_at = 9;
+  // When the row was last written (probes included).
+  google.protobuf.Timestamp updated_at = 10;
+  // When the last probe ran; unset if never.
+  google.protobuf.Timestamp last_tested_at = 11;
+}
+
+// The core's registry.
+service CatalogService {
+  // Register a connector endpoint. The core calls Describe, fingerprints and
+  // registers its types, and registers its declared hooks. A connector_id
+  // already bound to another endpoint is ALREADY_EXISTS unless `replace`.
+  rpc RegisterConnector(RegisterConnectorRequest) returns (RegisterConnectorResponse);
+
+  // Remove a connector and its declared hooks. Connections and ledger rows
+  // stay.
+  rpc UnregisterConnector(UnregisterConnectorRequest) returns (UnregisterConnectorResponse);
+
+  // Every registered connector with its descriptor (kinds included).
+  rpc ListConnectors(ListConnectorsRequest) returns (ListConnectorsResponse);
+
+  // A retained descriptor set by schema fingerprint, for decoding history.
+  rpc GetSchema(GetSchemaRequest) returns (GetSchemaResponse);
+
+  // Register a hook exposed by any HookService endpoint.
+  rpc RegisterHook(RegisterHookRequest) returns (RegisterHookResponse);
+
+  // Remove a hook registration.
+  rpc UnregisterHook(UnregisterHookRequest) returns (UnregisterHookResponse);
+
+  // Registered hooks, optionally filtered.
+  rpc ListHooks(ListHooksRequest) returns (ListHooksResponse);
+
+  // Register a sink endpoint. Same replace rule as connectors.
+  rpc RegisterSink(RegisterSinkRequest) returns (RegisterSinkResponse);
+
+  // Remove a sink and its bindings.
+  rpc UnregisterSink(UnregisterSinkRequest) returns (UnregisterSinkResponse);
+
+  // Every registered sink.
+  rpc ListSinks(ListSinksRequest) returns (ListSinksResponse);
+
+  // Create or replace a sink binding. Settings and secrets are validated
+  // against the sink's types; secrets are stored and cleared from the
+  // response, and kept when a later Put sends them empty. The first put
+  // fixes resolve_access and start_position (see SinkBinding.backfill); a
+  // later put keeps both. Before the first put of a binding with
+  // resolve_access takes its start_position, the stale access of the rows
+  // of its connection (of every connection, for a default binding) is
+  // refreshed (LedgerWriteService.RefreshAccess), so those refreshes are
+  // not delivered to it as if they were new.
+  rpc PutSinkBinding(PutSinkBindingRequest) returns (PutSinkBindingResponse);
+
+  // Bindings, optionally for one connection. Secrets are cleared.
+  rpc ListSinkBindings(ListSinkBindingsRequest) returns (ListSinkBindingsResponse);
+
+  // Remove a binding.
+  rpc DeleteSinkBinding(DeleteSinkBindingRequest) returns (DeleteSinkBindingResponse);
+
+  // Create or replace a transform; the catalog assigns version and
+  // fingerprint after compiling it against registered types.
+  rpc PutTransform(PutTransformRequest) returns (PutTransformResponse);
+
+  // One transform, current version.
+  rpc GetTransform(GetTransformRequest) returns (GetTransformResponse);
+
+  // Transforms, optionally for one source type.
+  rpc ListTransforms(ListTransformsRequest) returns (ListTransformsResponse);
+
+  // Remove a transform. Derived entities it produced stay in the ledger.
+  rpc DeleteTransform(DeleteTransformRequest) returns (DeleteTransformResponse);
+
+  // Create a connection. Settings and secrets are validated against the
+  // connector's types; secrets are stored and cleared from the response.
+  rpc CreateConnection(CreateConnectionRequest) returns (CreateConnectionResponse);
+
+  // One connection, secrets cleared.
+  rpc GetConnection(GetConnectionRequest) returns (GetConnectionResponse);
+
+  // Connections, secrets cleared.
+  rpc ListConnections(ListConnectionsRequest) returns (ListConnectionsResponse);
+
+  // Patch a connection by field mask; secrets sent are stored, secrets not
+  // sent are kept, secrets named in clear_secrets are removed.
+  rpc UpdateConnection(UpdateConnectionRequest) returns (UpdateConnectionResponse);
+
+  // Delete a connection. Ledger rows keep the id so history stays readable.
+  rpc DeleteConnection(DeleteConnectionRequest) returns (DeleteConnectionResponse);
+}
+
+// Request to register a connector endpoint.
+message RegisterConnectorRequest {
+  // Where the ConnectorService listens.
+  string endpoint = 1;
+  // Allow rebinding a connector_id that is already registered to another
+  // endpoint. Without it such a request is ALREADY_EXISTS / CONNECTOR_EXISTS.
+  bool replace = 2;
+  // Accept a descriptor set that is not compatible with the stored one.
+  // Without it an incompatible refresh is FAILED_PRECONDITION /
+  // SCHEMA_INCOMPATIBLE.
+  bool allow_breaking = 3;
+}
+
+// The registration after Describe succeeded.
+message RegisterConnectorResponse {
+  // The stored registration, descriptor included.
+  ConnectorRegistration registration = 1;
+}
+
+// Request to remove a connector.
+message UnregisterConnectorRequest {
+  // The connector to remove.
+  string connector_id = 1;
+}
+
+// Confirmation of removal.
+message UnregisterConnectorResponse {
+  // The id removed.
+  string connector_id = 1;
+}
+
+// Request to list connectors. No filters today.
+message ListConnectorsRequest {}
+
+// Registered connectors.
+message ListConnectorsResponse {
+  // Every registration, in connector_id order.
+  repeated ConnectorRegistration connectors = 1;
+}
+
+// Request to read a retained descriptor set.
+message GetSchemaRequest {
+  // The schema_fingerprint recorded on a registration, entity or asset.
+  string schema_fingerprint = 1;
+}
+
+// The retained descriptor set.
+message GetSchemaResponse {
+  // The set exactly as it was registered.
+  google.protobuf.FileDescriptorSet types = 1;
+}
+
+// Request to register a hook.
+message RegisterHookRequest {
+  // The registration to store. hook_id and endpoint are required here.
+  HookRegistration hook = 1;
+  // Allow replacing an existing hook_id.
+  bool replace = 2;
+}
+
+// The stored registration.
+message RegisterHookResponse {
+  // The stored hook.
+  HookRegistration hook = 1;
+}
+
+// Request to remove a hook.
+message UnregisterHookRequest {
+  // The hook to remove.
+  string hook_id = 1;
+}
+
+// Confirmation of removal.
+message UnregisterHookResponse {
+  // The id removed.
+  string hook_id = 1;
+}
+
+// Filters for ListHooks. Empty filters match every hook.
+message ListHooksRequest {
+  // Connector filter; empty = every connector.
+  string connector_id = 1;
+  // Action filter; UNSPECIFIED = every action.
+  Action action = 2;
+  // Page size; 0 = server default.
+  int32 page_size = 3;
+  // Token from the previous page; empty = first page.
+  string page_token = 4;
+}
+
+// Matching hooks in run order.
+message ListHooksResponse {
+  // The hooks, ordered by action, phase, order, hook_id.
+  repeated HookRegistration hooks = 1;
+  // Token for the next page; empty when this is the last.
+  string next_page_token = 2;
+}
+
+// Request to register a sink endpoint.
+message RegisterSinkRequest {
+  // Where the SinkService listens.
+  string endpoint = 1;
+  // Allow rebinding an existing sink_id to a new endpoint.
+  bool replace = 2;
+}
+
+// The registration after Describe succeeded.
+message RegisterSinkResponse {
+  // The stored registration.
+  SinkRegistration registration = 1;
+}
+
+// Request to remove a sink.
+message UnregisterSinkRequest {
+  // The sink to remove.
+  string sink_id = 1;
+}
+
+// Confirmation of removal.
+message UnregisterSinkResponse {
+  // The id removed.
+  string sink_id = 1;
+}
+
+// Request to list sinks. No filters today.
+message ListSinksRequest {}
+
+// Registered sinks.
+message ListSinksResponse {
+  // Every registration, in sink_id order.
+  repeated SinkRegistration sinks = 1;
+}
+
+// Request to create or replace a binding.
+message PutSinkBindingRequest {
+  // The binding; binding_id may be empty on create (the core fills it).
+  // Secrets fields set in binding.secrets replace stored values; fields
+  // not set keep them.
+  SinkBinding binding = 1;
+  // Field names of the sink's secrets_type whose stored value is removed.
+  repeated string clear_secrets = 2;
+}
+
+// The stored binding, secrets cleared.
+message PutSinkBindingResponse {
+  // The stored binding.
+  SinkBinding binding = 1;
+}
+
+// Filters for ListSinkBindings.
+message ListSinkBindingsRequest {
+  // Connection filter; empty = every binding including defaults.
+  string connection_id = 1;
+  // Page size; 0 = server default.
+  int32 page_size = 2;
+  // Token from the previous page; empty = first page.
+  string page_token = 3;
+}
+
+// Matching bindings.
+message ListSinkBindingsResponse {
+  // The bindings.
+  repeated SinkBinding bindings = 1;
+  // Token for the next page; empty when this is the last.
+  string next_page_token = 2;
+}
+
+// Request to remove a binding.
+message DeleteSinkBindingRequest {
+  // The binding to remove.
+  string binding_id = 1;
+}
+
+// Confirmation of removal.
+message DeleteSinkBindingResponse {
+  // The id removed.
+  string binding_id = 1;
+}
+
+// Request to store a transform.
+message PutTransformRequest {
+  // The transform. version, fingerprint and updated_at are ignored on input.
+  Transform transform = 1;
+}
+
+// The stored transform with catalog-assigned fields.
+message PutTransformResponse {
+  // The stored transform.
+  Transform transform = 1;
+}
+
+// Request to read a transform.
+message GetTransformRequest {
+  // The transform.
+  string transform_id = 1;
+  // A retained version's fingerprint (for example a Lineage.producer_version);
+  // empty = the current version. Retained versions stay readable after the
+  // transform is changed or deleted.
+  string fingerprint = 2;
+}
+
+// The requested transform.
+message GetTransformResponse {
+  // The stored transform.
+  Transform transform = 1;
+}
+
+// Filters for ListTransforms.
+message ListTransformsRequest {
+  // Source payload type filter; empty = every transform.
+  string source_type = 1;
+  // Page size; 0 = server default.
+  int32 page_size = 2;
+  // Token from the previous page; empty = first page.
+  string page_token = 3;
+}
+
+// Matching transforms.
+message ListTransformsResponse {
+  // The transforms, in transform_id order.
+  repeated Transform transforms = 1;
+  // Token for the next page; empty when this is the last.
+  string next_page_token = 2;
+}
+
+// Request to remove a transform.
+message DeleteTransformRequest {
+  // The transform to remove.
+  string transform_id = 1;
+}
+
+// Confirmation of removal.
+message DeleteTransformResponse {
+  // The id removed.
+  string transform_id = 1;
+}
+
+// Request to create a connection.
+message CreateConnectionRequest {
+  // The row to store. connection_id may be empty (the core fills it).
+  Connection connection = 1;
+}
+
+// The stored row, secrets cleared.
+message CreateConnectionResponse {
+  // The stored row.
+  Connection connection = 1;
+}
+
+// Request to read one connection.
+message GetConnectionRequest {
+  // The id to read.
+  string connection_id = 1;
+}
+
+// The requested row, secrets cleared.
+message GetConnectionResponse {
+  // The stored row.
+  Connection connection = 1;
+}
+
+// Filters for ListConnections.
+message ListConnectionsRequest {
+  // Connector filter; empty = every connector.
+  string connector_id = 1;
+  // Page size; 0 = server default.
+  int32 page_size = 2;
+  // Token from the previous page; empty = first page.
+  string page_token = 3;
+}
+
+// Matching rows, secrets cleared.
+message ListConnectionsResponse {
+  // The rows, in connection_id order.
+  repeated Connection connections = 1;
+  // Token for the next page; empty when this is the last.
+  string next_page_token = 2;
+}
+
+// Request to patch one connection.
+message UpdateConnectionRequest {
+  // The row carrying new values; connection_id is required.
+  Connection connection = 1;
+  // Paths to update. Top-level Connection paths ("display_name") and paths
+  // into the settings message ("settings.base_url") are allowed; "secrets"
+  // paths are not (secrets are merged: every field set in connection.secrets
+  // replaces the stored value).
+  google.protobuf.FieldMask update_mask = 2;
+  // Field names of secrets_type whose stored value is removed.
+  repeated string clear_secrets = 3;
+}
+
+// The stored row after the patch, secrets cleared.
+message UpdateConnectionResponse {
+  // The stored row.
+  Connection connection = 1;
+}
+
+// Request to delete one connection.
+message DeleteConnectionRequest {
+  // The id to delete.
+  string connection_id = 1;
+}
+
+// Confirmation of deletion.
+message DeleteConnectionResponse {
+  // The id removed.
+  string connection_id = 1;
+}

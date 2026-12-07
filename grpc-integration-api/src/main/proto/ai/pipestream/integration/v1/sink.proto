@@ -1,0 +1,243 @@
+syntax = "proto3";
+
+package ai.pipestream.integration.v1;
+
+import "ai/pipestream/integration/v1/entity.proto";
+import "google/protobuf/any.proto";
+import "google/protobuf/descriptor.proto";
+import "google/rpc/status.proto";
+
+option java_multiple_files = true;
+option java_package = "ai.pipestream.integration.v1";
+
+// ============================================================================
+// SINKS - where recorded changes go.
+//
+// A sink is a gRPC endpoint (SinkService) the core calls with Changes it has
+// recorded (connector and derived). It replaces today's output SPI
+// (filesystem / S3 / OKF / Kafka) and the per-connection ConnectionOutput and
+// process RuntimeSettings: each becomes a sink with typed settings and
+// write-only typed secrets, bound to a connection or as the default through
+// CatalogService.PutSinkBinding.
+//
+// Delivery semantics:
+// - What a binding has still to receive is read from the ledger, not from
+//   the outcome of one call. A row is due for a binding while its
+//   row_version (its change_position, for a binding without
+//   resolve_access) is greater than the binding's start_position and than
+//   both the row version the binding last acknowledged and the one that
+//   last failed for good (Asset.deliveries); the binding's kinds apply as
+//   well. A DELETED row is due only when the binding acknowledged an
+//   earlier version of it. This is ledger.proto UndeliveredFilter. The
+//   ledger gives a row a new row_version on every write: a new revision,
+//   a change of access, a delete, a row that lives again, an access
+//   refresh; all but the refresh also move change_position. A replay, a
+//   late observation and a partial envelope of a known revision are not
+//   writes. So a core that stops between recording a change and
+//   delivering it delivers it after it starts again.
+// - A delivery carries the row as recorded, at its current row_version
+//   (Change.row_version), payload included. Row versions in between that
+//   the binding never received are not sent one by one. The payload comes
+//   from the core's payload store; when it is not there, the core fetches
+//   the entity again, records what it reads (a NOT_FOUND as a delete) and
+//   delivers that.
+// - A derived row follows its sources: it is held for a binding while a
+//   row it derives from is due for that binding.
+// - An access_only change is delivered like any other, to every binding,
+//   whether it was seen on a full or a partial envelope: the entity is the
+//   recorded envelope with the new access. An access refresh (a control
+//   changed, the entity did not) is due only for bindings with
+//   resolve_access.
+// - At-least-once. Per binding and asset_id, deliveries go in row_version
+//   order across runs: a later one is held until the earlier one is acked
+//   or has failed for good. The idempotency key is (asset_id,
+//   Change.row_version), so a DELETE is never deduplicated against the
+//   UPSERT of the same revision, a content that returns to an earlier
+//   revision is delivered, and a permission that is granted again after
+//   being revoked is delivered.
+// - Access control travels as data: entities of ACCESS_CONTROL, PRINCIPAL
+//   and MEMBERSHIP kinds are delivered like any other, and a content
+//   entity names the ones that guard it in Entity.access. The platform
+//   pushes no ACL of its own. A sink that stores security per document
+//   binds with resolve_access: every delivery then carries the guarding
+//   entities with their payloads (DeliverRequest.access_controls), also
+//   those of a derived entity's ancestors, and a new revision or a delete
+//   of one of them is delivered again as an access_only change of every
+//   entity it guards. Sinks bound without it do not receive those. Such a
+//   sink maps the records into its own security model with a stored
+//   Mapping and denies access where AclCompleteness is not COMPLETE.
+// - The core retries UNAVAILABLE and RESOURCE_EXHAUSTED with backoff
+//   (honouring RetryInfo). Any other status is recorded for the binding
+//   (SinkDelivery.failed_row_version, Asset.status FAILED) and the row is
+//   not sent to that binding again until it is due at a larger position.
+// - Content bytes are never inlined on delivery; a sink that needs them calls
+//   EntityService.ReadContent with the claim check.
+//
+// The protomolt sink saves through the parts-based DocumentService. Its
+// operation_id is the fixed-length lowercase SHA-256 hex (64 chars, within
+// protomolt's 200-char limit) of "{binding_id}\n{asset_id}\n{row_version}";
+// run_id is not part of it, so a retried delivery replays the recorded
+// outcome. It binds with resolve_access and maps the delivered
+// access-control records into repo.v1 DocumentSecurity through a stored
+// Mapping. It sets ExpectedRevision from `base` (none when base is
+// unset), translates Lineage.derived_from through `sources` into
+// SaveDocumentRequest.derived_from, and returns the Accession, which the
+// core records for the binding (SinkDelivery.accession).
+// ============================================================================
+
+// A sink's self-description.
+message SinkDescriptor {
+  // Stable sink id ("filesystem", "s3", "kafka", "protomolt"). No ':'.
+  string sink_id = 1;
+  // Human name.
+  string display_name = 2;
+  // Sink build version, informational.
+  string version = 3;
+  // Fully-qualified type of the binding settings message (bucket, prefix,
+  // topic, account). Non-secret.
+  string settings_type = 4;
+  // Fully-qualified type of the binding secrets message (access keys, SASL
+  // credentials, API keys). The catalog stores it write-only. Empty = none.
+  string secrets_type = 5;
+  // Descriptor set holding settings_type, secrets_type and imports.
+  google.protobuf.FileDescriptorSet types = 6;
+}
+
+// The protomolt document the sink saved: NodeAddress plus revision, in the
+// shape of repo.v2 SourceRevision.
+message DocumentAccession {
+  // Document id.
+  string doc_id = 1;
+  // Datasource id for intake rows.
+  string graph_address_id = 2;
+  // Owning account.
+  string account_id = 3;
+  // Owning graph.
+  string graph_id = 4;
+  // Committed revision.
+  int64 revision = 5;
+}
+
+// One source revision and the accession it was saved under, so a document
+// sink can translate lineage.
+message SourceAccession {
+  // The source entity revision.
+  EntityRevision revision = 1;
+  // Its accession, when a document sink recorded one.
+  DocumentAccession accession = 2;
+}
+
+// Implemented by every sink.
+service SinkService {
+  // Report the sink id and its settings and secrets types.
+  rpc DescribeSink(DescribeSinkRequest) returns (DescribeSinkResponse);
+
+  // Deliver changes. Each request is answered exactly once, in any order,
+  // by a response with the same delivery_id.
+  rpc Deliver(stream DeliverRequest) returns (stream DeliverResponse);
+}
+
+// Request to describe the sink. No fields today.
+message DescribeSinkRequest {}
+
+// The sink's self-description.
+message DescribeSinkResponse {
+  // The descriptor.
+  SinkDescriptor sink = 1;
+}
+
+// One change to deliver.
+message DeliverRequest {
+  // Unique within the stream.
+  string delivery_id = 1;
+  // The binding this delivery runs under.
+  string binding_id = 2;
+  // Resolved binding settings (SinkDescriptor.settings_type).
+  google.protobuf.Any settings = 3;
+  // Resolved binding secrets (SinkDescriptor.secrets_type). Only ever sent
+  // to the sink itself.
+  google.protobuf.Any secrets = 4;
+  // Run the change belongs to.
+  string run_id = 5;
+  // The change. Content is by reference only.
+  Change change = 6;
+  // Accession of the last delivery of this asset the binding acknowledged
+  // (SinkDelivery.accession), whatever kind of change it was, so a
+  // document sink can set ExpectedRevision. Unset = the binding has not
+  // saved this asset before (expect none).
+  DocumentAccession base = 7;
+  // Accessions this binding recorded for the change's lineage sources, for
+  // document sinks. An accession is set only when the binding's last
+  // acknowledged delivery of the source was of that revision
+  // (SinkDelivery.revision_id); otherwise the entry carries the revision
+  // alone.
+  repeated SourceAccession sources = 8;
+  // Bindings with resolve_access: every entity named in change.entity
+  // .access.controls and in the controls of each access.all_of entry, once
+  // each, at its recorded revision, payload included. A control that was
+  // never recorded cannot be resolved: it is left out, and the delivered
+  // completeness of the access (or of the all_of entry) that names it is
+  // UNAVAILABLE.
+  repeated Entity access_controls = 9;
+  // Bindings with resolve_access: the named controls whose rows are
+  // DELETED. They grant nothing and do not change the completeness. Where
+  // the connector's kinds require every control to grant, a deleted one
+  // denies.
+  repeated EntityRef deleted_access_controls = 10;
+}
+
+// Successful delivery.
+message DeliveryAck {
+  // Where a document sink saved it; unset for other sinks.
+  DocumentAccession accession = 1;
+  // Sink-specific receipt (object key, Kafka offset) for logs.
+  string receipt = 2;
+}
+
+// Answer to one delivery.
+message DeliverResponse {
+  // The request's delivery_id.
+  string delivery_id = 1;
+  // Exactly one of an ack or an error.
+  oneof outcome {
+    // Delivered.
+    DeliveryAck ack = 2;
+    // Failed; UNAVAILABLE and RESOURCE_EXHAUSTED are retried by the core.
+    google.rpc.Status error = 3;
+  }
+}
+
+// A sink bound to one connection or as the default.
+message SinkBinding {
+  // Unique id of the binding. No ':'.
+  string binding_id = 1;
+  // The registered sink.
+  string sink_id = 2;
+  // Connection the binding applies to; empty = default for every connection
+  // without a binding of this sink.
+  string connection_id = 3;
+  // Kinds delivered; empty = every kind.
+  repeated string kinds = 4;
+  // Settings for the sink (SinkDescriptor.settings_type). Returned on reads.
+  google.protobuf.Any settings = 5;
+  // Secrets for the sink (SinkDescriptor.secrets_type). Write-only: accepted
+  // on PutSinkBinding, always cleared on reads.
+  google.protobuf.Any secrets = 6;
+  // Field names of secrets_type that hold a stored value.
+  repeated string stored_secrets = 7;
+  // True: deliveries carry the resolved access-control entities, and a new
+  // revision or a delete of an access-control entity is delivered again as
+  // access_only changes of the entities it guards. False (default): the
+  // sink receives access-control entities as ordinary changes only and
+  // joins them itself. Fixed on the first put; a binding that needs the
+  // other value is a new binding.
+  bool resolve_access = 8;
+  // Set on the first put only. True: rows recorded before the binding
+  // existed are delivered too. False (default): only rows written after it.
+  bool backfill = 9;
+  // Core-set, output only: the ledger position the binding receives rows
+  // after. A position taken when it was first put (LedgerWriteService
+  // .TakePosition, after the access refresh of a resolve_access binding),
+  // or 0 with backfill.
+  int64 start_position = 10;
+}

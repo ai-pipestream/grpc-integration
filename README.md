@@ -27,6 +27,7 @@ Group `ai.pipestream.integration`, version `0.1.0-SNAPSHOT`.
 | Module | Port | What it is |
 |---|---|---|
 | `grpc-sync-api` | | Ledger and connection catalog proto contract (`ai.pipestream.sync.v1`). |
+| `grpc-integration-api` | | Connector platform proto contract (`ai.pipestream.integration.v1`): entity envelope, connector, hook, sink, ledger, catalog and the per-entity facade. Contract only; no module serves it yet. |
 | `grpc-sync-service` | 9097 | Asset ledger plus `ConnectionService`. Memory or SQLite. |
 | `grpc-okf` | | Writer for Open Knowledge Format v0.2 bundles and a sibling WARC 1.1 archive. Sources plug in through `OkfCatalogSource`. Test fixtures carry a WARC parser. |
 | `grpc-output-spi` | | Output seam. Pick a store (filesystem, S3) and formats (OKF, protobuf, JSON, plus source formats). |
@@ -245,8 +246,10 @@ builds its own plugin zip with this jar inside.
 
 ## Proto lint (Buf)
 
-`grpc-sync-api` lints with Buf **STANDARD** plus **COMMENTS**. Codegen
-stays `protoc` via the Gradle protobuf plugin; Buf is lint-only.
+`grpc-sync-api` and `grpc-integration-api` lint with Buf **STANDARD** plus
+**COMMENTS**. Codegen stays `protoc` via the Gradle protobuf plugin; Buf is
+lint-only. `buf.lock` pins the `buf.build/googleapis/googleapis` module
+that `google/rpc/status.proto` comes from.
 
 ```
 buf lint
