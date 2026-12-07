@@ -75,8 +75,9 @@ message ConnectorDescriptor {
   // Closed descriptor set holding settings_type, secrets_type, every
   // EntityKind.payload_type, ActionSupport.options_type, KindCapabilities
   // .write_type and create_type, CustomAction request and response type,
-  // every event_types entry, and their imports. The core registers these types so it can resolve Any payloads,
-  // fingerprint schemas and compile CEL against them.
+  // every event_types entry, and their imports. The core registers these
+  // types so it can resolve Any payloads, fingerprint schemas and compile
+  // CEL against them.
   google.protobuf.FileDescriptorSet types = 8;
   // Verbs of this connector beyond the generic actions.
   repeated CustomAction custom_actions = 9;

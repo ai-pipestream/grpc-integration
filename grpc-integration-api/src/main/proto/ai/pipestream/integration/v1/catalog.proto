@@ -26,7 +26,11 @@ option java_package = "ai.pipestream.integration.v1";
 //
 // Schema fingerprints: on RegisterConnector the core fingerprints the
 // descriptor set and checks a refresh for compatibility against the stored
-// one (FAILED_PRECONDITION / SCHEMA_INCOMPATIBLE unless allow_breaking). Every
+// one (FAILED_PRECONDITION / SCHEMA_INCOMPATIBLE unless allow_breaking). A
+// refresh is compatible when no message, enum, field or enum value of the
+// stored set is gone (a number left reserved counts as kept), no field
+// changed its name, type, cardinality or oneof, no kind is gone or changed
+// its payload_type, and settings_type and secrets_type are the same. Every
 // descriptor set ever registered (connectors, hooks, sinks, transforms) is
 // retained by fingerprint in the schema registry and readable with
 // GetSchema, so a ledger row or revision recorded under an older set still
@@ -112,8 +116,13 @@ message Connection {
 // The core's registry.
 service CatalogService {
   // Register a connector endpoint. The core calls Describe, fingerprints and
-  // registers its types, and registers its declared hooks. A connector_id
-  // already bound to another endpoint is ALREADY_EXISTS unless `replace`.
+  // registers its types, and registers its declared hooks in place of the
+  // ones it declared before. A connector_id already bound to another
+  // endpoint is ALREADY_EXISTS unless `replace`. An endpoint that does not
+  // answer is UNAVAILABLE; a descriptor that breaks this contract, or an
+  // endpoint that serves no ConnectorService, is FAILED_PRECONDITION. A
+  // declared hook whose hook_id is taken refuses the whole registration
+  // (ALREADY_EXISTS).
   rpc RegisterConnector(RegisterConnectorRequest) returns (RegisterConnectorResponse);
 
   // Remove a connector and its declared hooks. Connections and ledger rows
@@ -126,16 +135,21 @@ service CatalogService {
   // A retained descriptor set by schema fingerprint, for decoding history.
   rpc GetSchema(GetSchemaRequest) returns (GetSchemaResponse);
 
-  // Register a hook exposed by any HookService endpoint.
+  // Register a hook exposed by any HookService endpoint. A hook a connector
+  // declared changes only when that connector is registered again
+  // (FAILED_PRECONDITION).
   rpc RegisterHook(RegisterHookRequest) returns (RegisterHookResponse);
 
-  // Remove a hook registration.
+  // Remove a hook registration. A hook a connector declared goes only with
+  // its connector or when the connector no longer declares it
+  // (FAILED_PRECONDITION).
   rpc UnregisterHook(UnregisterHookRequest) returns (UnregisterHookResponse);
 
   // Registered hooks, optionally filtered.
   rpc ListHooks(ListHooksRequest) returns (ListHooksResponse);
 
-  // Register a sink endpoint. Same replace rule as connectors.
+  // Register a sink endpoint. Same replace rule and the same failures as
+  // connectors; a refreshed descriptor is not checked against the stored one.
   rpc RegisterSink(RegisterSinkRequest) returns (RegisterSinkResponse);
 
   // Remove a sink and its bindings.
@@ -146,7 +160,8 @@ service CatalogService {
 
   // Create or replace a sink binding. Settings and secrets are validated
   // against the sink's types; secrets are stored and cleared from the
-  // response, and kept when a later Put sends them empty. The first put
+  // response, and kept when a later Put sends them empty. A binding keeps
+  // its sink_id and connection_id (INVALID_ARGUMENT). The first put
   // fixes resolve_access and start_position (see SinkBinding.backfill); a
   // later put keeps both. Before the first put of a binding with
   // resolve_access takes its start_position, the stale access of the rows
@@ -162,7 +177,11 @@ service CatalogService {
   rpc DeleteSinkBinding(DeleteSinkBindingRequest) returns (DeleteSinkBindingResponse);
 
   // Create or replace a transform; the catalog assigns version and
-  // fingerprint after compiling it against registered types.
+  // fingerprint after compiling it against registered types. A definition
+  // that does not compile is INVALID_ARGUMENT; a source or output type that
+  // neither the definition's types nor a registered connector, hook or
+  // transform holds is FAILED_PRECONDITION. A put that changes display_name
+  // alone keeps version, fingerprint and updated_at.
   rpc PutTransform(PutTransformRequest) returns (PutTransformResponse);
 
   // One transform, current version.
@@ -188,7 +207,8 @@ service CatalogService {
   // sent are kept, secrets named in clear_secrets are removed.
   rpc UpdateConnection(UpdateConnectionRequest) returns (UpdateConnectionResponse);
 
-  // Delete a connection. Ledger rows keep the id so history stays readable.
+  // Delete a connection, its stored secrets and the sink bindings made for
+  // it. Ledger rows keep the id so history stays readable.
   rpc DeleteConnection(DeleteConnectionRequest) returns (DeleteConnectionResponse);
 }
 
@@ -272,7 +292,8 @@ message UnregisterHookResponse {
 
 // Filters for ListHooks. Empty filters match every hook.
 message ListHooksRequest {
-  // Connector filter; empty = every connector.
+  // Connector filter: the hooks of that connector and the hooks registered
+  // for every connector. Empty = every hook.
   string connector_id = 1;
   // Action filter; UNSPECIFIED = every action.
   Action action = 2;
@@ -343,7 +364,8 @@ message PutSinkBindingResponse {
 
 // Filters for ListSinkBindings.
 message ListSinkBindingsRequest {
-  // Connection filter; empty = every binding including defaults.
+  // Connection filter: the bindings made for that connection, defaults not
+  // included. Empty = every binding including defaults.
   string connection_id = 1;
   // Page size; 0 = server default.
   int32 page_size = 2;
@@ -353,7 +375,7 @@ message ListSinkBindingsRequest {
 
 // Matching bindings.
 message ListSinkBindingsResponse {
-  // The bindings.
+  // The bindings, in binding_id order.
   repeated SinkBinding bindings = 1;
   // Token for the next page; empty when this is the last.
   string next_page_token = 2;
@@ -389,7 +411,8 @@ message GetTransformRequest {
   string transform_id = 1;
   // A retained version's fingerprint (for example a Lineage.producer_version);
   // empty = the current version. Retained versions stay readable after the
-  // transform is changed or deleted.
+  // transform is changed or deleted. A definition the transform returns to
+  // is retained as it was first stored, with the version it had then.
   string fingerprint = 2;
 }
 
@@ -475,10 +498,11 @@ message ListConnectionsResponse {
 message UpdateConnectionRequest {
   // The row carrying new values; connection_id is required.
   Connection connection = 1;
-  // Paths to update. Top-level Connection paths ("display_name") and paths
-  // into the settings message ("settings.base_url") are allowed; "secrets"
-  // paths are not (secrets are merged: every field set in connection.secrets
-  // replaces the stored value).
+  // Paths to update: "display_name", "settings" (the whole message) and
+  // paths into the settings message ("settings.base_url"). Any other path is
+  // INVALID_ARGUMENT, "secrets" paths included (secrets are merged: every
+  // field set in connection.secrets replaces the stored value). An empty
+  // mask changes secrets only.
   google.protobuf.FieldMask update_mask = 2;
   // Field names of secrets_type whose stored value is removed.
   repeated string clear_secrets = 3;
