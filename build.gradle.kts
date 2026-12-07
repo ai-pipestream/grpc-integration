@@ -14,6 +14,19 @@ val runtimeJvmArgs = listOf(
 val registryUrl = "https://git.rokkon.com/api/packages/ai-pipestream/maven"
 val repoUrl = "https://github.com/ai-pipestream/grpc-integration"
 
+// Published to consumers (api on the library modules).
+val publishedAlignment = listOf(
+    libs.grpc.bom,
+    libs.protobuf.bom,
+    libs.mcp.bom,
+    libs.reactor.bom,
+)
+
+// Jackson stays out of the published set: no core module exposes Jackson in
+// its API, and a published Jackson platform would move a consumer's own
+// Jackson (and its deprecations) on its compile classpath.
+val coreAlignment = publishedAlignment + libs.jackson.bom
+
 subprojects {
     group = "ai.pipestream.integration"
     version = "0.1.0-SNAPSHOT"
@@ -28,18 +41,19 @@ subprojects {
             constraints {
                 add("implementation", "com.google.guava:guava:33.8.0-jre")
             }
-            // grpc-java and protobuf-java need every module of each family on
-            // one release. The platforms align this build, and the library
-            // modules publish them (api) so a consumer's own grpc or protobuf
-            // modules, such as grpc-inprocess in its tests, resolve to the
-            // same release as this core.
-            add("implementation", platform(libs.grpc.bom))
-            add("implementation", platform(libs.protobuf.bom))
+            // grpc-java, protobuf-java, Jackson and the MCP SDK need every
+            // module of each family on one release, and mcp-core 2.2.0
+            // declares a release candidate of reactor-core that the reactor
+            // platform replaces with the GA release. The platforms align this
+            // build, and the library modules publish all but Jackson (api) so
+            // a consumer's own modules of these families, such as
+            // grpc-inprocess in its tests, resolve to the same release as
+            // this core.
+            coreAlignment.forEach { add("implementation", platform(it)) }
         }
         plugins.withType<JavaLibraryPlugin> {
             dependencies {
-                add("api", platform(libs.grpc.bom))
-                add("api", platform(libs.protobuf.bom))
+                publishedAlignment.forEach { add("api", platform(it)) }
             }
         }
         extensions.configure<JavaPluginExtension> {

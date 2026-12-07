@@ -186,7 +186,11 @@ final class NettyStreamableServerTransportProvider implements McpStreamableServe
                 writeEmpty(ctx, request, HttpResponseStatus.ACCEPTED);
             } else if (message instanceof McpSchema.JSONRPCRequest jsonrpcRequest) {
                 SseTransport sse = startSse(ctx, sessionId);
-                session.responseStream(jsonrpcRequest, sse)
+                McpStreamableServerSession.McpStreamableServerSessionStream stream = session.responseStream(sse);
+                // The end of the connection detaches the stream from the session: a
+                // stream that outlives its connection keeps the session looking busy.
+                ctx.channel().closeFuture().addListener(closed -> stream.releaseTransport());
+                stream.handle(jsonrpcRequest)
                         .contextWrite(ctxReactor -> ctxReactor.put(McpTransportContext.KEY, transportContext))
                         .block();
             } else {
