@@ -5,7 +5,7 @@ jackson = "2.23.0"
 log4j = "2.24.3"
 junit = "5.11.4"
 assertj = "3.27.3"
-kafka = "3.9.0"
+kafka = "3.9.2"
 protobufPlugin = "0.10.1"
 mcp = "2.2.0"
 # mcp-core 2.2.0 declares reactor-core 3.9.0-RC1; the GA release train
