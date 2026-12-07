@@ -13,8 +13,11 @@ import ai.pipestream.integration.v1.SinkDelivery;
 import ai.pipestream.integration.v1.UndeliveredFilter;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.InstantSource;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -33,7 +36,22 @@ class LedgerDeliveryTest {
     private static final EntityRef ACL = ref("space-acl", "S1");
 
     private final LedgerFixtures.TestClock clock = new LedgerFixtures.TestClock();
-    private final Ledger ledger = new Ledger(clock);
+    private Ledger ledger;
+
+    /** Opens the ledger the tests run against. */
+    Ledger open(InstantSource clock) throws Exception {
+        return new Ledger(clock);
+    }
+
+    @BeforeEach
+    void openLedger() throws Exception {
+        ledger = open(clock);
+    }
+
+    @AfterEach
+    void closeLedger() {
+        ledger.close();
+    }
 
     private Asset record(Asset.Builder asset) {
         return ledger.record(asset.build(), Optional.empty()).asset();
@@ -552,10 +570,9 @@ class LedgerDeliveryTest {
 
     @Test
     void aWatcherReceivesEveryRowMutationUntilItIsCancelled() {
-        record(asset(ref("page", "before"), "1"));
         List<Asset> streamed = new ArrayList<>();
 
-        Ledger.Watching watching = ledger.watch(streamed::add, true);
+        Runnable cancel = ledger.watch(streamed::add);
         Asset written = record(asset(PAGE, "1"));
         Asset replayed = record(asset(PAGE, "1"));
         ledger.markSeen(PAGE, "run-2");
@@ -563,11 +580,41 @@ class LedgerDeliveryTest {
         Asset delivered = acked(PAGE, "b1", written.getRowVersion());
         Asset hooked = ledger.recordHookRun(PAGE, run("parse", "1", "1"), 0).asset();
         Asset deleted = ledger.delete(PAGE, "run-3", "", Optional.empty()).get(0).asset();
-        watching.cancel().run();
+        cancel.run();
         record(asset(PAGE, "2"));
 
-        assertThat(watching.snapshot()).extracting(asset -> asset.getRef().getNativeId())
-                .containsExactly("before");
         assertThat(streamed).containsExactly(written, replayed, marked, delivered, hooked, deleted);
+    }
+
+    @Test
+    void aSnapshotIsReadAPageAtATimeInAssetIdOrder() {
+        for (String id : List.of("c", "a", "b")) {
+            record(asset(ref("page", id), "1"));
+        }
+        record(asset(ref("c2", "page", "z"), "1"));
+        ListAssetsRequest filter = ListAssetsRequest.newBuilder().setConnectionId("c1").build();
+        List<Ledger.SnapshotPage> pages = new ArrayList<>();
+
+        ledger.snapshot("", filter, 2, pages::add);
+        while (!pages.get(pages.size() - 1).last()) {
+            ledger.snapshot(pages.get(pages.size() - 1).reached(), filter, 2, pages::add);
+        }
+
+        assertThat(pages.get(0).rows()).extracting(asset -> asset.getRef().getNativeId())
+                .containsExactly("a", "b");
+        assertThat(pages.get(0).last()).isFalse();
+        assertThat(pages.stream().flatMap(page -> page.rows().stream()))
+                .extracting(asset -> asset.getRef().getNativeId())
+                .containsExactly("a", "b", "c");
+    }
+
+    @Test
+    void rowKeysAreOrderedByCodePointInEveryStore() {
+        EntityRef bmp = ref("page", "\uFF5E");
+        EntityRef supplementary = ref("page", "\uD83D\uDE00");
+        record(asset(supplementary, "1"));
+        record(asset(bmp, "1"));
+
+        assertThat(listed(ListAssetsRequest.newBuilder())).containsExactly(bmp, supplementary);
     }
 }

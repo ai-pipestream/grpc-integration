@@ -12,8 +12,11 @@ import ai.pipestream.integration.v1.UndeliveredFilter;
 import com.google.protobuf.Timestamp;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.InstantSource;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -35,7 +38,23 @@ class LedgerDeleteTest {
     private static final EntityRef OTHER_SITE = ref("site", "s2");
     private static final EntityRef OTHER_DRIVE = ref("drive", "d2");
 
-    private final Ledger ledger = new Ledger(new LedgerFixtures.TestClock());
+    private final LedgerFixtures.TestClock clock = new LedgerFixtures.TestClock();
+    private Ledger ledger;
+
+    /** Opens the ledger the tests run against. */
+    Ledger open(InstantSource clock) throws Exception {
+        return new Ledger(clock);
+    }
+
+    @BeforeEach
+    void openLedger() throws Exception {
+        ledger = open(clock);
+    }
+
+    @AfterEach
+    void closeLedger() {
+        ledger.close();
+    }
 
     private Asset record(Asset.Builder asset) {
         return ledger.record(asset.build(), Optional.empty()).asset();
@@ -179,7 +198,7 @@ class LedgerDeleteTest {
     @Test
     void aDatedDeleteOfAnUnknownEntityLeavesARowThatMakesOlderObservationsLate() {
         List<Asset> streamed = new ArrayList<>();
-        ledger.watch(streamed::add, false);
+        ledger.watch(streamed::add);
 
         List<Ledger.Deleted> marked = ledger.delete(SITE, "run-2", "", Optional.of(time(200)));
         Ledger.Recorded older = ledger.record(asset(SITE, "1").setObservedAt(time(100)).build(),
@@ -195,7 +214,11 @@ class LedgerDeleteTest {
         assertThat(ledger.list(ListAssetsRequest.newBuilder()
                 .setUndelivered(UndeliveredFilter.newBuilder().setBindingId("b")).build()).assets())
                 .isEmpty();
-        assertThat(ledger.watch(asset -> { }, true).snapshot()).isEmpty();
+        List<Ledger.SnapshotPage> snapshot = new ArrayList<>();
+        ledger.snapshot("", ListAssetsRequest.getDefaultInstance(), 10, snapshot::add);
+        assertThat(snapshot).hasSize(1);
+        assertThat(snapshot.get(0).rows()).isEmpty();
+        assertThat(snapshot.get(0).last()).isTrue();
     }
 
     @Test

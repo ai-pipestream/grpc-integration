@@ -2,10 +2,30 @@ package ai.pipestream.integration.ledger;
 
 import ai.pipestream.integration.v1.EntityRef;
 
+import java.util.Comparator;
+
 /** Derives the ledger row key from an entity identity. */
 final class AssetIds {
 
+    /** The order of row keys: by Unicode code point, as SQLite orders UTF-8 text. */
+    static final Comparator<String> ORDER = AssetIds::compare;
+
     private AssetIds() {
+    }
+
+    private static int compare(String a, String b) {
+        int i = 0;
+        int j = 0;
+        while (i < a.length() && j < b.length()) {
+            int left = a.codePointAt(i);
+            int right = b.codePointAt(j);
+            if (left != right) {
+                return Integer.compare(left, right);
+            }
+            i += Character.charCount(left);
+            j += Character.charCount(right);
+        }
+        return Integer.compare(a.length() - i, b.length() - j);
     }
 
     /**

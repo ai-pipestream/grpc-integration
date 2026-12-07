@@ -50,6 +50,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.InstantSource;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -65,9 +66,11 @@ import static org.assertj.core.api.Assertions.catchThrowableOfType;
 class LedgerGrpcServiceTest {
 
     private static final int WATCH_BACKLOG = 2;
+    private static final int SNAPSHOT_PAGE = 2;
     private static final EntityRef SPACE = ref("space", "S1");
     private static final EntityRef PAGE = ref("page", "1");
 
+    private Ledger ledger;
     private Server server;
     private ManagedChannel channel;
     private LedgerServiceGrpc.LedgerServiceBlockingStub reads;
@@ -75,13 +78,18 @@ class LedgerGrpcServiceTest {
     private LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub writes;
     private LedgerWriteServiceGrpc.LedgerWriteServiceStub asyncWrites;
 
+    /** Opens the ledger the tests run against. */
+    Ledger open(InstantSource clock) throws Exception {
+        return new Ledger(clock);
+    }
+
     @BeforeEach
     void start() throws Exception {
-        Ledger ledger = new Ledger(new LedgerFixtures.TestClock());
+        ledger = open(new LedgerFixtures.TestClock());
         String name = InProcessServerBuilder.generateName();
         server = InProcessServerBuilder.forName(name)
                 .directExecutor()
-                .addService(new LedgerGrpcService(ledger, WATCH_BACKLOG))
+                .addService(new LedgerGrpcService(ledger, WATCH_BACKLOG, SNAPSHOT_PAGE))
                 .addService(new LedgerWriteGrpcService(ledger))
                 .build()
                 .start();
@@ -99,6 +107,9 @@ class LedgerGrpcServiceTest {
         }
         if (server != null) {
             server.shutdownNow();
+        }
+        if (ledger != null) {
+            ledger.close();
         }
     }
 
@@ -480,6 +491,29 @@ class LedgerGrpcServiceTest {
         assertThat(pull.received).extracting(WatchResponse::getAsset)
                 .containsExactly(before, written, deleted);
         assertThat(pull.completed).isFalse();
+        assertThat(pull.error).isNull();
+    }
+
+    @Test
+    void aSnapshotLargerThanAPageIsReadAsTheClientTakesItWithMutationsInOrder() {
+        List<EntityRef> pages = List.of(ref("page", "a"), ref("page", "b"), ref("page", "c"),
+                ref("page", "d"), ref("page", "e"));
+        pages.forEach(page -> record(asset(page, "1")));
+        Pull<WatchRequest, WatchResponse> pull = new Pull<>();
+
+        asyncReads.watch(WatchRequest.newBuilder().setIncludeSnapshot(true).build(), pull);
+        pull.take(1);
+        Asset passed = record(asset(pages.get(0), "2")).getAsset();
+        Asset ahead = record(asset(pages.get(4), "2")).getAsset();
+        Asset added = record(asset(ref("page", "f"), "1")).getAsset();
+        pull.take(20);
+        Asset later = record(asset(pages.get(2), "2")).getAsset();
+
+        assertThat(pull.received).extracting(response -> response.getAsset().getRef().getNativeId()
+                + "@" + response.getAsset().getRevisionId())
+                .containsExactly("a@1", "b@1", "a@2", "c@1", "d@1", "e@2", "f@1", "c@2");
+        assertThat(pull.received).extracting(WatchResponse::getAsset)
+                .contains(passed, ahead, added, later);
         assertThat(pull.error).isNull();
     }
 
