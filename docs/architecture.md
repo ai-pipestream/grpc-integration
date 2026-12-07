@@ -68,7 +68,7 @@ Gradle composite build.
 | `grpc-sync-service` | 9097 | Netty + virtual-thread executor | `SyncTableService` + `ConnectionService` |
 | `grpc-mcp` | 8090 | Netty HTTP + virtual-thread handlers | Streamable HTTP; tools consume gRPC streams and return a bounded JSON summary |
 
-There is no JDK built-in MCP API. `grpc-mcp` uses MCP Java SDK 2.0.1
+There is no JDK built-in MCP API. `grpc-mcp` uses MCP Java SDK 2.2.0
 (spec 2025-11-25) on the same shaded Netty as the gRPC processes. Do
 not call unbounded `Watch` from an MCP tool.
 

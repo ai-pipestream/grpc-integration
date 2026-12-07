@@ -163,7 +163,7 @@ the wire, so they stay for now.
 
 ## MCP (Streamable HTTP)
 
-One server, one `/mcp` endpoint, MCP Java SDK 2.0.1 (spec 2025-11-25) on
+One server, one `/mcp` endpoint, MCP Java SDK 2.2.0 (spec 2025-11-25) on
 the same shaded Netty as the gRPC processes. Tool handlers run on virtual
 threads and consume the streaming gRPC RPCs, returning a bounded JSON
 summary.
@@ -191,6 +191,28 @@ MCP_PORT=8090
 SYNC_TABLE_TARGET=localhost:9097
 ./gradlew :grpc-mcp:run
 ```
+
+### Connector jars in the image
+
+`Dockerfile.mcp` runs `java -cp /opt/mcp/lib/*:/opt/mcp/ext/*`: `lib/` is
+grpc-mcp's own runtime and comes first, so a connector's tool jars in
+`/opt/mcp/ext` run on this core's protobuf-java, grpc, MCP SDK and Jackson,
+not on the versions they were built with. A jar there must be generated
+with protoc no newer than the core's protobuf-java (4.36.2) and
+protoc-gen-grpc-java no newer than the core's grpc (1.86.0), and compiled
+against mcp-core no newer than the core's (2.2.0). Protobuf generated
+classes check their runtime when they load: with newer gencode the class
+fails to initialize with `ProtobufRuntimeVersionException`, `tools/list`
+still answers, and the first `tools/call` that touches the message hangs
+until the client times out.
+
+The core's library modules publish `io.grpc:grpc-bom`,
+`com.google.protobuf:protobuf-bom`, `io.modelcontextprotocol.sdk:mcp-bom`
+and `io.projectreactor:reactor-bom` as `api` platforms, so a Gradle
+consumer's own modules of those families resolve to the core's release (or
+newer, if the consumer asks for newer). Jackson (2.23.0 in the core) is
+aligned inside the core only: in the image, a connector that brings a
+different Jackson 2 into `ext/` runs on the one in `lib/`.
 
 Do not call unbounded `Watch` from a tool; use `ListAssets`. Secrets are
 write-only. Get, list, and MCP rows return `hasToken`, never the token.

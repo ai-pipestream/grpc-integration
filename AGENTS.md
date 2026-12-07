@@ -109,6 +109,16 @@ buf lint                                       # in each repo; buf 1.54.0
   infrastructure; see its `AGENTS.md`.
 - Do not change how tests are run (task wiring, compose and container setup,
   CI jobs). Review them; propose changes in findings.
+- Connector tool jars dropped into `/opt/mcp/ext` of the `Dockerfile.mcp`
+  image run on the core's `lib/` runtime, which comes first on the
+  classpath. They must be generated with protoc no newer than the core's
+  protobuf-java (4.36.2) and protoc-gen-grpc-java no newer than its grpc
+  (1.86.0), and compiled against mcp-core no newer than its 2.2.0; newer
+  protobuf gencode fails to load (`ProtobufRuntimeVersionException`) and the
+  first tool call hangs. The library modules publish the grpc, protobuf,
+  MCP and reactor BOMs as `api` platforms (Jackson is aligned inside the
+  core only). See the README's MCP
+  section.
 - Without a sibling checkout, the core resolves as
   `ai.pipestream.integration:*:0.1.0-SNAPSHOT` from the Forgejo registry.
   Publishing to it is not set up yet, so prefer the sibling checkout.
