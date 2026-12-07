@@ -210,9 +210,25 @@ The core's library modules publish `io.grpc:grpc-bom`,
 `com.google.protobuf:protobuf-bom`, `io.modelcontextprotocol.sdk:mcp-bom`
 and `io.projectreactor:reactor-bom` as `api` platforms, so a Gradle
 consumer's own modules of those families resolve to the core's release (or
-newer, if the consumer asks for newer). Jackson (2.23.0 in the core) is
-aligned inside the core only: in the image, a connector that brings a
-different Jackson 2 into `ext/` runs on the one in `lib/`.
+newer, if the consumer asks for newer). The Jackson platform (2.23.0) is
+on `implementation`, which Gradle publishes in the runtime variant only:
+a Gradle consumer's runtime classpath gets the Jackson 2.23.0 constraints,
+its compile classpath does not, so its own Jackson API (and that API's
+deprecations) stays at the version it declares.
+
+In the image, Jackson 2 classes in `lib/` (2.23.0) win over the same
+classes in `ext/`, so a connector built against a newer Jackson 2 runs on
+2.23.0. A Jackson module that only `ext/` has (a datatype or dataformat
+module, for example) loads from `ext/` and runs against `lib/`'s
+jackson-databind 2.23.0; if that module is newer than 2.23 it can call
+databind API that 2.23.0 lacks. Keep such modules at the core's Jackson
+release. Jackson 3 (`tools.jackson`) is a separate package and is not
+affected.
+
+`scripts/mcp-image-tool-call.sh IMAGE EXT_DIR TOOL [ARGUMENTS_JSON]` runs an
+image with a directory of tool jars in `/opt/mcp/ext`, lists the tools and
+calls one, and fails when the call does not answer or the server log shows
+a class initialization or linkage error.
 
 Do not call unbounded `Watch` from a tool; use `ListAssets`. Secrets are
 write-only. Get, list, and MCP rows return `hasToken`, never the token.

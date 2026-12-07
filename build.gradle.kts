@@ -22,9 +22,11 @@ val publishedAlignment = listOf(
     libs.reactor.bom,
 )
 
-// Jackson stays out of the published set: no core module exposes Jackson in
-// its API, and a published Jackson platform would move a consumer's own
-// Jackson (and its deprecations) on its compile classpath.
+// Jackson stays out of the api set: no core module exposes jackson-databind
+// in its API (mcp-core brings only jackson-annotations), and an api Jackson
+// platform would move a consumer's own Jackson, and its deprecations, on
+// its compile classpath. On implementation it is still published in the
+// runtime variant, so consumers' runtime classpath gets it.
 val coreAlignment = publishedAlignment + libs.jackson.bom
 
 subprojects {
@@ -45,10 +47,10 @@ subprojects {
             // module of each family on one release, and mcp-core 2.2.0
             // declares a release candidate of reactor-core that the reactor
             // platform replaces with the GA release. The platforms align this
-            // build, and the library modules publish all but Jackson (api) so
-            // a consumer's own modules of these families, such as
+            // build. The library modules also declare all but Jackson as api,
+            // so a consumer's own modules of these families, such as
             // grpc-inprocess in its tests, resolve to the same release as
-            // this core.
+            // this core on its compile and runtime classpaths.
             coreAlignment.forEach { add("implementation", platform(it)) }
         }
         plugins.withType<JavaLibraryPlugin> {

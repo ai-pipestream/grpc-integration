@@ -116,8 +116,9 @@ buf lint                                       # in each repo; buf 1.54.0
   (1.86.0), and compiled against mcp-core no newer than its 2.2.0; newer
   protobuf gencode fails to load (`ProtobufRuntimeVersionException`) and the
   first tool call hangs. The library modules publish the grpc, protobuf,
-  MCP and reactor BOMs as `api` platforms (Jackson is aligned inside the
-  core only). See the README's MCP
+  MCP and reactor BOMs as `api` platforms; the Jackson BOM is on
+  `implementation`, so it reaches consumers' runtime classpath but not
+  their compile classpath. See the README's MCP
   section.
 - Without a sibling checkout, the core resolves as
   `ai.pipestream.integration:*:0.1.0-SNAPSHOT` from the Forgejo registry.
