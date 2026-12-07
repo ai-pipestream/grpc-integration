@@ -14,8 +14,11 @@ import com.google.rpc.ErrorInfo;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.protobuf.StatusProto;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.InstantSource;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -37,7 +40,22 @@ class LedgerRecordTest {
     private static final EntityRef PAGE = ref("page", "1");
 
     private final LedgerFixtures.TestClock clock = new LedgerFixtures.TestClock();
-    private final Ledger ledger = new Ledger(clock);
+    private Ledger ledger;
+
+    /** Opens the ledger the tests run against. */
+    Ledger open(InstantSource clock) throws Exception {
+        return new Ledger(clock);
+    }
+
+    @BeforeEach
+    void openLedger() throws Exception {
+        ledger = open(clock);
+    }
+
+    @AfterEach
+    void closeLedger() {
+        ledger.close();
+    }
 
     private Ledger.Recorded record(Asset.Builder asset) {
         return ledger.record(asset.build(), Optional.empty());
@@ -131,6 +149,25 @@ class LedgerRecordTest {
         assertThat(noRevision.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
         assertThat(noRef.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
         assertThat(ledger.get(PAGE)).isEmpty();
+    }
+
+    @Test
+    void anEntityThatNamesABrokenRefInScopeLineageOrAccessIsRefused() {
+        EntityRef broken = EntityRef.newBuilder().setConnectorId("confluence").build();
+
+        assertThat(recordStatus(asset(PAGE, "1").setScope(broken)))
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(recordStatus(derived(PAGE, "1", broken, "1")))
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(recordStatus(asset(PAGE, "1").setAccess(access(broken))))
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(ledger.get(PAGE)).isEmpty();
+        assertThat(ledger.takePosition()).isEqualTo(1);
+    }
+
+    private Status.Code recordStatus(Asset.Builder asset) {
+        return catchThrowableOfType(StatusRuntimeException.class, () -> record(asset))
+                .getStatus().getCode();
     }
 
     @Test

@@ -258,10 +258,13 @@ service LedgerService {
   // Revisions recorded for one asset, newest first, paginated.
   rpc ListAssetRevisions(ListAssetRevisionsRequest) returns (ListAssetRevisionsResponse);
 
-  // Live stream of row mutations after an optional snapshot. A row that
-  // never held a revision (see DeleteAsset) is not sent. A watcher that
-  // reads slower than the ledger changes is ended with RESOURCE_EXHAUSTED
-  // once its backlog is full; it watches again with a snapshot.
+  // Live stream of row mutations, with an optional snapshot of the current
+  // rows. Every mutation of a row is sent in order, and after the row's
+  // snapshot entry; mutations of other rows may come between snapshot
+  // entries. A row that never held a revision (see DeleteAsset) is not
+  // sent. A watcher that reads slower than the ledger changes is ended
+  // with RESOURCE_EXHAUSTED once its backlog is full; it watches again
+  // with a snapshot.
   rpc Watch(WatchRequest) returns (stream WatchResponse);
 
   // The stored checkpoint of a connection.
@@ -451,7 +454,7 @@ message UndeliveredFilter {
 
 // One page of rows.
 message ListAssetsResponse {
-  // The rows, in asset_id order.
+  // The rows, in asset_id order (by Unicode code point).
   repeated Asset assets = 1;
   // Token for the next page; empty when this is the last.
   string next_page_token = 2;
@@ -483,7 +486,8 @@ message WatchRequest {
   string connector_id = 1;
   // Connection filter; empty = every connection.
   string connection_id = 2;
-  // When true, emit current matching rows before live mutations.
+  // When true, emit each current matching row once, in asset_id order,
+  // before any later mutation of it.
   bool include_snapshot = 3;
 }
 
