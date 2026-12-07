@@ -27,7 +27,8 @@ Group `ai.pipestream.integration`, version `0.1.0-SNAPSHOT`.
 | Module | Port | What it is |
 |---|---|---|
 | `grpc-sync-api` | | Ledger and connection catalog proto contract (`ai.pipestream.sync.v1`). |
-| `grpc-integration-api` | | Connector platform proto contract (`ai.pipestream.integration.v1`): entity envelope, connector, hook, sink, ledger, catalog and the per-entity facade. Contract only; no module serves it yet. |
+| `grpc-integration-api` | | Connector platform proto contract (`ai.pipestream.integration.v1`): entity envelope, connector, hook, sink, ledger, catalog and the per-entity facade. The ledger part is served by `grpc-integration-ledger`; the rest is contract only. |
+| `grpc-integration-ledger` | | The contract's two ledger services (`LedgerService`, `LedgerWriteService`) over an in-memory ledger, as a library the core process will host. Nothing survives a restart yet. |
 | `grpc-sync-service` | 9097 | Asset ledger plus `ConnectionService`. Memory or SQLite. |
 | `grpc-okf` | | Writer for Open Knowledge Format v0.2 bundles and a sibling WARC 1.1 archive. Sources plug in through `OkfCatalogSource`. Test fixtures carry a WARC parser. |
 | `grpc-output-spi` | | Output seam. Pick a store (filesystem, S3) and formats (OKF, protobuf, JSON, plus source formats). |

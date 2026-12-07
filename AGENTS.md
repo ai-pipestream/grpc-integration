@@ -55,8 +55,10 @@ results per caller.
 `ai.pipestream.integration.v1` (the connector-platform contract: entity
 envelope, connector service, catalog, hooks, sinks, ledger, CEL Map /
 Project) is signed off as revision 5 and its protos are in this repo's
-`grpc-integration-api` module. Nothing serves it yet: the core services and
-each connector's `ConnectorService` are still to build, tracked in
+`grpc-integration-api` module. `grpc-integration-ledger` implements its two
+ledger services over an in-memory ledger (a library; no process hosts it
+yet, and nothing survives a restart). The other core services and each
+connector's `ConnectorService` are still to build, tracked in
 grpc-confluence issues #11 to #21. Connector payloads travel in it as
 `google.protobuf.Any` of types registered through the schema registry; the
 no-`Any` rule below is for the vendor contracts.

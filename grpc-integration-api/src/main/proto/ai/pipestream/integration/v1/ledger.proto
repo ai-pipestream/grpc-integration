@@ -23,9 +23,8 @@ option java_package = "ai.pipestream.integration.v1";
 // no two are equal. One goes to every write of a row, one to every time a
 // run sees a row without writing it (a replay, a late observation,
 // MarkAssetSeen), and one to every BeginPass and TakePosition. A row keeps
-// the position of
-// its last write (row_version) and of the last time a run saw it
-// (seen_position). Reconcile and sink delivery are defined on these
+// the position of its last write (row_version) and of the last time a run
+// saw it (seen_position). Reconcile and sink delivery are defined on these
 // positions, never on a clock.
 //
 // Delivery state: for each sink binding a row keeps the row_version the
@@ -57,19 +56,22 @@ enum AssetPhase {
   ASSET_PHASE_DELETE = 3;
 }
 
-// Processing status of a row.
+// Processing status of a row: a summary over the bindings that have an
+// entry in Asset.deliveries. The ledger does not know which bindings cover
+// a row; what one binding has still to receive is UndeliveredFilter.
 enum AssetStatus {
   // Zero value; not recorded.
   ASSET_STATUS_UNSPECIFIED = 0;
-  // Recorded and due for at least one binding that covers the row (its
-  // kinds and start_position; see UndeliveredFilter).
+  // No binding has an entry yet, or the entry of at least one holds no
+  // outcome (delivered or failed) at or after the row's change_position.
   ASSET_STATUS_PENDING = 1;
-  // Recorded and due for no binding, and no binding's last delivery of it
-  // failed.
+  // Every entry holds an outcome at or after the row's change_position,
+  // and the last outcome of each is an ack.
   ASSET_STATUS_SYNCED = 2;
-  // Due for no binding, and for at least one the last delivery failed for
-  // good; see Asset.deliveries and error_message. A later write makes the
-  // row PENDING again.
+  // Every entry holds an outcome at or after the row's change_position,
+  // and the last outcome of at least one is a failure for good; see
+  // Asset.deliveries and error_message. A later write makes the row
+  // PENDING again.
   ASSET_STATUS_FAILED = 3;
   // Soft-deleted by an upstream DELETE, a lineage cascade or Reconcile.
   ASSET_STATUS_DELETED = 4;
@@ -256,7 +258,10 @@ service LedgerService {
   // Revisions recorded for one asset, newest first, paginated.
   rpc ListAssetRevisions(ListAssetRevisionsRequest) returns (ListAssetRevisionsResponse);
 
-  // Live stream of row mutations after an optional snapshot.
+  // Live stream of row mutations after an optional snapshot. A row that
+  // never held a revision (see DeleteAsset) is not sent. A watcher that
+  // reads slower than the ledger changes is ended with RESOURCE_EXHAUSTED
+  // once its backlog is full; it watches again with a snapshot.
   rpc Watch(WatchRequest) returns (stream WatchResponse);
 
   // The stored checkpoint of a connection.
@@ -277,7 +282,8 @@ service LedgerWriteService {
   // SinkBinding.start_position.
   rpc TakePosition(TakePositionRequest) returns (TakePositionResponse);
 
-  // Record an observed revision: upsert the row, append to its history.
+  // Record an observed revision: upsert the row, append to its history (a
+  // replay appends nothing).
   // Every call takes a position and sets run_id, last_seen_at and
   // seen_position of an existing row, whatever else it does. The first
   // rule that applies decides:
@@ -291,7 +297,8 @@ service LedgerWriteService {
   //    again (phase UPDATE) with a new row_version and empty hook_runs,
   //    whatever revision and fingerprint it was deleted with.
   // 4. A partial envelope of the row's current revision: history only. It
-  //    is never compared by fingerprint and never overwrites a full row.
+  //    is never compared by fingerprint and never overwrites a full row;
+  //    it moves the row's observed_at forward as a replay does.
   // 5. A full envelope of the current revision of a row held only as
   //    partial is a write.
   // 6. A replay: the row's current revision with the same fingerprint. It
@@ -338,16 +345,16 @@ service LedgerWriteService {
   // observed_at of an entity the ledger has no row for writes a DELETED
   // row with no revision that holds only that time, so an older
   // observation that arrives afterwards is late; that row is not streamed
-  // and is due for no binding. Streams every row it marked deleted, the
-  // named one first.
+  // and is due for no binding. A delete of a row that is DELETED already
+  // marks nothing and keeps the later observed_at. Streams every row it
+  // marked deleted, the named one first.
   rpc DeleteAsset(DeleteAssetRequest) returns (stream DeleteAssetResponse);
 
   // After a run's connection-level sweep listed some kinds in full, mark
   // the depth-0 rows of those kinds that have no scope and that no run has
   // seen since the pass began as deleted, with DeleteAsset's cascades: a
   // space or drive that is gone takes the rows recorded under it along.
-  // Rows with a scope
-  // are never touched directly. Derived rows are never reconciled directly.
+  // Rows with a scope and derived rows are never reconciled directly.
   // Each delete is one conditional write: the row is marked only if at
   // that moment it is live and its seen_position is still less than
   // begin_position, so a row recorded while the reconcile runs survives.
@@ -357,10 +364,9 @@ service LedgerWriteService {
   // After a run listed some kinds of one scope in full (one space, one
   // drive whose cursor expired): mark that scope's depth-0 rows of those
   // kinds that no run has seen since the pass began as deleted, with the
-  // same cascades. Rows of
-  // any other scope, and rows without a scope, are left as they are.
-  // Deletes are conditional writes as in Reconcile. Streams every row it
-  // marked deleted, cascades included.
+  // same cascades. Rows of any other scope, and rows without a scope, are
+  // left as they are. Deletes are conditional writes as in Reconcile.
+  // Streams every row it marked deleted, cascades included.
   rpc ReconcileScope(ReconcileScopeRequest) returns (stream ReconcileScopeResponse);
 
   // Merge a pass's cursors into the connection checkpoint by scope. The
@@ -376,13 +382,15 @@ service LedgerWriteService {
   // one, and an ack without one (a delete) keeps it. A failure for good
   // sets failed_row_version and error_message. An outcome for a
   // row_version smaller than one already stored for the binding is
-  // ignored.
+  // ignored. A row_version the row has not reached is INVALID_ARGUMENT; an
+  // entity the ledger has no row for is NOT_FOUND.
   rpc RecordDelivery(RecordDeliveryRequest) returns (RecordDeliveryResponse);
 
   // Record that a POST hook completed on a row's current revision
   // (Asset.hook_runs), replacing the hook's earlier entry. Ignored when
   // the row has moved to another revision, is DELETED, or was deleted
-  // since the invocation started (deleted_position differs).
+  // since the invocation started (deleted_position differs). An entity
+  // the ledger has no row for is NOT_FOUND.
   rpc RecordHookRun(RecordHookRunRequest) returns (RecordHookRunResponse);
 }
 
@@ -461,7 +469,9 @@ message ListAssetRevisionsRequest {
 
 // Recorded revisions, newest first.
 message ListAssetRevisionsResponse {
-  // Each entry is the row as it was recorded at that revision.
+  // Each entry is the row as it was recorded at that revision. An entry
+  // that was not a write (late, stale source, a partial envelope of the
+  // current revision) is the envelope as it was offered, with row_version 0.
   repeated Asset revisions = 1;
   // Token for the next page; empty when this is the last.
   string next_page_token = 2;
@@ -497,8 +507,11 @@ message GetCheckpointResponse {
 
 // Request to record one observed revision.
 message RecordAssetRequest {
-  // The row to write. ref and revision_id are required; the ledger fills
-  // asset_id, phase and timestamps the caller leaves unset.
+  // The row to write. ref and revision_id are required. The ledger sets
+  // asset_id, phase, status, error_message, last_seen_at, deleted_at, the
+  // positions, deliveries, hook_runs and the access_* fields itself,
+  // whatever the caller sends, and first_seen_at when the caller leaves it
+  // unset.
   Asset asset = 1;
   // Derived rows: the source the producer ran on, as it was when the
   // invocation started. Unset for connector-emitted rows.
