@@ -28,6 +28,19 @@ subprojects {
             constraints {
                 add("implementation", "com.google.guava:guava:33.8.0-jre")
             }
+            // grpc-java and protobuf-java need every module of each family on
+            // one release. The platforms align this build, and the library
+            // modules publish them (api) so a consumer's own grpc or protobuf
+            // modules, such as grpc-inprocess in its tests, resolve to the
+            // same release as this core.
+            add("implementation", platform(libs.grpc.bom))
+            add("implementation", platform(libs.protobuf.bom))
+        }
+        plugins.withType<JavaLibraryPlugin> {
+            dependencies {
+                add("api", platform(libs.grpc.bom))
+                add("api", platform(libs.protobuf.bom))
+            }
         }
         extensions.configure<JavaPluginExtension> {
             toolchain {

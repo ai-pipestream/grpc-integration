@@ -4,8 +4,10 @@ import io.grpc.netty.shaded.io.netty.bootstrap.ServerBootstrap;
 import io.grpc.netty.shaded.io.netty.channel.Channel;
 import io.grpc.netty.shaded.io.netty.channel.ChannelHandlerContext;
 import io.grpc.netty.shaded.io.netty.channel.ChannelInitializer;
+import io.grpc.netty.shaded.io.netty.channel.EventLoopGroup;
+import io.grpc.netty.shaded.io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.grpc.netty.shaded.io.netty.channel.SimpleChannelInboundHandler;
-import io.grpc.netty.shaded.io.netty.channel.nio.NioEventLoopGroup;
+import io.grpc.netty.shaded.io.netty.channel.nio.NioIoHandler;
 import io.grpc.netty.shaded.io.netty.channel.socket.SocketChannel;
 import io.grpc.netty.shaded.io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.grpc.netty.shaded.io.netty.handler.codec.http.FullHttpRequest;
@@ -31,12 +33,12 @@ public final class McpHttpServer implements AutoCloseable {
     public static final String ENDPOINT = "/mcp";
 
     private final Channel channel;
-    private final NioEventLoopGroup boss;
-    private final NioEventLoopGroup workers;
+    private final EventLoopGroup boss;
+    private final EventLoopGroup workers;
     private final McpSyncServer mcp;
     private final int port;
 
-    private McpHttpServer(Channel channel, NioEventLoopGroup boss, NioEventLoopGroup workers,
+    private McpHttpServer(Channel channel, EventLoopGroup boss, EventLoopGroup workers,
             McpSyncServer mcp, int port) {
         this.channel = channel;
         this.boss = boss;
@@ -78,8 +80,8 @@ public final class McpHttpServer implements AutoCloseable {
         }
         McpSyncServer mcp = builder.build();
 
-        NioEventLoopGroup boss = new NioEventLoopGroup(1);
-        NioEventLoopGroup workers = new NioEventLoopGroup(2);
+        EventLoopGroup boss = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+        EventLoopGroup workers = new MultiThreadIoEventLoopGroup(2, NioIoHandler.newFactory());
         try {
             ServerBootstrap bootstrap = new ServerBootstrap()
                     .group(boss, workers)

@@ -1,22 +1,24 @@
 [versions]
-grpc = "1.69.0"
-protobuf = "4.29.3"
+grpc = "1.86.0"
+protobuf = "4.36.2"
 jackson = "2.18.2"
 log4j = "2.24.3"
 junit = "5.11.4"
 assertj = "3.27.3"
 kafka = "3.9.0"
-protobufPlugin = "0.9.6"
+protobufPlugin = "0.10.1"
 mcp = "2.0.1"
 awssdk = "2.31.78"
 
 [libraries]
+grpc-bom = { module = "io.grpc:grpc-bom", version.ref = "grpc" }
 grpc-netty-shaded = { module = "io.grpc:grpc-netty-shaded", version.ref = "grpc" }
 grpc-protobuf = { module = "io.grpc:grpc-protobuf", version.ref = "grpc" }
 grpc-stub = { module = "io.grpc:grpc-stub", version.ref = "grpc" }
 grpc-services = { module = "io.grpc:grpc-services", version.ref = "grpc" }
 grpc-inprocess = { module = "io.grpc:grpc-inprocess", version.ref = "grpc" }
 protobuf-java = { module = "com.google.protobuf:protobuf-java", version.ref = "protobuf" }
+protobuf-bom = { module = "com.google.protobuf:protobuf-bom", version.ref = "protobuf" }
 tomcat-annotations = { module = "org.apache.tomcat:annotations-api", version = "6.0.53" }
 jackson-databind = { module = "com.fasterxml.jackson.core:jackson-databind", version.ref = "jackson" }
 jackson-dataformat-yaml = { module = "com.fasterxml.jackson.dataformat:jackson-dataformat-yaml", version.ref = "jackson" }
