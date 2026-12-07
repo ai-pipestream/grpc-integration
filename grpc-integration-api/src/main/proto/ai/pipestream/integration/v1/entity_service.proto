@@ -1,0 +1,810 @@
+syntax = "proto3";
+
+package ai.pipestream.integration.v1;
+
+import "ai/pipestream/integration/v1/connector.proto";
+import "ai/pipestream/integration/v1/entity.proto";
+import "ai/pipestream/integration/v1/hook.proto";
+import "ai/pipestream/integration/v1/transform.proto";
+import "ai/pipestream/integration/v1/write.proto";
+import "google/protobuf/any.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+import "google/rpc/status.proto";
+
+option java_multiple_files = true;
+option java_package = "ai.pipestream.integration.v1";
+
+// ============================================================================
+// ENTITY SERVICE - the core's single per-entity facade.
+//
+// This is what a UI or the combined MCP endpoint calls. It reads like a
+// document repository: list connectors (CatalogService.ListConnectors gives
+// kinds too), pick an entity, see the actions available on it, run one.
+// Every action rpc resolves the connection from the catalog (callers never
+// hold secrets), runs PRE hooks, delegates to the connector or the core,
+// records the ledger, runs POST hooks per output, delivers to sinks, and
+// reports hook outcomes on the same stream.
+//
+// Extract is a run resource (StartExtract / GetRun / WatchRun / CancelRun)
+// because crawls outlive a single call. The checkpoint is stored only after
+// the pass ended, every POST hook invocation on its changes has ended and
+// every FAIL_ACTION one succeeded. A change feed is the
+// same resource started with StartWatch: it runs pass after pass until
+// CancelRun, and the checkpoint is merged after each pass under the same
+// rule. One connection has at most one RUNNING run per scope: a start
+// whose scope overlaps a RUNNING run's is FAILED_PRECONDITION / RUN_ACTIVE.
+//
+// A watch run and failures: when a FAIL_ACTION POST hook fails, the run
+// goes FAILED and keeps the checkpoint of its last recorded pass, so a
+// StartWatch with resume reads the failed pass again. When the connector
+// stream ends with UNAVAILABLE or RESOURCE_EXHAUSTED, the run stays
+// RUNNING: the core opens WatchChanges again from the stored checkpoint,
+// after RetryInfo's delay or a backoff. Any other stream failure fails the
+// run.
+//
+// Reconcile covers only what a sweep listed in full. For every
+// ScopeCompleted of a pass that is reconciled, the core reconciles the
+// marker's enumerated_kinds: ReconcileScope when the marker names a scope,
+// Reconcile (rows without a scope) when it does not. Nothing else is
+// reconciled: not a kind read incrementally, not a kind the pass did not
+// read, not a scope whose sweep sent no marker. Which markers: all of a
+// pass when the request sets `reconcile`; whatever the request says, a
+// marker with ScopeCompleted.reswept, and every marker of a pass with
+// PassCompleted.full on a watch run that set full_pass_interval.
+//
+// The core calls LedgerWriteService.BeginPass before it reads the
+// checkpoint a pass starts from and before it records the pass's first
+// frame: when it opens the connector stream, and on a watch run again as
+// soon as it reads a pass_completed, before it records any later frame.
+// It keeps the position with the run and the pass (Run
+// .begin_position, PassRecorded.begin_position) and reconciles with it, so
+// a row any run saw since is left alone. A change between two passes is
+// recorded after the next pass's position, so that pass never deletes it.
+//
+// POST hooks run on each change as it is recorded. Order once a pass has
+// ended and every POST hook invocation on its changes has ended:
+// reconcile, then the checkpoint merge, then (watch runs) PassRecorded. A
+// core that stops in between reads the pass again from the checkpoint
+// stored before; what was recorded and not yet delivered is delivered
+// from the ledger (sink.proto).
+//
+// A scope deleted under a watch run: an open WatchChanges stream holds its
+// cursors itself and would go on reading the container from a cursor that
+// no longer covers it. So when the row of a scope a RUNNING watch run
+// covers is deleted, by that run or by anything else, or a checkpoint
+// merge reports skipped_scopes, the core ends the connector stream and
+// opens it again from the stored checkpoint, with a pass at start. The
+// pass that was cut short merges no cursors.
+//
+// Errors use the reason table in connector.proto plus:
+//   HOOK_VETOED        FAILED_PRECONDITION  metadata: hook_id
+//   HOOK_FAILED        FAILED_PRECONDITION  metadata: hook_id
+//   HOOK_REENTRANT     FAILED_PRECONDITION  a hook called an action; reads
+//                                           (ReadContent, GetLineage, ledger
+//                                           reads) are allowed
+//   REVISION_CONFLICT  FAILED_PRECONDITION  same revision, other fingerprint
+//   CONTENT_UNAVAILABLE FAILED_PRECONDITION past revision not stored and the
+//                                           kind lacks supports_revision_fetch
+//   SCHEMA_INCOMPATIBLE FAILED_PRECONDITION descriptor refresh refused
+//   CONNECTOR_EXISTS   ALREADY_EXISTS       register without replace
+//   WRITE_CONFLICT     FAILED_PRECONDITION  expected revision stale; metadata
+//                                           current_revision_id when known
+//   WRITE_UNSUPPORTED  FAILED_PRECONDITION  kind has no write_type, or the
+//                                           connection lacks the capability
+//   WRITE_INVALID_PATCH INVALID_ARGUMENT    patch type or value rejected
+//   WRITE_TARGET_MISSING NOT_FOUND          target or parent gone upstream
+//   RUN_ACTIVE         FAILED_PRECONDITION  a RUNNING run covers the scope;
+//                                           metadata: run_id
+//   ACTION_UNSUPPORTED UNIMPLEMENTED        the connector has no change feed
+//                                           or no such custom action
+//
+// No payload or content size cap is part of this contract. Fetch and
+// ReadContent stream bytes of any length; a server-side ceiling, if any, is
+// implementation configuration.
+// ============================================================================
+
+// What an action acts on.
+enum ActionScope {
+  // Zero value.
+  ACTION_SCOPE_UNSPECIFIED = 0;
+  // The connector itself (Describe).
+  ACTION_SCOPE_CONNECTOR = 1;
+  // One connection (Probe, Discover, Extract, Watch, Reconcile, a custom
+  // action without kinds).
+  ACTION_SCOPE_CONNECTION = 2;
+  // One entity (Fetch, Write, Map, Project, a custom action on a kind).
+  ACTION_SCOPE_ENTITY = 3;
+}
+
+// One action a caller can run, with the rpc that runs it, so a generic MCP
+// or UI layer can build its tool list from descriptors alone.
+message ActionDescriptor {
+  // The action.
+  Action action = 1;
+  // What it acts on.
+  ActionScope scope = 2;
+  // Fully-qualified EntityService rpc name that runs it
+  // ("ai.pipestream.integration.v1.EntityService.StartExtract").
+  string rpc = 3;
+  // True when the core implements it; false when the connector does.
+  bool core = 4;
+  // Type of the `options` Any the rpc accepts for this kind; empty = none.
+  string options_type = 5;
+  // True when hooks may be registered on it (every action but DESCRIBE and
+  // PROBE).
+  bool hookable = 6;
+  // Hooks registered around this action for the asked kind, in run order.
+  repeated string hook_ids = 7;
+  // WRITE only: the kind's KindCapabilities.write_type, the type of the
+  // `patch` Any WriteEntity accepts for it. Empty for every other action.
+  string write_type = 8;
+  // CUSTOM only: the connector's declaration, with its request and response
+  // types. One ActionDescriptor is listed per custom action.
+  CustomAction custom_action = 9;
+}
+
+// A connection given inline, for probing before it is saved.
+message InlineConnection {
+  // The connector.
+  string connector_id = 1;
+  // Settings (ConnectorDescriptor.settings_type).
+  google.protobuf.Any settings = 2;
+  // Secrets (ConnectorDescriptor.secrets_type).
+  google.protobuf.Any secrets = 3;
+}
+
+// What a run does.
+enum RunKind {
+  // Zero value; treated as RUN_KIND_EXTRACT.
+  RUN_KIND_UNSPECIFIED = 0;
+  // One bounded pass (StartExtract).
+  RUN_KIND_EXTRACT = 1;
+  // A change feed: pass after pass until cancelled (StartWatch).
+  RUN_KIND_WATCH = 2;
+}
+
+// State of a run.
+enum RunState {
+  // Zero value.
+  RUN_STATE_UNSPECIFIED = 0;
+  // A pass is in progress, or a watch run is waiting for its next one.
+  RUN_STATE_RUNNING = 1;
+  // EXTRACT only: the pass, its hooks and Reconcile finished; checkpoint
+  // stored. A watch run never completes.
+  RUN_STATE_COMPLETED = 2;
+  // The run failed; see error. The checkpoint of the failed pass is not
+  // stored; a watch run keeps the checkpoint of its last recorded pass.
+  RUN_STATE_FAILED = 3;
+  // Cancelled by CancelRun. The pass in progress stores no checkpoint; a
+  // watch run keeps the checkpoint of its last recorded pass.
+  RUN_STATE_CANCELLED = 4;
+}
+
+// One run.
+message Run {
+  // Run id, core-assigned.
+  string run_id = 1;
+  // Connection crawled.
+  string connection_id = 2;
+  // State.
+  RunState state = 3;
+  // The request that started it, for an EXTRACT run.
+  StartExtractRequest request = 4;
+  // When it started.
+  google.protobuf.Timestamp started_at = 5;
+  // When it reached a terminal state.
+  google.protobuf.Timestamp finished_at = 6;
+  // Changes recorded per kind so far.
+  map<string, int64> entity_counts = 7;
+  // Entity errors so far.
+  int32 errors = 8;
+  // Cursor set the connector returned; empty until pass_completed.
+  repeated ScopeCursor cursors = 9;
+  // EXTRACT runs only: true once the checkpoint was stored.
+  bool checkpoint_stored = 10;
+  // Rows Reconcile deleted, when the run reconciled.
+  int32 reconciled = 11;
+  // Why the run failed; unset otherwise.
+  google.rpc.Status error = 12;
+  // What the run does.
+  RunKind kind = 13;
+  // The request that started it, for a WATCH run.
+  StartWatchRequest watch_request = 14;
+  // WATCH: passes recorded so far.
+  int64 passes = 15;
+  // WATCH: when the last pass was recorded.
+  google.protobuf.Timestamp last_pass_at = 16;
+  // Sequence of the newest frame in the run's event log.
+  int64 last_sequence = 17;
+  // BeginPassResponse.position of the pass in progress (EXTRACT: of the
+  // run's one pass). Reconcile and the checkpoint merge use it.
+  int64 begin_position = 18;
+  // WATCH: when the last recorded pass with PassCompleted.full completed;
+  // sent to the connector as WatchOpen.last_full_pass_at.
+  google.protobuf.Timestamp last_full_pass_at = 19;
+}
+
+// WATCH runs: one pass was recorded. Sent after the connector's
+// pass_completed, once the hooks on the pass's changes completed, the pass
+// was reconciled and its checkpoint was merged.
+message PassRecorded {
+  // Pass number within the run, from 1.
+  int64 pass = 1;
+  // Id the pass's rows were recorded under (Asset.run_id). Every pass of a
+  // watch run has its own; it names the pass's markers and its
+  // begin_position, and is recorded on the rows the pass's reconcile
+  // deletes.
+  string pass_run_id = 2;
+  // The cursors the pass ended with, now merged into the checkpoint.
+  repeated ScopeCursor cursors = 3;
+  // Changes recorded per kind in this pass.
+  map<string, int64> entity_counts = 4;
+  // Entity errors in this pass.
+  int32 errors = 5;
+  // Rows reconciled after this pass.
+  int32 reconciled = 6;
+  // BeginPassResponse.position the pass began at.
+  int64 begin_position = 7;
+  // PassCompleted.full of the pass.
+  bool full = 8;
+}
+
+// Terminal frame of a run stream.
+message ExtractCompleted {
+  // The run.
+  string run_id = 1;
+  // Final cursor set.
+  repeated ScopeCursor cursors = 2;
+  // True when the checkpoint was stored from these cursors.
+  bool checkpoint_stored = 3;
+  // Changes recorded per kind.
+  map<string, int64> entity_counts = 4;
+  // Entity errors over the run.
+  int32 errors = 5;
+  // Rows Reconcile deleted, when the run reconciled.
+  int32 reconciled = 6;
+  // The terminal state the run reached.
+  RunState state = 7;
+  // WATCH: passes recorded over the run.
+  int64 passes = 8;
+}
+
+// The per-entity facade.
+service EntityService {
+  // Actions available on one entity (or one kind), hooks included.
+  rpc ListActions(ListActionsRequest) returns (ListActionsResponse);
+
+  // Probe a saved or inline connection; a saved one has its status recorded.
+  rpc ProbeConnection(ProbeConnectionRequest) returns (ProbeConnectionResponse);
+
+  // Discover containers through a saved connection.
+  rpc DiscoverEntities(DiscoverEntitiesRequest) returns (stream DiscoverEntitiesResponse);
+
+  // Start an Extract run. Returns at once with the run id.
+  rpc StartExtract(StartExtractRequest) returns (StartExtractResponse);
+
+  // Start a change feed over a saved connection (ConnectorService
+  // .WatchChanges). Returns at once with the run id; the run stays RUNNING
+  // until CancelRun or a failure, and resumes from its checkpoint after a
+  // core restart. ACTION_UNSUPPORTED when the connector has no change feed.
+  rpc StartWatch(StartWatchRequest) returns (StartWatchResponse);
+
+  // Current state of a run.
+  rpc GetRun(GetRunRequest) returns (GetRunResponse);
+
+  // Runs, newest first, paginated.
+  rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
+
+  // Stream a run's events from its start until its terminal frame. May be
+  // called while the run is in progress or after it finished.
+  rpc WatchRun(WatchRunRequest) returns (stream WatchRunResponse);
+
+  // Cancel a running run. The pass in progress stores no checkpoint.
+  rpc CancelRun(CancelRunRequest) returns (CancelRunResponse);
+
+  // Fetch one entity, bytes on request, streamed.
+  rpc FetchEntity(FetchEntityRequest) returns (stream FetchEntityResponse);
+
+  // Read content bytes by claim check or revision, streamed. This is how
+  // hooks and sinks get bytes without credentials. Byte source: the core's
+  // stored copy when it holds one; otherwise it lazily calls the connector's
+  // Fetch through the saved connection (current revision always; a past
+  // revision only when the kind has supports_revision_fetch, else
+  // CONTENT_UNAVAILABLE) and may store the bytes under a claim check.
+  rpc ReadContent(ReadContentRequest) returns (stream ReadContentResponse);
+
+  // Mark the depth-0 rows of a connection that have no scope, of kinds a
+  // run's connection-level sweep listed in full, and that no run has seen
+  // since that pass began, as deleted, with the ledger's cascades.
+  rpc ReconcileEntities(ReconcileEntitiesRequest) returns (ReconcileEntitiesResponse);
+
+  // The same for the rows of one scope that a run listed in full. Rows of
+  // other scopes and rows without a scope are left as they are.
+  rpc ReconcileEntityScope(ReconcileEntityScopeRequest) returns (ReconcileEntityScopeResponse);
+
+  // Map one recorded entity revision: 0..N derived changes.
+  rpc MapEntity(MapEntityRequest) returns (stream MapEntityResponse);
+
+  // Project one recorded entity revision: one derived change.
+  rpc ProjectEntity(ProjectEntityRequest) returns (stream ProjectEntityResponse);
+
+  // Walk lineage edges from one revision.
+  rpc GetLineage(GetLineageRequest) returns (GetLineageResponse);
+
+  // Apply one typed patch to one upstream entity through its saved
+  // connection: PRE hooks, ConnectorService.Write, receipt stored on the
+  // ledger row (Asset.last_write) for echo suppression. The facade for
+  // direct callers; enrichment reaches Write through the writeback sink.
+  rpc WriteEntity(WriteEntityRequest) returns (WriteEntityResponse);
+
+  // Run one of a connector's custom actions through a saved connection:
+  // PRE hooks registered on CUSTOM, then ConnectorService.InvokeAction.
+  // Every receipt is stored like a Write receipt, and every change is
+  // recorded like an Extract change (POST hooks on EXTRACT, sinks), with
+  // Change.self_write set by the usual rule against the stored receipt.
+  rpc InvokeEntityAction(InvokeEntityActionRequest) returns (stream InvokeEntityActionResponse);
+}
+
+// Request to list actions on one entity or kind.
+message ListActionsRequest {
+  // What to list actions for.
+  oneof subject {
+    // A concrete entity.
+    EntityRef ref = 1;
+    // A kind.
+    KindRef kind = 2;
+  }
+}
+
+// Actions available.
+message ListActionsResponse {
+  // In Action enum order.
+  repeated ActionDescriptor actions = 1;
+}
+
+// Request to probe a connection.
+message ProbeConnectionRequest {
+  // What to probe.
+  oneof target {
+    // A saved connection; its catalog status is updated.
+    string connection_id = 1;
+    // An unsaved connection; nothing is stored.
+    InlineConnection inline = 2;
+  }
+  // Max evidence entities; 0 = connector default.
+  int32 limit = 3;
+}
+
+// Probe result.
+message ProbeConnectionResponse {
+  // The connector's answer.
+  ProbeResponse result = 1;
+}
+
+// Request to discover containers.
+message DiscoverEntitiesRequest {
+  // Saved connection to read through.
+  string connection_id = 1;
+  // Kinds to return; empty = every top_level kind.
+  repeated string kinds = 2;
+  // Children of this container instead of top-level ones; unset = top level.
+  EntityRef parent = 3;
+  // Maximum entities; 0 = no cap.
+  int32 limit = 4;
+  // Connector-declared options for DISCOVER.
+  google.protobuf.Any options = 5;
+}
+
+// One streamed container, or a hook outcome.
+message DiscoverEntitiesResponse {
+  // Exactly one of an entity or a hook outcome.
+  oneof event {
+    // A container.
+    Entity entity = 1;
+    // A hook finished.
+    HookOutcome hook = 2;
+  }
+}
+
+// Request to start an Extract run.
+message StartExtractRequest {
+  // Saved connection to crawl.
+  string connection_id = 1;
+  // Containers to cover; empty = every container the connection allows.
+  repeated EntityRef scope = 2;
+  // Kinds to emit; empty = every kind.
+  repeated string kinds = 3;
+  // When true, start from the stored checkpoint; when false, a full pass.
+  bool resume = 4;
+  // When true, large bodies may be left out of payloads.
+  bool metadata_only = 5;
+  // When true, the run reconciles what it enumerated in full; see the
+  // rule at the top of this file.
+  bool reconcile = 6;
+  // Connector-declared options for EXTRACT.
+  google.protobuf.Any options = 7;
+  // When true, access control is read too (ExtractRequest.include_security).
+  bool include_security = 8;
+  // What to do with an expired cursor; unset = FAIL.
+  ExpiredCursorPolicy on_expired_cursor = 9;
+  // Cursors to start from, in place of the stored checkpoint ("everything
+  // since this point"); overrides `resume`. The stored checkpoint is still
+  // merged when the run completes.
+  repeated ScopeCursor since = 10;
+}
+
+// Request to start a change feed.
+message StartWatchRequest {
+  // Saved connection to watch.
+  string connection_id = 1;
+  // Containers to cover; empty = every container the connection allows.
+  repeated EntityRef scope = 2;
+  // Kinds to emit; empty = every kind.
+  repeated string kinds = 3;
+  // When true, start from the stored checkpoint; when false, the first
+  // pass is a full pass.
+  bool resume = 4;
+  // When true, large bodies may be left out of payloads.
+  bool metadata_only = 5;
+  // When true, each pass reconciles what it enumerated in full; see the
+  // rule at the top of this file.
+  bool reconcile = 6;
+  // Connector-declared options for WATCH.
+  google.protobuf.Any options = 7;
+  // When true, access control is read too, in every pass.
+  bool include_security = 8;
+  // What to do with an expired cursor; unset = FAIL, which fails the run.
+  ExpiredCursorPolicy on_expired_cursor = 9;
+  // Wait between passes; unset = the connector's default.
+  google.protobuf.Duration poll_interval = 10;
+  // When true, no pass runs at start; the feed begins with events.
+  bool skip_initial_pass = 11;
+  // How often a pass enumerates every scope in full, so deletes no
+  // incremental pass reports are found; unset = never.
+  google.protobuf.Duration full_pass_interval = 12;
+  // Cursors to start from, in place of the stored checkpoint; overrides
+  // `resume`.
+  repeated ScopeCursor since = 13;
+}
+
+// The started change feed.
+message StartWatchResponse {
+  // The run, kind WATCH, state RUNNING.
+  Run run = 1;
+}
+
+// The started run.
+message StartExtractResponse {
+  // The run, state RUNNING.
+  Run run = 1;
+}
+
+// Request to read a run.
+message GetRunRequest {
+  // The run.
+  string run_id = 1;
+}
+
+// The run.
+message GetRunResponse {
+  // Current state.
+  Run run = 1;
+}
+
+// Filters for ListRuns. Empty filters match every run.
+message ListRunsRequest {
+  // Connection filter; empty = every connection.
+  string connection_id = 1;
+  // Kind filter; UNSPECIFIED = every kind.
+  RunKind kind = 2;
+  // State filter; UNSPECIFIED = every state.
+  RunState state = 3;
+  // Page size; 0 = server default.
+  int32 page_size = 4;
+  // Token from the previous page; empty = first page.
+  string page_token = 5;
+}
+
+// One page of runs.
+message ListRunsResponse {
+  // The runs, newest first.
+  repeated Run runs = 1;
+  // Token for the next page; empty when this is the last.
+  string next_page_token = 2;
+}
+
+// Request to stream a run's events.
+//
+// Every run frame is appended to a durable per-run event log before it is
+// sent, so a watch after a core restart is the same as a replay: the stream
+// resumes from after_sequence and, for a run still in progress, continues
+// live. A run interrupted by a restart resumes from its stored checkpoint
+// and appends to the same log. Log retention is implementation config.
+message WatchRunRequest {
+  // The run.
+  string run_id = 1;
+  // Replay frames with sequence greater than this; 0 = from the first frame.
+  int64 after_sequence = 2;
+  // When true, nothing is replayed: the stream starts with the next frame
+  // the run logs. For tailing a watch run without reading its history.
+  bool live_only = 3;
+}
+
+// One frame of a run stream.
+message WatchRunResponse {
+  // Exactly one of a connector event, a derived change, a hook outcome, a
+  // recorded pass, or the terminal marker.
+  oneof event {
+    // Connector event (change, entity error, scope or pass marker, source
+    // event).
+    ExtractEvent connector = 1;
+    // Change emitted by a POST hook or by the supersede rule, lineage filled.
+    Change derived = 2;
+    // A hook finished.
+    HookOutcome hook = 3;
+    // Last frame.
+    ExtractCompleted completed = 4;
+    // WATCH runs: a pass was recorded.
+    PassRecorded pass_recorded = 6;
+  }
+  // Position in the run's event log, starting at 1 and gapless; pass the
+  // last one seen as after_sequence to resume.
+  int64 sequence = 5;
+}
+
+// Request to cancel a run.
+message CancelRunRequest {
+  // The run.
+  string run_id = 1;
+}
+
+// The run after cancellation.
+message CancelRunResponse {
+  // State CANCELLED, or the terminal state it had already reached.
+  Run run = 1;
+}
+
+// Request to fetch one entity.
+message FetchEntityRequest {
+  // The entity; its connection_id selects the saved connection.
+  EntityRef ref = 1;
+  // Exact revision; empty = current.
+  string revision_id = 2;
+  // When true, content chunks follow the envelope.
+  bool include_content = 3;
+  // Caller's ceiling; 0 = no cap from the caller. Any server-side limit is
+  // implementation configuration.
+  int64 max_bytes = 4;
+  // Connector-declared options for FETCH.
+  google.protobuf.Any options = 5;
+  // When true, Entity.access is read and set.
+  bool include_security = 6;
+}
+
+// One frame of a core Fetch stream.
+message FetchEntityResponse {
+  // Exactly one of a connector frame or a hook outcome.
+  oneof event {
+    // Connector frame (envelope, chunk, completed).
+    FetchFrame frame = 1;
+    // A hook finished.
+    HookOutcome hook = 2;
+  }
+}
+
+// Request to read stored content.
+message ReadContentRequest {
+  // What to read.
+  oneof source {
+    // A claim check from Content.reference.
+    string reference = 1;
+    // The content of a recorded revision.
+    EntityRevision revision = 2;
+  }
+  // First byte to return; 0 = start.
+  int64 offset = 3;
+  // Bytes to return; 0 = to the end.
+  int64 length = 4;
+}
+
+// One frame of a content stream: the header first, then chunks.
+message ReadContentResponse {
+  // Exactly one of the header or a chunk.
+  oneof frame {
+    // Media type, total size and digest of the whole object.
+    Content header = 1;
+    // A slice of the bytes, in order.
+    bytes chunk = 2;
+  }
+}
+
+// Request to reconcile the rows of a connection that have no scope.
+message ReconcileEntitiesRequest {
+  // Connection to reconcile.
+  string connection_id = 1;
+  // The run (or PassRecorded.pass_run_id) to reconcile after: it names the
+  // markers and the begin_position the core kept for that pass, and is
+  // recorded on the rows deleted. What survives is every row seen since
+  // that position, by any run. FAILED_PRECONDITION when its
+  // connection-level sweep listed none of the asked kinds in full.
+  string run_id = 2;
+  // Kinds; empty = the enumerated_kinds of the run's connection-level
+  // sweep. Asked kinds the sweep did not list in full are left out.
+  repeated string kinds = 3;
+}
+
+// Request to reconcile the rows of one scope.
+message ReconcileEntityScopeRequest {
+  // Connection the scope belongs to.
+  string connection_id = 1;
+  // The run (or PassRecorded.pass_run_id) to reconcile after; see
+  // ReconcileEntitiesRequest.run_id. FAILED_PRECONDITION when it listed
+  // none of the asked kinds of the scope in full.
+  string run_id = 2;
+  // Kinds; empty = the scope's enumerated_kinds in that run. Asked kinds
+  // the sweep did not list in full are left out.
+  repeated string kinds = 3;
+  // The scope. Required.
+  EntityRef scope = 4;
+}
+
+// Scope reconcile result.
+message ReconcileEntityScopeResponse {
+  // Rows newly marked deleted.
+  int32 deleted = 1;
+  // Hook outcomes from this call.
+  repeated HookOutcome hooks = 2;
+}
+
+// Reconcile result.
+message ReconcileEntitiesResponse {
+  // Rows newly marked deleted.
+  int32 deleted = 1;
+  // Hook outcomes from this call.
+  repeated HookOutcome hooks = 2;
+}
+
+// The entity a transform acts on.
+message TransformInput {
+  // Exactly one source.
+  oneof source {
+    // A recorded revision; the core fetches its payload.
+    EntityRevision revision = 1;
+    // An inline envelope (payload set). Dry-run only.
+    Entity entity = 2;
+  }
+}
+
+// Request to map one entity.
+message MapEntityRequest {
+  // The input.
+  TransformInput input = 1;
+  // Which mapping.
+  oneof mapping {
+    // A stored transform holding a Mapping.
+    string transform_id = 2;
+    // An inline mapping. Dry-run only.
+    Mapping inline = 3;
+  }
+  // When true, outputs are recorded in the ledger and delivered to sinks.
+  // Requires a recorded input and a stored transform; otherwise
+  // INVALID_ARGUMENT. False = dry run, nothing is stored.
+  bool record = 4;
+}
+
+// One frame of a Map stream.
+message MapEntityResponse {
+  // Exactly one of a derived change, a hook outcome, or the terminal marker.
+  oneof event {
+    // One output (UPSERT), or a supersede tombstone (DELETE), lineage filled.
+    Change change = 1;
+    // A hook finished.
+    HookOutcome hook = 2;
+    // Last frame.
+    TransformCompleted completed = 3;
+  }
+}
+
+// Request to project one entity.
+message ProjectEntityRequest {
+  // The input.
+  TransformInput input = 1;
+  // Which projection.
+  oneof projection {
+    // A stored transform holding a Projection.
+    string transform_id = 2;
+    // An inline projection. Dry-run only.
+    Projection inline = 3;
+  }
+  // Same meaning as MapEntityRequest.record.
+  bool record = 4;
+}
+
+// One frame of a Project stream.
+message ProjectEntityResponse {
+  // Exactly one of the derived change, a hook outcome, or the terminal marker.
+  oneof event {
+    // The output, lineage filled.
+    Change change = 1;
+    // A hook finished.
+    HookOutcome hook = 2;
+    // Last frame.
+    TransformCompleted completed = 3;
+  }
+}
+
+// Which way to walk lineage.
+enum LineageDirection {
+  // Zero value; treated as UPSTREAM.
+  LINEAGE_DIRECTION_UNSPECIFIED = 0;
+  // Toward sources (what this was derived from).
+  LINEAGE_DIRECTION_UPSTREAM = 1;
+  // Toward derivatives (what was derived from this).
+  LINEAGE_DIRECTION_DOWNSTREAM = 2;
+}
+
+// Request to walk lineage.
+message GetLineageRequest {
+  // Starting revision.
+  EntityRevision revision = 1;
+  // Direction.
+  LineageDirection direction = 2;
+  // Hops to follow; 0 = the server's default. A value above the server's
+  // maximum is INVALID_ARGUMENT; there is no unbounded walk.
+  int32 depth = 3;
+  // Page size; 0 = server default.
+  int32 page_size = 4;
+  // Token from the previous page; empty = first page.
+  string page_token = 5;
+}
+
+// One derived_from edge.
+message LineageEdge {
+  // The derived revision.
+  EntityRevision derived = 1;
+  // The exact source revision it came from.
+  EntityRevision source = 2;
+  // Producer that created the edge.
+  Lineage via = 3;
+}
+
+// One page of the lineage graph reachable from the start.
+message GetLineageResponse {
+  // Edges, breadth-first from the start.
+  repeated LineageEdge edges = 1;
+  // Token for the next page; empty when this is the last.
+  string next_page_token = 2;
+}
+
+// Request to run one custom action.
+message InvokeEntityActionRequest {
+  // What to run it on.
+  oneof subject {
+    // An entity; its connector and connection are used.
+    EntityRef ref = 1;
+    // A saved connection, for an action that runs on no entity.
+    string connection_id = 2;
+  }
+  // Which action (CustomAction.custom_action_id).
+  string custom_action_id = 3;
+  // The action's request (CustomAction.request_type).
+  google.protobuf.Any request = 4;
+  // Caller's idempotency key, for mutating actions; empty = generated.
+  string idempotency_key = 5;
+}
+
+// One frame of a custom action's stream.
+message InvokeEntityActionResponse {
+  // Exactly one of a result, a change, a receipt or a hook outcome.
+  oneof event {
+    // One typed result (CustomAction.response_type).
+    google.protobuf.Any result = 1;
+    // An entity the action created, changed or deleted, as recorded.
+    Change change = 2;
+    // The receipt of one entity written.
+    WriteReceipt receipt = 3;
+    // A hook finished.
+    HookOutcome hook = 4;
+  }
+}

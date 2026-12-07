@@ -5,6 +5,7 @@ plugins {
 rootProject.name = "grpc-integration"
 
 include("grpc-sync-api")
+include("grpc-integration-api")
 include("grpc-sync-service")
 include("grpc-okf")
 include("grpc-output-spi")
