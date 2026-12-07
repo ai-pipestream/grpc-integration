@@ -21,6 +21,7 @@ import io.modelcontextprotocol.spec.McpSchema;
 import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Streamable HTTP MCP at {@code /mcp}, hosted on the same shaded Netty used
@@ -31,6 +32,9 @@ public final class McpHttpServer implements AutoCloseable {
 
     /** Streamable HTTP path served by Netty. */
     public static final String ENDPOINT = "/mcp";
+
+    /** Longest wait for the event loops to stop in {@link #close()}. */
+    private static final long SHUTDOWN_TIMEOUT_SECONDS = 15;
 
     private final Channel channel;
     private final EventLoopGroup boss;
@@ -116,8 +120,15 @@ public final class McpHttpServer implements AutoCloseable {
             channel.close().syncUninterruptibly();
         } catch (RuntimeException ignored) {
         }
-        workers.shutdownGracefully();
-        boss.shutdownGracefully();
+        // No quiet period: the channel is closed, so no task can arrive. Waiting
+        // for termination means the event loop threads are gone when close returns.
+        workers.shutdownGracefully(0, SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS).syncUninterruptibly();
+        boss.shutdownGracefully(0, SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS).syncUninterruptibly();
+    }
+
+    /** Whether both event loop groups have terminated. */
+    boolean terminated() {
+        return workers.isTerminated() && boss.isTerminated();
     }
 
     private static final class McpChannelHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
