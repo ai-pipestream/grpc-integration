@@ -1,0 +1,403 @@
+package ai.pipestream.integration.ledger;
+
+import ai.pipestream.integration.v1.Asset;
+import ai.pipestream.integration.v1.AssetPhase;
+import ai.pipestream.integration.v1.AssetStatus;
+import ai.pipestream.integration.v1.Checkpoint;
+import ai.pipestream.integration.v1.EntityRef;
+import ai.pipestream.integration.v1.HookRun;
+import ai.pipestream.integration.v1.ListAssetsRequest;
+import ai.pipestream.integration.v1.ScopeCursor;
+import ai.pipestream.integration.v1.UndeliveredFilter;
+import com.google.protobuf.Timestamp;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.time.InstantSource;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+
+import static ai.pipestream.integration.ledger.LedgerFixtures.asset;
+import static ai.pipestream.integration.ledger.LedgerFixtures.derived;
+import static ai.pipestream.integration.ledger.LedgerFixtures.ref;
+import static ai.pipestream.integration.ledger.LedgerFixtures.time;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
+
+/** DeleteAsset, Reconcile, ReconcileScope and the checkpoint. */
+class LedgerDeleteTest {
+
+    private static final EntityRef SITE = ref("site", "s1");
+    private static final EntityRef DRIVE = ref("drive", "d1");
+    private static final EntityRef ITEM = ref("item", "i1");
+    private static final EntityRef TEXT = ref("text", "i1#0");
+    private static final EntityRef OTHER_SITE = ref("site", "s2");
+    private static final EntityRef OTHER_DRIVE = ref("drive", "d2");
+
+    private final LedgerFixtures.TestClock clock = new LedgerFixtures.TestClock();
+    private Ledger ledger;
+
+    /** Opens the ledger the tests run against. */
+    Ledger open(InstantSource clock) throws Exception {
+        return new Ledger(clock);
+    }
+
+    @BeforeEach
+    void openLedger() throws Exception {
+        ledger = open(clock);
+    }
+
+    @AfterEach
+    void closeLedger() {
+        ledger.close();
+    }
+
+    private Asset record(Asset.Builder asset) {
+        return ledger.record(asset.build(), Optional.empty()).asset();
+    }
+
+    private Asset row(EntityRef ref) {
+        return ledger.get(ref).orElseThrow();
+    }
+
+    private static ScopeCursor cursor(EntityRef scope, String value) {
+        ScopeCursor.Builder cursor = ScopeCursor.newBuilder().setCursor(value);
+        if (scope != null) {
+            cursor.setScope(scope);
+        }
+        return cursor.build();
+    }
+
+    private static Checkpoint checkpoint(String runId, ScopeCursor... cursors) {
+        return Checkpoint.newBuilder().setConnectionId("c1").setRunId(runId)
+                .addAllCursors(List.of(cursors)).build();
+    }
+
+    /** A site with a drive, an item in it and a text derived from the item; a second site with a drive. */
+    private void recordTree() {
+        record(asset(SITE, "1").setObservedAt(time(100)));
+        record(asset(DRIVE, "1").setScope(SITE).setObservedAt(time(100)));
+        record(asset(ITEM, "1").setScope(DRIVE).setCursor("item-cursor").setObservedAt(time(100)));
+        record(derived(TEXT, "t1", ITEM, "1"));
+        record(asset(OTHER_SITE, "1"));
+        record(asset(OTHER_DRIVE, "1").setScope(OTHER_SITE));
+    }
+
+    // ---- DeleteAsset -----------------------------------------------------------
+
+    @Test
+    void aDeleteMarksTheRowWithNewPositionsAndEmptiesItsHookRuns() {
+        Asset live = record(asset(SITE, "1").setCursor("old"));
+        ledger.recordHookRun(SITE, HookRun.newBuilder().setHookId("h").setRevisionId("1").build(), 0);
+
+        List<Ledger.Deleted> marked = ledger.delete(SITE, "run-2", "new", Optional.empty());
+
+        assertThat(marked).hasSize(1);
+        Asset deleted = marked.get(0).asset();
+        assertThat(marked.get(0).cascaded()).isFalse();
+        assertThat(deleted.getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_DELETED);
+        assertThat(deleted.getPhase()).isEqualTo(AssetPhase.ASSET_PHASE_DELETE);
+        assertThat(deleted.hasDeletedAt()).isTrue();
+        assertThat(deleted.getRowVersion()).isGreaterThan(live.getRowVersion());
+        assertThat(deleted.getChangePosition()).isEqualTo(deleted.getRowVersion());
+        assertThat(deleted.getDeletedPosition()).isEqualTo(deleted.getRowVersion());
+        assertThat(deleted.getHookRunsList()).isEmpty();
+        assertThat(deleted.getRunId()).isEqualTo("run-2");
+        assertThat(deleted.getCursor()).isEqualTo("new");
+        assertThat(deleted.getRevisionId()).isEqualTo("1");
+        assertThat(row(SITE)).isEqualTo(deleted);
+        assertThat(ledger.revisions(SITE, 0, "").assets().get(0)).isEqualTo(deleted);
+    }
+
+    @Test
+    void aDeleteCascadesByScopeAndByLineageAllTheWayDown() {
+        recordTree();
+
+        List<Ledger.Deleted> marked = ledger.delete(SITE, "run-2", "", Optional.of(time(500)));
+
+        assertThat(marked).extracting(deleted -> deleted.asset().getRef())
+                .containsExactly(SITE, DRIVE, ITEM, TEXT);
+        assertThat(marked).extracting(Ledger.Deleted::cascaded)
+                .containsExactly(false, true, true, true);
+        assertThat(marked).extracting(deleted -> deleted.asset().getStatus())
+                .containsOnly(AssetStatus.ASSET_STATUS_DELETED);
+        assertThat(marked).extracting(deleted -> deleted.asset().getDeletedPosition())
+                .isSorted()
+                .doesNotHaveDuplicates();
+        assertThat(marked).allSatisfy(deleted -> {
+            assertThat(deleted.asset().getRowVersion()).isEqualTo(deleted.asset().getDeletedPosition());
+            assertThat(deleted.asset().getRunId()).isEqualTo("run-2");
+        });
+        assertThat(row(ITEM).getCursor()).isEqualTo("item-cursor");
+        assertThat(row(OTHER_SITE).getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_PENDING);
+        assertThat(row(OTHER_DRIVE).getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_PENDING);
+    }
+
+    @Test
+    void aDeleteMovesObservedAtOfEveryRowItMarksSoAnOlderFrameOfAChildIsLate() {
+        recordTree();
+
+        ledger.delete(SITE, "run-2", "", Optional.of(time(500)));
+        Ledger.Recorded older = ledger.record(
+                asset(ITEM, "2").setScope(DRIVE).setObservedAt(time(400)).build(), Optional.empty());
+
+        assertThat(List.of(row(SITE), row(DRIVE), row(ITEM), row(TEXT)))
+                .extracting(Asset::getObservedAt)
+                .containsOnly(time(500));
+        assertThat(older.late()).isTrue();
+        assertThat(row(ITEM).getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_DELETED);
+    }
+
+    @Test
+    void aDeleteWithNoObservedAtLeavesObservedAtAsItIs() {
+        recordTree();
+
+        ledger.delete(SITE, "run-2", "", Optional.empty());
+
+        assertThat(row(SITE).getObservedAt()).isEqualTo(time(100));
+        assertThat(row(TEXT).hasObservedAt()).isFalse();
+    }
+
+    @Test
+    void aCascadeFromAScopeRemovesItsCursorFromTheCheckpoint() {
+        recordTree();
+        ledger.putCheckpoint(checkpoint("run-1", cursor(null, "all"), cursor(SITE, "s"),
+                cursor(DRIVE, "d"), cursor(OTHER_DRIVE, "d2")), ledger.takePosition());
+
+        ledger.delete(SITE, "run-2", "", Optional.empty());
+
+        assertThat(ledger.checkpoint("c1").getCursorsList())
+                .containsExactly(cursor(null, "all"), cursor(OTHER_DRIVE, "d2"));
+    }
+
+    @Test
+    void aDeleteOlderThanTheRowIsLateAndMarksNothing() {
+        Asset live = record(asset(SITE, "1").setObservedAt(time(100)));
+
+        List<Ledger.Deleted> marked = ledger.delete(SITE, "run-2", "", Optional.of(time(50)));
+
+        assertThat(marked).isEmpty();
+        assertThat(row(SITE)).isEqualTo(live);
+    }
+
+    @Test
+    void aDeleteOfADeletedRowMarksNothingAndKeepsTheLaterObservedAt() {
+        record(asset(SITE, "1").setObservedAt(time(100)));
+        Asset deleted = ledger.delete(SITE, "run-2", "", Optional.of(time(200))).get(0).asset();
+
+        List<Ledger.Deleted> again = ledger.delete(SITE, "run-3", "", Optional.of(time(300)));
+
+        assertThat(again).isEmpty();
+        assertThat(row(SITE)).isEqualTo(deleted.toBuilder().setObservedAt(time(300)).build());
+    }
+
+    @Test
+    void aDatedDeleteOfAnUnknownEntityLeavesARowThatMakesOlderObservationsLate() {
+        List<Asset> streamed = new ArrayList<>();
+        ledger.watch(streamed::add);
+
+        List<Ledger.Deleted> marked = ledger.delete(SITE, "run-2", "", Optional.of(time(200)));
+        Ledger.Recorded older = ledger.record(asset(SITE, "1").setObservedAt(time(100)).build(),
+                Optional.empty());
+
+        assertThat(marked).isEmpty();
+        assertThat(streamed).isEmpty();
+        assertThat(older.late()).isTrue();
+        Asset row = row(SITE);
+        assertThat(row.getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_DELETED);
+        assertThat(row.getRevisionId()).isEmpty();
+        assertThat(row.getObservedAt()).isEqualTo(time(200));
+        assertThat(ledger.list(ListAssetsRequest.newBuilder()
+                .setUndelivered(UndeliveredFilter.newBuilder().setBindingId("b")).build()).assets())
+                .isEmpty();
+        List<Ledger.SnapshotPage> snapshot = new ArrayList<>();
+        ledger.snapshot("", ListAssetsRequest.getDefaultInstance(), 10, snapshot::add);
+        assertThat(snapshot).hasSize(1);
+        assertThat(snapshot.get(0).rows()).isEmpty();
+        assertThat(snapshot.get(0).last()).isTrue();
+    }
+
+    @Test
+    void anObservationNewerThanADatedDeleteOfAnUnknownEntityCreatesTheRow() {
+        ledger.delete(SITE, "run-2", "", Optional.of(time(200)));
+
+        Ledger.Recorded newer = ledger.record(asset(SITE, "1").setObservedAt(time(300)).build(),
+                Optional.empty());
+
+        assertThat(newer.written()).isTrue();
+        assertThat(newer.asset().getPhase()).isEqualTo(AssetPhase.ASSET_PHASE_INITIAL);
+        assertThat(newer.asset().getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_PENDING);
+        assertThat(newer.asset().hasFirstSeenAt()).isTrue();
+    }
+
+    @Test
+    void anUndatedDeleteOfAnUnknownEntityStoresNothing() {
+        assertThat(ledger.delete(SITE, "run-2", "", Optional.empty())).isEmpty();
+        assertThat(ledger.get(SITE)).isEmpty();
+    }
+
+    // ---- Reconcile -------------------------------------------------------------
+
+    @Test
+    void reconcileDeletesTheUnscopedRowsOfTheListedKindsNoRunHasSeenSinceThePassBegan() {
+        recordTree();
+        record(asset(ref("user", "u1"), "1"));
+        record(asset(ref("c2", "site", "s9"), "1"));
+        long begin = ledger.takePosition();
+        record(asset(OTHER_SITE, "1").setRunId("run-2"));
+
+        List<Ledger.Deleted> marked = ledger.reconcile("c1", "run-2", List.of("site"),
+                Optional.empty(), begin, Optional.of(time(900)));
+
+        assertThat(marked).extracting(deleted -> deleted.asset().getRef())
+                .containsExactly(SITE, DRIVE, ITEM, TEXT);
+        assertThat(marked).extracting(Ledger.Deleted::cascaded)
+                .containsExactly(false, true, true, true);
+        assertThat(marked.get(0).asset().getRunId()).isEqualTo("run-2");
+        assertThat(marked.get(0).asset().getObservedAt()).isEqualTo(time(900));
+        assertThat(row(OTHER_SITE).getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_PENDING);
+        assertThat(row(OTHER_DRIVE).getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_PENDING);
+        assertThat(row(ref("user", "u1")).getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_PENDING);
+        assertThat(row(ref("c2", "site", "s9")).getStatus())
+                .isEqualTo(AssetStatus.ASSET_STATUS_PENDING);
+    }
+
+    @Test
+    void reconcileLeavesRowsARunMarkedSeenOrRecordedSinceThePassBegan() {
+        record(asset(SITE, "1"));
+        record(asset(OTHER_SITE, "1"));
+        long begin = ledger.takePosition();
+        ledger.markSeen(SITE, "run-2");
+        record(asset(ref("site", "s3"), "1"));
+
+        List<Ledger.Deleted> marked = ledger.reconcile("c1", "run-2", List.of("site"),
+                Optional.empty(), begin, Optional.empty());
+
+        assertThat(marked).extracting(deleted -> deleted.asset().getRef()).containsExactly(OTHER_SITE);
+    }
+
+    @Test
+    void reconcileNeverTouchesScopedOrDerivedRowsDirectly() {
+        recordTree();
+        long begin = ledger.takePosition();
+        record(asset(SITE, "1"));
+        record(asset(OTHER_SITE, "1"));
+
+        List<Ledger.Deleted> marked = ledger.reconcile("c1", "run-2",
+                List.of("site", "drive", "item", "text"), Optional.empty(), begin, Optional.empty());
+
+        assertThat(marked).isEmpty();
+        assertThat(row(DRIVE).getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_PENDING);
+        assertThat(row(TEXT).getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_PENDING);
+    }
+
+    @Test
+    void reconcileRefusesARequestWithNoConnectionKindsOrBeginPosition() {
+        assertThat(reconcileStatus("", List.of("site"), 1)).isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(reconcileStatus("c1", List.of(), 1)).isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(reconcileStatus("c1", List.of("site"), 0)).isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+
+    private Status.Code reconcileStatus(String connectionId, List<String> kinds, long begin) {
+        return catchThrowableOfType(StatusRuntimeException.class,
+                () -> ledger.reconcile(connectionId, "run-2", kinds, Optional.empty(), begin,
+                        Optional.empty())).getStatus().getCode();
+    }
+
+    // ---- ReconcileScope --------------------------------------------------------
+
+    @Test
+    void reconcileScopeDeletesOnlyTheUnseenRowsOfThatScope() {
+        EntityRef seen = ref("item", "seen");
+        EntityRef elsewhere = ref("item", "elsewhere");
+        EntityRef unscoped = ref("item", "unscoped");
+        recordTree();
+        record(asset(seen, "1").setScope(DRIVE));
+        record(asset(elsewhere, "1").setScope(OTHER_DRIVE));
+        record(asset(unscoped, "1"));
+        long begin = ledger.takePosition();
+        record(asset(seen, "1").setScope(DRIVE));
+        Timestamp sweepStart = time(900);
+
+        List<Ledger.Deleted> marked = ledger.reconcile("c1", "run-2", List.of("item"),
+                Optional.of(DRIVE), begin, Optional.of(sweepStart));
+
+        assertThat(marked).extracting(deleted -> deleted.asset().getRef())
+                .containsExactly(ITEM, TEXT);
+        assertThat(marked).extracting(Ledger.Deleted::cascaded).containsExactly(false, true);
+        assertThat(row(ITEM).getObservedAt()).isEqualTo(sweepStart);
+        assertThat(List.of(row(seen), row(elsewhere), row(unscoped), row(DRIVE)))
+                .extracting(Asset::getStatus)
+                .containsOnly(AssetStatus.ASSET_STATUS_PENDING);
+    }
+
+    // ---- checkpoint ------------------------------------------------------------
+
+    @Test
+    void aConnectionWithNoCheckpointReadsAsOneWithNoCursors() {
+        assertThat(ledger.checkpoint("c1"))
+                .isEqualTo(Checkpoint.newBuilder().setConnectionId("c1").build());
+    }
+
+    @Test
+    void aCheckpointIsMergedByScope() {
+        recordTree();
+        long begin = ledger.takePosition();
+        ledger.putCheckpoint(checkpoint("run-1", cursor(null, "all-1"), cursor(DRIVE, "d-1"),
+                cursor(OTHER_DRIVE, "d2-1")), begin);
+
+        Ledger.Merged merged = ledger.putCheckpoint(
+                checkpoint("run-2", cursor(DRIVE, "d-2"), cursor(null, "all-2")), begin);
+
+        assertThat(merged.skippedScopes()).isEmpty();
+        assertThat(merged.checkpoint().getRunId()).isEqualTo("run-2");
+        assertThat(merged.checkpoint().hasUpdatedAt()).isTrue();
+        assertThat(merged.checkpoint().getCursorsList()).containsExactly(
+                cursor(null, "all-2"), cursor(DRIVE, "d-2"), cursor(OTHER_DRIVE, "d2-1"));
+        assertThat(ledger.checkpoint("c1")).isEqualTo(merged.checkpoint());
+    }
+
+    @Test
+    void theCursorOfAScopeDeletedAfterThePassBeganIsLeftOutThoughTheRowLivesAgain() {
+        recordTree();
+        long begin = ledger.takePosition();
+        ledger.delete(DRIVE, "run-9", "", Optional.empty());
+        record(asset(DRIVE, "1").setScope(SITE));
+
+        Ledger.Merged merged = ledger.putCheckpoint(
+                checkpoint("run-2", cursor(DRIVE, "d"), cursor(OTHER_DRIVE, "d2")), begin);
+
+        assertThat(merged.skippedScopes()).containsExactly(DRIVE);
+        assertThat(merged.checkpoint().getCursorsList()).containsExactly(cursor(OTHER_DRIVE, "d2"));
+    }
+
+    @Test
+    void theCursorOfAScopeDeletedBeforeThePassBeganIsStored() {
+        recordTree();
+        ledger.delete(DRIVE, "run-9", "", Optional.empty());
+        record(asset(DRIVE, "1").setScope(SITE));
+        long begin = ledger.takePosition();
+
+        Ledger.Merged merged = ledger.putCheckpoint(checkpoint("run-2", cursor(DRIVE, "d")), begin);
+
+        assertThat(merged.skippedScopes()).isEmpty();
+        assertThat(merged.checkpoint().getCursorsList()).containsExactly(cursor(DRIVE, "d"));
+    }
+
+    @Test
+    void aCheckpointNeedsItsConnectionRunAndBeginPosition() {
+        assertThat(putStatus(checkpoint("run-1").toBuilder().clearConnectionId().build(), 1))
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(putStatus(checkpoint(""), 1)).isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(putStatus(checkpoint("run-1"), 0)).isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+
+    private Status.Code putStatus(Checkpoint checkpoint, long begin) {
+        return catchThrowableOfType(StatusRuntimeException.class,
+                () -> ledger.putCheckpoint(checkpoint, begin)).getStatus().getCode();
+    }
+}

@@ -4,8 +4,8 @@ protobuf = "4.36.2"
 jackson = "2.23.0"
 log4j = "2.26.1"
 junit = "5.11.4"
-assertj = "3.27.3"
-kafka = "3.9.0"
+assertj = "3.27.7"
+kafka = "3.9.2"
 protobufPlugin = "0.10.1"
 mcp = "2.2.0"
 # mcp-core 2.2.0 declares reactor-core 3.9.0-RC1; the GA release train
@@ -36,7 +36,7 @@ mcp-bom = { module = "io.modelcontextprotocol.sdk:mcp-bom", version.ref = "mcp" 
 mcp-core = { module = "io.modelcontextprotocol.sdk:mcp-core", version.ref = "mcp" }
 reactor-bom = { module = "io.projectreactor:reactor-bom", version.ref = "reactor" }
 mcp-json-jackson2 = { module = "io.modelcontextprotocol.sdk:mcp-json-jackson2", version.ref = "mcp" }
-slf4j-jdk14 = { module = "org.slf4j:slf4j-jdk14", version = "2.0.16" }
+slf4j-jdk14 = { module = "org.slf4j:slf4j-jdk14", version = "2.0.20" }
 protobuf-java-util = { module = "com.google.protobuf:protobuf-java-util", version.ref = "protobuf" }
 awssdk-s3 = { module = "software.amazon.awssdk:s3", version.ref = "awssdk" }
 sqlite-jdbc = { module = "org.xerial:sqlite-jdbc", version = "3.49.1.0" }
