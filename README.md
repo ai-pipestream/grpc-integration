@@ -27,6 +27,9 @@ Group `ai.pipestream.integration`, version `0.1.0-SNAPSHOT`.
 | Module | Port | What it is |
 |---|---|---|
 | `grpc-sync-api` | | Ledger and connection catalog proto contract (`ai.pipestream.sync.v1`). |
+| `grpc-integration-api` | | Connector platform proto contract (`ai.pipestream.integration.v1`): entity envelope, connector, hook, sink, ledger, catalog and the per-entity facade. The ledger part is served by `grpc-integration-ledger` and the catalog part by `grpc-integration-catalog`; the rest is contract only. |
+| `grpc-integration-ledger` | | The contract's two ledger services (`LedgerService`, `LedgerWriteService`) as a library the core process will host. The ledger is kept in memory or in SQLite (`Ledger.open("jdbc:sqlite:<file>")`); in SQLite it survives a restart. |
+| `grpc-integration-catalog` | | The contract's `CatalogService` as a library the core process will host: connector, hook and sink registrations read from `Describe`, sink bindings, transforms, connections and the retained schema fingerprints, kept in memory or in SQLite (`Catalog.builder().jdbc("jdbc:sqlite:<file>")`). Secrets are stored sealed (`AesGcmSeal`, AES-256-GCM under a key the host supplies). `PutTransform` needs a `TransformCompiler`, and none is in this repository yet. |
 | `grpc-sync-service` | 9097 | Asset ledger plus `ConnectionService`. Memory or SQLite. |
 | `grpc-okf` | | Writer for Open Knowledge Format v0.2 bundles and a sibling WARC 1.1 archive. Sources plug in through `OkfCatalogSource`. Test fixtures carry a WARC parser. |
 | `grpc-output-spi` | | Output seam. Pick a store (filesystem, S3) and formats (OKF, protobuf, JSON, plus source formats). |
@@ -163,7 +166,7 @@ the wire, so they stay for now.
 
 ## MCP (Streamable HTTP)
 
-One server, one `/mcp` endpoint, MCP Java SDK 2.0.1 (spec 2025-11-25) on
+One server, one `/mcp` endpoint, MCP Java SDK 2.2.0 (spec 2025-11-25) on
 the same shaded Netty as the gRPC processes. Tool handlers run on virtual
 threads and consume the streaming gRPC RPCs, returning a bounded JSON
 summary.
@@ -192,6 +195,44 @@ SYNC_TABLE_TARGET=localhost:9097
 ./gradlew :grpc-mcp:run
 ```
 
+### Connector jars in the image
+
+`Dockerfile.mcp` runs `java -cp /opt/mcp/lib/*:/opt/mcp/ext/*`: `lib/` is
+grpc-mcp's own runtime and comes first, so a connector's tool jars in
+`/opt/mcp/ext` run on this core's protobuf-java, grpc, MCP SDK and Jackson,
+not on the versions they were built with. A jar there must be generated
+with protoc no newer than the core's protobuf-java (4.36.2) and
+protoc-gen-grpc-java no newer than the core's grpc (1.86.0), and compiled
+against mcp-core no newer than the core's (2.2.0). Protobuf generated
+classes check their runtime when they load: with newer gencode the class
+fails to initialize with `ProtobufRuntimeVersionException`, `tools/list`
+still answers, and the first `tools/call` that touches the message hangs
+until the client times out.
+
+The core's library modules publish `io.grpc:grpc-bom`,
+`com.google.protobuf:protobuf-bom`, `io.modelcontextprotocol.sdk:mcp-bom`
+and `io.projectreactor:reactor-bom` as `api` platforms, so a Gradle
+consumer's own modules of those families resolve to the core's release (or
+newer, if the consumer asks for newer). The Jackson platform (2.23.0) is
+on `implementation`, which Gradle publishes in the runtime variant only:
+a Gradle consumer's runtime classpath gets the Jackson 2.23.0 constraints,
+its compile classpath does not, so its own Jackson API (and that API's
+deprecations) stays at the version it declares.
+
+In the image, Jackson 2 classes in `lib/` (2.23.0) win over the same
+classes in `ext/`, so a connector built against a newer Jackson 2 runs on
+2.23.0. A Jackson module that only `ext/` has (a datatype or dataformat
+module, for example) loads from `ext/` and runs against `lib/`'s
+jackson-databind 2.23.0; if that module is newer than 2.23 it can call
+databind API that 2.23.0 lacks. Keep such modules at the core's Jackson
+release. Jackson 3 (`tools.jackson`) is a separate package and is not
+affected.
+
+`scripts/mcp-image-tool-call.sh IMAGE EXT_DIR TOOL [ARGUMENTS_JSON]` runs an
+image with a directory of tool jars in `/opt/mcp/ext`, lists the tools and
+calls one, and fails when the call does not answer or the server log shows
+a class initialization or linkage error.
+
 Do not call unbounded `Watch` from a tool; use `ListAssets`. Secrets are
 write-only. Get, list, and MCP rows return `hasToken`, never the token.
 
@@ -207,8 +248,10 @@ builds its own plugin zip with this jar inside.
 
 ## Proto lint (Buf)
 
-`grpc-sync-api` lints with Buf **STANDARD** plus **COMMENTS**. Codegen
-stays `protoc` via the Gradle protobuf plugin; Buf is lint-only.
+`grpc-sync-api` and `grpc-integration-api` lint with Buf **STANDARD** plus
+**COMMENTS**. Codegen stays `protoc` via the Gradle protobuf plugin; Buf is
+lint-only. `buf.lock` pins the `buf.build/googleapis/googleapis` module
+that `google/rpc/status.proto` comes from.
 
 ```
 buf lint

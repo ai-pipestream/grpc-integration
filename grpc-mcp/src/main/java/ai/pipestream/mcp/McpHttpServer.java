@@ -4,13 +4,18 @@ import io.grpc.netty.shaded.io.netty.bootstrap.ServerBootstrap;
 import io.grpc.netty.shaded.io.netty.channel.Channel;
 import io.grpc.netty.shaded.io.netty.channel.ChannelHandlerContext;
 import io.grpc.netty.shaded.io.netty.channel.ChannelInitializer;
+import io.grpc.netty.shaded.io.netty.channel.EventLoopGroup;
+import io.grpc.netty.shaded.io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.grpc.netty.shaded.io.netty.channel.SimpleChannelInboundHandler;
-import io.grpc.netty.shaded.io.netty.channel.nio.NioEventLoopGroup;
+import io.grpc.netty.shaded.io.netty.channel.nio.NioIoHandler;
 import io.grpc.netty.shaded.io.netty.channel.socket.SocketChannel;
+import io.grpc.netty.shaded.io.netty.channel.group.ChannelGroup;
+import io.grpc.netty.shaded.io.netty.channel.group.DefaultChannelGroup;
 import io.grpc.netty.shaded.io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.grpc.netty.shaded.io.netty.handler.codec.http.FullHttpRequest;
 import io.grpc.netty.shaded.io.netty.handler.codec.http.HttpObjectAggregator;
 import io.grpc.netty.shaded.io.netty.handler.codec.http.HttpServerCodec;
+import io.grpc.netty.shaded.io.netty.util.concurrent.GlobalEventExecutor;
 import io.modelcontextprotocol.server.McpServer;
 import io.modelcontextprotocol.server.McpServerFeatures;
 import io.modelcontextprotocol.server.McpSyncServer;
@@ -19,6 +24,7 @@ import io.modelcontextprotocol.spec.McpSchema;
 import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Streamable HTTP MCP at {@code /mcp}, hosted on the same shaded Netty used
@@ -30,15 +36,22 @@ public final class McpHttpServer implements AutoCloseable {
     /** Streamable HTTP path served by Netty. */
     public static final String ENDPOINT = "/mcp";
 
+    /** Longest wait, in all, for {@link #close()} to stop the connections and event loops. */
+    private static final long SHUTDOWN_TIMEOUT_SECONDS = 15;
+
+    private static final System.Logger LOG = System.getLogger(McpHttpServer.class.getName());
+
     private final Channel channel;
-    private final NioEventLoopGroup boss;
-    private final NioEventLoopGroup workers;
+    private final ChannelGroup connections;
+    private final EventLoopGroup boss;
+    private final EventLoopGroup workers;
     private final McpSyncServer mcp;
     private final int port;
 
-    private McpHttpServer(Channel channel, NioEventLoopGroup boss, NioEventLoopGroup workers,
-            McpSyncServer mcp, int port) {
+    private McpHttpServer(Channel channel, ChannelGroup connections, EventLoopGroup boss,
+            EventLoopGroup workers, McpSyncServer mcp, int port) {
         this.channel = channel;
+        this.connections = connections;
         this.boss = boss;
         this.workers = workers;
         this.mcp = mcp;
@@ -78,8 +91,9 @@ public final class McpHttpServer implements AutoCloseable {
         }
         McpSyncServer mcp = builder.build();
 
-        NioEventLoopGroup boss = new NioEventLoopGroup(1);
-        NioEventLoopGroup workers = new NioEventLoopGroup(2);
+        EventLoopGroup boss = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+        EventLoopGroup workers = new MultiThreadIoEventLoopGroup(2, NioIoHandler.newFactory());
+        ChannelGroup connections = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
         try {
             ServerBootstrap bootstrap = new ServerBootstrap()
                     .group(boss, workers)
@@ -87,6 +101,7 @@ public final class McpHttpServer implements AutoCloseable {
                     .childHandler(new ChannelInitializer<SocketChannel>() {
                         @Override
                         protected void initChannel(SocketChannel ch) {
+                            connections.add(ch);
                             ch.pipeline().addLast(new HttpServerCodec());
                             ch.pipeline().addLast(new HttpObjectAggregator(16 * 1024 * 1024));
                             ch.pipeline().addLast(new McpChannelHandler(transport));
@@ -95,7 +110,7 @@ public final class McpHttpServer implements AutoCloseable {
             Channel channel = bootstrap.bind(new InetSocketAddress("0.0.0.0", port)).sync()
                     .channel();
             int bound = ((InetSocketAddress) channel.localAddress()).getPort();
-            return new McpHttpServer(channel, boss, workers, mcp, bound);
+            return new McpHttpServer(channel, connections, boss, workers, mcp, bound);
         } catch (Exception e) {
             workers.shutdownGracefully();
             boss.shutdownGracefully();
@@ -110,12 +125,44 @@ public final class McpHttpServer implements AutoCloseable {
             mcp.close();
         } catch (Exception ignored) {
         }
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(SHUTDOWN_TIMEOUT_SECONDS);
         try {
             channel.close().syncUninterruptibly();
         } catch (RuntimeException ignored) {
         }
-        workers.shutdownGracefully();
-        boss.shutdownGracefully();
+        // The listening channel is closed, so no new connection arrives; the open
+        // ones close next. Tool threads can still queue a write, which the
+        // stopping event loops reject. No quiet period, both groups stop at
+        // once, and the wait is bounded: a loop that does not stop in time is
+        // reported, not waited on for good.
+        connections.close().awaitUninterruptibly(remainingMillis(deadline));
+        workers.shutdownGracefully(0, SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        boss.shutdownGracefully(0, SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        boolean stopped = workers.terminationFuture().awaitUninterruptibly(remainingMillis(deadline))
+                & boss.terminationFuture().awaitUninterruptibly(remainingMillis(deadline));
+        if (!stopped) {
+            LOG.log(System.Logger.Level.WARNING, "MCP server event loops did not stop within {0} s;"
+                    + " returning with them still running", SHUTDOWN_TIMEOUT_SECONDS);
+        }
+    }
+
+    private static long remainingMillis(long deadline) {
+        return Math.max(0, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+    }
+
+    /** Whether both event loop groups have terminated. */
+    boolean terminated() {
+        return workers.isTerminated() && boss.isTerminated();
+    }
+
+    /** The accepted connections that are still open. */
+    List<Channel> openConnections() {
+        return List.copyOf(connections);
+    }
+
+    /** The MCP server behind the endpoint. */
+    McpSyncServer mcpServer() {
+        return mcp;
     }
 
     private static final class McpChannelHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
@@ -145,7 +192,9 @@ public final class McpHttpServer implements AutoCloseable {
             Runnable close = ctx.channel().attr(NettyStreamableServerTransportProvider.LISTENING_CLOSE)
                     .getAndSet(null);
             if (close != null) {
-                close.run();
+                // Off the event loop: closing the stream takes its transport's
+                // lock, and the event loop must never wait for a lock.
+                Thread.startVirtualThread(close);
             }
         }
 

@@ -5,7 +5,8 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 MODULES = (
-    "grpc-sync-api", "grpc-sync-service", "grpc-okf", "grpc-output-spi",
+    "grpc-sync-api", "grpc-integration-api", "grpc-integration-ledger",
+    "grpc-integration-catalog", "grpc-sync-service", "grpc-okf", "grpc-output-spi",
     "grpc-output-filesystem", "grpc-output-s3", "grpc-mcp", "grpc-connect",
 )
 

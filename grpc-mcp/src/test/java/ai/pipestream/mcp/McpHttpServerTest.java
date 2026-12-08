@@ -15,7 +15,10 @@ import io.modelcontextprotocol.spec.McpSchema;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -32,6 +35,20 @@ class McpHttpServerTest {
         }
         if (grpc != null) {
             grpc.shutdownNow();
+        }
+    }
+
+    @Test
+    void closeFreesThePortAndStopsTheEventLoops() throws Exception {
+        McpHttpServer server = McpHttpServer.start(0, "test-mcp", List.of());
+        int port = server.port();
+
+        server.close();
+
+        assertThat(server.terminated()).isTrue();
+        try (ServerSocket socket = new ServerSocket()) {
+            socket.bind(new InetSocketAddress(port));
+            assertThat(socket.getLocalPort()).isEqualTo(port);
         }
     }
 
