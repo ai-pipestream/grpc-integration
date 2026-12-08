@@ -14,6 +14,21 @@ val runtimeJvmArgs = listOf(
 val registryUrl = "https://git.rokkon.com/api/packages/ai-pipestream/maven"
 val repoUrl = "https://github.com/ai-pipestream/grpc-integration"
 
+// Published to consumers (api on the library modules).
+val publishedAlignment = listOf(
+    libs.grpc.bom,
+    libs.protobuf.bom,
+    libs.mcp.bom,
+    libs.reactor.bom,
+)
+
+// Jackson stays out of the api set: no core module exposes jackson-databind
+// in its API (mcp-core brings only jackson-annotations), and an api Jackson
+// platform would move a consumer's own Jackson, and its deprecations, on
+// its compile classpath. On implementation it is still published in the
+// runtime variant, so consumers' runtime classpath gets it.
+val coreAlignment = publishedAlignment + libs.jackson.bom
+
 subprojects {
     group = "ai.pipestream.integration"
     version = "0.1.0-SNAPSHOT"
@@ -27,6 +42,20 @@ subprojects {
         dependencies {
             constraints {
                 add("implementation", "com.google.guava:guava:33.8.0-jre")
+            }
+            // grpc-java, protobuf-java, Jackson and the MCP SDK need every
+            // module of each family on one release, and mcp-core 2.2.0
+            // declares a release candidate of reactor-core that the reactor
+            // platform replaces with the GA release. The platforms align this
+            // build. The library modules also declare all but Jackson as api,
+            // so a consumer's own modules of these families, such as
+            // grpc-inprocess in its tests, resolve to the same release as
+            // this core on its compile and runtime classpaths.
+            coreAlignment.forEach { add("implementation", platform(it)) }
+        }
+        plugins.withType<JavaLibraryPlugin> {
+            dependencies {
+                publishedAlignment.forEach { add("api", platform(it)) }
             }
         }
         extensions.configure<JavaPluginExtension> {
@@ -47,6 +76,7 @@ subprojects {
         tasks.withType<Javadoc>().configureEach {
             // Generated protobuf contracts are not our comments.
             exclude("**/ai/pipestream/sync/v1/**")
+            exclude("**/ai/pipestream/integration/v1/**")
             options.encoding = "UTF-8"
             (options as StandardJavadocDocletOptions).apply {
                 addBooleanOption("Xdoclint:all", true)

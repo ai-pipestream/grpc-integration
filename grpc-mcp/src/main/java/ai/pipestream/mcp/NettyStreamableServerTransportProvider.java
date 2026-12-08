@@ -186,9 +186,27 @@ final class NettyStreamableServerTransportProvider implements McpStreamableServe
                 writeEmpty(ctx, request, HttpResponseStatus.ACCEPTED);
             } else if (message instanceof McpSchema.JSONRPCRequest jsonrpcRequest) {
                 SseTransport sse = startSse(ctx, sessionId);
-                session.responseStream(jsonrpcRequest, sse)
-                        .contextWrite(ctxReactor -> ctxReactor.put(McpTransportContext.KEY, transportContext))
-                        .block();
+                McpStreamableServerSession.McpStreamableServerSessionStream stream = session.responseStream(sse);
+                // A connection that ends while the request runs detaches the stream
+                // from the session (a stream that outlives its connection keeps the
+                // session looking busy), and so does the end of the request, as the
+                // SDK's servlet transport does on every async completion. The close
+                // listener runs on the event loop, so it hands the release to a
+                // virtual thread: the release takes the transport's lock, and the
+                // event loop must never wait for a lock. The listener is removed
+                // when the request ends, so a keep-alive connection does not
+                // collect one per request.
+                ChannelFutureListener releaseOnClose =
+                        closed -> Thread.startVirtualThread(stream::releaseTransport);
+                ctx.channel().closeFuture().addListener(releaseOnClose);
+                try {
+                    stream.handle(jsonrpcRequest)
+                            .contextWrite(ctxReactor -> ctxReactor.put(McpTransportContext.KEY, transportContext))
+                            .block();
+                } finally {
+                    ctx.channel().closeFuture().removeListener(releaseOnClose);
+                    stream.releaseTransport();
+                }
             } else {
                 writeError(ctx, request, HttpResponseStatus.INTERNAL_SERVER_ERROR,
                         McpSchema.ErrorCodes.INVALID_REQUEST, "Unknown message type");
@@ -366,8 +384,12 @@ final class NettyStreamableServerTransportProvider implements McpStreamableServe
                     String json = jsonMapper.writeValueAsString(message);
                     String id = messageId != null ? messageId : sessionId;
                     String frame = "id: " + id + "\nevent: " + MESSAGE_EVENT_TYPE + "\ndata: " + json + "\n\n";
-                    runOnEventLoop(ctx, () -> ctx.writeAndFlush(new DefaultHttpContent(
-                            Unpooled.copiedBuffer(frame, StandardCharsets.UTF_8))));
+                    // Queued, not awaited: waiting for the event loop while holding
+                    // the lock would deadlock against a close that the event loop runs.
+                    // Writes queued from one thread keep their order, and the lock
+                    // orders the threads.
+                    ctx.writeAndFlush(new DefaultHttpContent(
+                            Unpooled.copiedBuffer(frame, StandardCharsets.UTF_8)));
                 } catch (Exception e) {
                     sessions.remove(sessionId);
                     close();
@@ -396,7 +418,7 @@ final class NettyStreamableServerTransportProvider implements McpStreamableServe
                 }
                 closed = true;
                 ctx.channel().attr(LISTENING_CLOSE).set(null);
-                runOnEventLoop(ctx, () -> ctx.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT));
+                ctx.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT);
             } finally {
                 lock.unlock();
             }

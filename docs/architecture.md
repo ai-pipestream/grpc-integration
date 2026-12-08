@@ -35,7 +35,10 @@ rows not seen in that run become `DELETED`. The same process exposes
 record-probe. Connectors, MCP, and a future UI call that gRPC service;
 they do not open the store. `asset_id` is
 `{source}:{connection_id}:{kind}:{native_id}`. Reconcile is
-connection-scoped so two sites of one source do not delete each other.
+connection-scoped so two sites of one source do not delete each other,
+and `ReconcileScope` narrows it further to one `scope` within the
+connection (one drive read again from scratch while the others were read
+incrementally).
 
 When `OUTPUT_DIR` / `OKF_DIR` or `OUTPUT_S3_BUCKET` is set, each completed
 `Sync` writes crawl artifacts through the output SPI. `OutputStore`
@@ -65,7 +68,7 @@ Gradle composite build.
 | `grpc-sync-service` | 9097 | Netty + virtual-thread executor | `SyncTableService` + `ConnectionService` |
 | `grpc-mcp` | 8090 | Netty HTTP + virtual-thread handlers | Streamable HTTP; tools consume gRPC streams and return a bounded JSON summary |
 
-There is no JDK built-in MCP API. `grpc-mcp` uses MCP Java SDK 2.0.1
+There is no JDK built-in MCP API. `grpc-mcp` uses MCP Java SDK 2.2.0
 (spec 2025-11-25) on the same shaded Netty as the gRPC processes. Do
 not call unbounded `Watch` from an MCP tool.
 
