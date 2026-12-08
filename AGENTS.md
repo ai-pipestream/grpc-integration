@@ -52,9 +52,18 @@ results per caller.
 | [protomolt](https://git.rokkon.com/ai-pipestream/protomolt) (Forgejo is the source of truth; GitHub is a mirror) | The platform. Its repo service stores documents; the ACL work maps connector records into `repo/v1/DocumentSecurity` | `ai.protomolt.*` |
 | [protomolt-opensearch](https://github.com/ai-pipestream/protomolt-opensearch) | `protomolt-acl` OpenSearch plugin: runs beside the built-in Security plugin and filters search, count, msearch and document reads by the ACL fields | none (plugin) |
 
-`ai.pipestream.integration.v1` (the planned connector-platform contract:
-entity envelope, catalog, hooks, sinks, CEL Map / Project) is a design under
-review, tracked in grpc-confluence issues #11 to #21. It is not built yet.
+`ai.pipestream.integration.v1` (the connector-platform contract: entity
+envelope, connector service, catalog, hooks, sinks, ledger, CEL Map /
+Project) is signed off as revision 5 and its protos are in this repo's
+`grpc-integration-api` module. `grpc-integration-ledger` implements its two
+ledger services over a ledger kept in memory or in SQLite, and
+`grpc-integration-catalog` implements its `CatalogService` with secrets
+sealed at rest (both are libraries; no process hosts them yet, and the
+catalog stores no transform until a `TransformCompiler` exists). The other
+core services and each connector's `ConnectorService` are still to build,
+tracked in grpc-confluence issues #11 to #21. Connector payloads travel in it as
+`google.protobuf.Any` of types registered through the schema registry; the
+no-`Any` rule below is for the vendor contracts.
 
 ## 2. Where the code under review lives
 

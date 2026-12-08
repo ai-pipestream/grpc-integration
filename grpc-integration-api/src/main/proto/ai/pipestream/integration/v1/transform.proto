@@ -1,0 +1,129 @@
+syntax = "proto3";
+
+package ai.pipestream.integration.v1;
+
+import "ai/pipestream/integration/v1/entity.proto";
+import "google/protobuf/descriptor.proto";
+import "google/protobuf/timestamp.proto";
+
+option java_multiple_files = true;
+option java_package = "ai.pipestream.integration.v1";
+
+// ============================================================================
+// MAP AND PROJECT - built into the core, free for every connector.
+//
+// Both run generically over typed messages using registered descriptors and
+// CEL. Connectors implement neither. Definitions are stored, versioned and
+// fingerprinted through CatalogService (PutTransform); boot-time files may
+// seed them.
+//
+// Map builds on protomolt's mapper: text rules are the ProtoFieldMapper
+// grammar applied as map(source, target, rules); filter and selector are CEL
+// as in CelProtoMapper. CEL sees `source` (unpacked payload), `target` (the
+// output built so far), `envelope` (the source Entity) and `item` (the
+// current fan_out element). A Mapping a sink runs on a delivery bound with
+// resolve_access also sees three bindings built from DeliverRequest
+// .access_controls: `controls`, the resolved access-control entities of the
+// envelope's own access, each with its unpacked payload;
+// `ancestor_controls`, for a derived entity one such list per
+// EntityAccess.all_of entry, in order (a reader must pass every entry);
+// and `deleted_controls`, the refs of named controls whose rows are
+// deleted. The rule record here is a wire shape for those inputs, not a
+// byte-for-byte copy of the Java CelMappingRule.
+//
+// Project reuses protomolt's projection options verbatim: the output kind's
+// payload type carries (ai.protomolt.proto.projection.v1.sources / from /
+// default_from) and the core runs the same descriptor-driven projection with
+// the payload bound as `source`. No parallel projection language exists here.
+// ============================================================================
+
+// One mapping rule. Rules run in order; each sees the target built so far.
+message MappingRule {
+  // Optional boolean CEL expression; the rule is skipped when false.
+  string filter = 1;
+  // Optional CEL value expression written to target_path.
+  string selector = 2;
+  // Dotted path into the target message ("title", "body.text").
+  string target_path = 3;
+  // Text rules in protomolt's mapper grammar ("a.b = c.d", "x += y", "-z"),
+  // applied as map(source, target, rules) when selector is empty.
+  repeated string text_rules = 4;
+}
+
+// A mapping from one source payload type to one output kind, 1:M.
+message Mapping {
+  // Fully-qualified source payload type this mapping accepts.
+  string source_type = 1;
+  // The derived kind produced. Its payload_type is the target message; the
+  // mapping owns this kind.
+  EntityKind output_kind = 2;
+  // Required CEL string expression giving each output's native_id. Must be
+  // deterministic for the same input (e.g. "source.id + ':' + item.name").
+  string id = 3;
+  // Optional CEL expression returning a list. One output is produced per
+  // element, bound as `item`. Empty = exactly one output per input.
+  string fan_out = 4;
+  // Rules applied to each output, in order.
+  repeated MappingRule rules = 5;
+  // Descriptor set holding output_kind.payload_type when the core does not
+  // already know it.
+  google.protobuf.FileDescriptorSet types = 6;
+}
+
+// A projection from one source payload type to one output kind, 1:1.
+message Projection {
+  // Fully-qualified source payload type this projection accepts.
+  string source_type = 1;
+  // The derived kind produced. Its payload_type must carry protomolt
+  // projection options; the projection owns this kind. The output native_id
+  // is the source native_id.
+  EntityKind output_kind = 2;
+  // Descriptor set holding output_kind.payload_type and the projection
+  // option imports.
+  google.protobuf.FileDescriptorSet types = 3;
+}
+
+// A stored Map or Project definition.
+//
+// Transforms are traced through the schema registry: every stored version is
+// retained there content-addressed by `fingerprint`, alongside the descriptor
+// set it was compiled against (`schema_fingerprint`). Lineage records the
+// fingerprint as producer_version, so the definition behind any derived
+// entity can be re-read with GetTransform(fingerprint) even after the
+// transform is changed or deleted.
+message Transform {
+  // Unique id ("confluence.page-to-document"). No ':'.
+  string transform_id = 1;
+  // Human name.
+  string display_name = 2;
+  // Monotonic version the catalog assigns on every Put that changes the
+  // fingerprint. For display and ordering; lineage uses `fingerprint`.
+  int64 version = 3;
+  // Content address of the definition and its descriptor set, catalog-
+  // assigned; the schema registry key for this version and the
+  // Lineage.producer_version of its outputs. Storing an identical definition
+  // again returns the same fingerprint and version.
+  string fingerprint = 4;
+  // When this version was stored.
+  google.protobuf.Timestamp updated_at = 5;
+  // The definition.
+  oneof definition {
+    // A CEL mapping.
+    Mapping mapping = 6;
+    // A descriptor-driven projection.
+    Projection projection = 7;
+  }
+  // Registry fingerprint of the descriptor set the definition was compiled
+  // against (the definition's `types`), readable with GetSchema.
+  string schema_fingerprint = 8;
+}
+
+// Terminal frame of a Map or Project stream.
+message TransformCompleted {
+  // Inputs processed.
+  int32 inputs = 1;
+  // Entities produced (Map may produce 0..N per input; Project exactly 1).
+  int32 outputs = 2;
+  // Earlier outputs tombstoned by the supersede rule.
+  int32 superseded = 3;
+}
