@@ -1,0 +1,527 @@
+syntax = "proto3";
+
+package ai.pipestream.integration.v1;
+
+import "ai/pipestream/integration/v1/entity.proto";
+import "ai/pipestream/integration/v1/hook.proto";
+import "ai/pipestream/integration/v1/write.proto";
+import "google/protobuf/any.proto";
+import "google/protobuf/descriptor.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+import "google/rpc/status.proto";
+
+option java_multiple_files = true;
+option java_package = "ai.pipestream.integration.v1";
+
+// ============================================================================
+// CONNECTOR SERVICE - what a connector in any language implements.
+//
+// Eight pure gRPC operations: five reads, a write, a change feed and the
+// connector's own verbs. A connector keeps nothing between calls: every
+// call carries a ConnectionContext with the resolved typed settings and
+// secrets, and Extract and WatchChanges return the cursors the caller must hand
+// back. A WatchChanges stream may remember things while it is open; it must be
+// able to start again from the cursors alone. The core (reference
+// implementation) is a client of this service and adds hooks, the ledger,
+// sinks, Map and Project on top.
+//
+// This service sits beside the connector's own vendor service (for example
+// ai.pipestream.confluence.v1.ConfluenceService), which keeps serving the
+// whole source API with its own typed rpcs. Nothing the vendor service
+// offers is removed: what the generic actions do not cover is declared as
+// CustomActions.
+//
+// Errors are gRPC statuses with google.rpc.ErrorInfo
+// (domain "integration.pipestream.ai") in the details. Reasons:
+//   UPSTREAM_UNAUTHENTICATED  UNAUTHENTICATED      credentials rejected
+//   RATE_LIMITED              RESOURCE_EXHAUSTED   plus RetryInfo (429)
+//   CURSOR_EXPIRED            FAILED_PRECONDITION  metadata: scope asset_id
+//   CONTENT_TOO_LARGE         FAILED_PRECONDITION  caller's max_bytes exceeded
+//   WRITE_CONFLICT            FAILED_PRECONDITION  expected revision stale
+//   WRITE_UNSUPPORTED         FAILED_PRECONDITION  kind or capability (write)
+//   WRITE_INVALID_PATCH       INVALID_ARGUMENT     patch type or value
+//   WRITE_TARGET_MISSING      NOT_FOUND            target or parent gone
+//                                                  upstream
+//   WRITE_DEPENDENCY_FAILED   FAILED_PRECONDITION  a write it depends on
+//                                                  failed
+//   ACTION_UNSUPPORTED        UNIMPLEMENTED        WatchChanges or a custom
+//                                                  action the connector lacks
+// A failure of one entity inside an Extract stream is an EntityError event,
+// not a stream failure; a failure of one write inside a Write stream is a
+// WriteResponse.error, not a stream failure.
+// ============================================================================
+
+// A connector's self-description, returned by Describe and cached by the
+// catalog. Everything a generic UI or MCP layer needs to render the connector.
+message ConnectorDescriptor {
+  // Stable connector id ("confluence", "microsoft"). Also EntityRef.connector_id.
+  string connector_id = 1;
+  // Human name.
+  string display_name = 2;
+  // Connector build version, informational.
+  string version = 3;
+  // Fully-qualified type of the connector-owned settings message (non-secret
+  // configuration: base URL, tenant id, allowlists).
+  string settings_type = 4;
+  // Fully-qualified type of the connector-owned secrets message (tokens,
+  // client secrets). The catalog stores it write-only. Empty = no secrets.
+  string secrets_type = 5;
+  // Entity kinds this connector emits.
+  repeated EntityKind kinds = 6;
+  // Hooks the connector asks the core to register when it is registered. An
+  // empty HookRegistration.endpoint means the connector's own endpoint.
+  repeated HookRegistration hooks = 7;
+  // Closed descriptor set holding settings_type, secrets_type, every
+  // EntityKind.payload_type, ActionSupport.options_type, KindCapabilities
+  // .write_type and create_type, CustomAction request and response type,
+  // every event_types entry, and their imports. The core registers these
+  // types so it can resolve Any payloads, fingerprint schemas and compile
+  // CEL against them.
+  google.protobuf.FileDescriptorSet types = 8;
+  // Verbs of this connector beyond the generic actions.
+  repeated CustomAction custom_actions = 9;
+  // Fully-qualified types the connector may send as Change.cause,
+  // SourceEvent.event, ScopeCompleted.detail and PassCompleted.detail, held
+  // in `types`.
+  repeated string event_types = 10;
+}
+
+// One verb only this connector has (copy a page, restore a version, invite
+// a user), declared so a generic UI or MCP layer can list and run it with
+// no connector-specific code.
+message CustomAction {
+  // Id, unique within the connector ("copy_page"). No ':'.
+  string custom_action_id = 1;
+  // Human name for a UI.
+  string display_name = 2;
+  // Short description.
+  string description = 3;
+  // Kinds the action runs on; empty = it runs on the connection, not on an
+  // entity.
+  repeated string kinds = 4;
+  // Fully-qualified type of InvokeActionRequest.request, held in
+  // ConnectorDescriptor.types. Empty = the action takes no request.
+  string request_type = 5;
+  // Fully-qualified type of the results the action streams. Empty = none.
+  string response_type = 6;
+  // True when the action changes the upstream system. Such an action
+  // streams a WriteReceipt for every entity it wrote, before any Change of
+  // that entity, so the echo of the write is recognised (write.proto).
+  bool mutating = 7;
+}
+
+// The connector contract. Server reflection and gRPC health are expected
+// alongside it so descriptor-driven clients can discover the surface.
+service ConnectorService {
+  // Report kinds, links and the settings schema. Needs no connection.
+  rpc Describe(DescribeRequest) returns (DescribeResponse);
+
+  // Check that the connection's credentials reach the upstream API.
+  rpc Probe(ProbeRequest) returns (ProbeResponse);
+
+  // Stream top-level containers (or children of one container) the
+  // credentials can see. Upstream pagination stays hidden.
+  rpc Discover(DiscoverRequest) returns (stream DiscoverResponse);
+
+  // One bounded pass: zero or more changes and entity errors, one marker per
+  // completed scope, then exactly one terminal pass_completed. Never tails.
+  rpc Extract(ExtractRequest) returns (stream ExtractResponse);
+
+  // One entity: its envelope first, then content chunks when requested,
+  // then the terminal completion frame. Content of any size streams.
+  rpc Fetch(FetchRequest) returns (stream FetchResponse);
+
+  // Apply typed patches to upstream entities. Each request is answered
+  // exactly once, in any order, by the response with the same write_id
+  // (as SinkService.Deliver). Only kinds with KindCapabilities.write_type.
+  rpc Write(stream WriteRequest) returns (stream WriteResponse);
+
+  // A continuous change feed: a pass at start, then a pass each poll
+  // interval, and between passes the changes of upstream events the
+  // connector resolves at once. Every pass ends with a pass_completed
+  // carrying its cursors; the stream itself ends only when the caller
+  // cancels or it fails. The caller sends one `open` frame, then an `ack`
+  // as it finishes with what it received. Delivery is at least once:
+  // resuming from the cursors of the last pass_completed replays the pass
+  // changes that came after it, and the connector acknowledges a source
+  // event upstream (removes it from its queue) only once the frames it
+  // produced are acked. When the stream ends, events not acked go back to
+  // the queue and are delivered on the next stream.
+  // How upstream events reach the connector (a webhook receiver, a queue
+  // it drains, vendor subscriptions it keeps alive) is the connector's own
+  // configuration and vendor contract. UNIMPLEMENTED / ACTION_UNSUPPORTED
+  // when no kind lists ACTION_WATCH.
+  rpc WatchChanges(stream WatchChangesRequest) returns (stream WatchChangesResponse);
+
+  // Run one CustomAction. Streams typed results, the changes the action
+  // caused and, for a mutating action, one receipt per entity written.
+  rpc InvokeAction(InvokeActionRequest) returns (stream InvokeActionResponse);
+}
+
+// What a pass does with a stored cursor the source no longer accepts.
+enum ExpiredCursorPolicy {
+  // Zero value; treated as EXPIRED_CURSOR_POLICY_FAIL.
+  EXPIRED_CURSOR_POLICY_UNSPECIFIED = 0;
+  // Fail with FAILED_PRECONDITION / CURSOR_EXPIRED before any change of
+  // that scope is streamed, so an operator decides to run it in full.
+  EXPIRED_CURSOR_POLICY_FAIL = 1;
+  // Sweep that scope in full in the same pass. Its ScopeCompleted then
+  // sets `reswept` and lists the kinds in enumerated_kinds, and the core
+  // reconciles them whatever the request's `reconcile` says.
+  EXPIRED_CURSOR_POLICY_RESWEEP = 2;
+}
+
+// Request to describe the connector. No fields today.
+message DescribeRequest {}
+
+// The connector's self-description.
+message DescribeResponse {
+  // The descriptor.
+  ConnectorDescriptor connector = 1;
+}
+
+// Request to test a connection.
+message ProbeRequest {
+  // The connection to test; connection_id may be empty for an unsaved probe.
+  ConnectionContext connection = 1;
+  // Max evidence entities to return; 0 = connector default.
+  int32 limit = 2;
+}
+
+// Result of a probe.
+message ProbeResponse {
+  // True when the upstream API answered with these credentials.
+  bool ok = 1;
+  // Failure detail when ok is false. Never contains secrets.
+  string error_message = 2;
+  // The identity the credentials resolve to, when the source exposes one.
+  string identity = 3;
+  // Top-level entities seen as evidence (capped by ProbeRequest.limit).
+  repeated EntityRef evidence = 4;
+}
+
+// Request to list containers.
+message DiscoverRequest {
+  // The connection to read through.
+  ConnectionContext connection = 1;
+  // Kinds to return; empty = every top_level kind.
+  repeated string kinds = 2;
+  // When set, children of this container instead of top-level ones
+  // (drives of a site). Unset = top level.
+  EntityRef parent = 3;
+  // Maximum entities to emit; 0 = no cap.
+  int32 limit = 4;
+  // Connector-declared options (ActionSupport.options_type for DISCOVER),
+  // e.g. Confluence space keys. Unset = defaults.
+  google.protobuf.Any options = 5;
+}
+
+// One streamed container.
+message DiscoverResponse {
+  // The container entity (payload included, no Content bytes).
+  Entity entity = 1;
+}
+
+// Request to run one bounded pass.
+message ExtractRequest {
+  // The connection to crawl.
+  ConnectionContext connection = 1;
+  // Containers to cover; empty = every container the connection allows.
+  repeated EntityRef scope = 2;
+  // Kinds to emit; empty = every kind.
+  repeated string kinds = 3;
+  // Cursors a previous pass ended with: the stored checkpoint entries for the
+  // requested scopes (or the connection-wide entry). Empty = full pass. A
+  // cursor the source no longer accepts is handled by on_expired_cursor.
+  repeated ScopeCursor since = 4;
+  // When true, large text bodies may be left out of payloads and every
+  // emitted entity is marked partial. Content bytes are never inlined on
+  // Extract; binary kinds carry a Content reference.
+  bool metadata_only = 5;
+  // Run id stamped by the core. Connectors do not echo it; the core records
+  // it on every ledger row the pass touches.
+  string run_id = 6;
+  // Connector-declared options (ActionSupport.options_type for EXTRACT),
+  // e.g. Microsoft folder_path. Unset = defaults.
+  google.protobuf.Any options = 7;
+  // When true, access control is read too: ACCESS_CONTROL kinds are
+  // emitted and Entity.access is set on every kind with KindCapabilities
+  // .reports_access. When false, no security is read, Entity.access stays
+  // unset and those kinds are neither emitted nor listed in ScopeCompleted
+  // .enumerated_kinds, so nothing recorded for them changes. PRINCIPAL and
+  // MEMBERSHIP kinds are chosen like any other kind (`kinds`, `options`). A
+  // security route that is refused does not fail the pass: the owner's
+  // AclCompleteness is UNAVAILABLE.
+  bool include_security = 8;
+  // What to do with a cursor in `since` the source no longer accepts;
+  // unset = FAIL.
+  ExpiredCursorPolicy on_expired_cursor = 9;
+}
+
+// Marker for one completed sweep of a pass: one scope (one space, one
+// drive), or with `scope` unset what belongs to no container (the spaces or
+// sites themselves, users, groups). A sweep that was cut short sends none.
+// A scope marker lists kinds with EntityKind.scoped only and the
+// connection-level marker lists the others only; the core ignores a kind
+// listed on the wrong marker.
+message ScopeCompleted {
+  // The scope that finished; unset = the connection-level sweep.
+  EntityRef scope = 1;
+  // Connector-assigned id of this sweep, for logs and output layouts.
+  string snapshot_id = 2;
+  // Entities emitted per kind.
+  map<string, int64> entity_counts = 3;
+  // When the scope sweep started.
+  google.protobuf.Timestamp started_at = 4;
+  // When it completed.
+  google.protobuf.Timestamp completed_at = 5;
+  // The kinds the sweep listed in full: everything the scope holds of the
+  // kind was emitted or reported as an EntityError. The core reconciles
+  // exactly these kinds for this scope. Left out: a kind read only as
+  // changes since a cursor, a kind the pass did not read (lists without the
+  // option that sweeps them, security kinds without include_security), and
+  // a kind for which any listing call failed. Empty = nothing to reconcile.
+  // A kind may be listed in full while others are incremental (permission
+  // records read again on every pass).
+  repeated string enumerated_kinds = 6;
+  // Connector-typed detail of the sweep (one of ConnectorDescriptor
+  // .event_types); unset when there is none.
+  google.protobuf.Any detail = 7;
+  // True when the scope was swept in full because its cursor had expired
+  // (EXPIRED_CURSOR_POLICY_RESWEEP). The core then always reconciles the
+  // marker's enumerated_kinds.
+  bool reswept = 8;
+  // Extensible key-value metadata (extension-metadata map - see convention).
+  map<string, string> attributes = 99;
+}
+
+// One entity the pass could not read. The pass continues, and the core
+// marks the entity's row as seen by the run, so a reconcile never deletes
+// what merely failed to read.
+message EntityError {
+  // The entity (kind and native_id at least).
+  EntityRef ref = 1;
+  // Why, as a gRPC status with ErrorInfo details. Never contains secrets.
+  google.rpc.Status status = 2;
+}
+
+// A source event a WatchChanges stream passes on as it arrived, with no
+// Change: a record the connector does not turn into entities (an entry of
+// a change log), or an event it could not resolve.
+message SourceEvent {
+  // The event, as the connector's own typed message
+  // (ConnectorDescriptor.event_types).
+  google.protobuf.Any event = 1;
+  // Set when the connector tried to resolve the event and the source
+  // refused for good (permission denied, not found). The event is not
+  // retried. After a failure that may pass (UNAVAILABLE, a rate limit)
+  // the connector sends nothing and keeps the event in its queue, so it
+  // comes again. Never contains secrets. Unset = passed on by design.
+  google.rpc.Status unresolved = 2;
+}
+
+// Last frame of a connector Extract stream, and the end of each pass of a
+// WatchChanges stream.
+message PassCompleted {
+  // One cursor per scope the pass covered, or one connection-wide cursor.
+  // The core merges them into the stored checkpoint by scope: only the
+  // scopes listed here are replaced, other scopes keep their cursors.
+  repeated ScopeCursor cursors = 1;
+  // Entities emitted per kind over the whole pass.
+  map<string, int64> entity_counts = 2;
+  // Entity errors emitted over the whole pass.
+  int32 errors = 3;
+  // Pass number within a WatchChanges stream, from 1; 0 on Extract.
+  int64 pass = 4;
+  // When the pass started.
+  google.protobuf.Timestamp started_at = 5;
+  // When the pass completed.
+  google.protobuf.Timestamp completed_at = 6;
+  // Connector-typed detail of the pass, such as what started it and what
+  // it holds for a later pass (one of ConnectorDescriptor.event_types);
+  // unset when there is none. For logs only: the core neither stores it
+  // nor sends it back. An event the connector holds for a later pass stays
+  // in its queue until the frames that pass produces for it are acked.
+  google.protobuf.Any detail = 7;
+  // True when the pass swept every scope it covered in full, using no
+  // cursor: a pass started without cursors, or a full pass of a
+  // WatchChanges stream (full_pass_interval).
+  bool full = 8;
+  // Extensible key-value metadata (extension-metadata map - see convention).
+  map<string, string> attributes = 99;
+}
+
+// One event of an Extract or WatchChanges stream. Shared by the connector streams
+// and the core run stream so clients parse them the same way.
+message ExtractEvent {
+  // Exactly one of a change, an entity error, a scope marker, a pass
+  // marker, or a source event.
+  oneof event {
+    // One upsert or delete.
+    Change change = 1;
+    // One entity failed; the pass continues.
+    EntityError entity_error = 2;
+    // One scope finished.
+    ScopeCompleted scope_completed = 3;
+    // End of a pass: the last frame of an Extract stream, one per pass of
+    // a WatchChanges stream.
+    PassCompleted pass_completed = 4;
+    // WatchChanges only: a source event passed on with no change.
+    SourceEvent source_event = 5;
+  }
+}
+
+// One frame of a connector Extract stream.
+message ExtractResponse {
+  // The event.
+  ExtractEvent event = 1;
+}
+
+// Request to read one entity.
+message FetchRequest {
+  // The connection to read through.
+  ConnectionContext connection = 1;
+  // The entity.
+  EntityRef ref = 2;
+  // Exact upstream revision to read; empty = current. Needs
+  // KindCapabilities.supports_revision_fetch.
+  string revision_id = 3;
+  // When true, Content bytes follow the envelope as chunks.
+  bool include_content = 4;
+  // Caller's ceiling: refuse (FAILED_PRECONDITION / CONTENT_TOO_LARGE)
+  // content larger than this. 0 = no cap from the caller. Any server-side
+  // limit is implementation configuration, never a contract default.
+  int64 max_bytes = 5;
+  // Connector-declared options (ActionSupport.options_type for FETCH), e.g.
+  // Confluence body format. Unset = defaults, which yield the canonical
+  // envelope; options that change the payload representation yield an
+  // envelope the connector marks partial.
+  google.protobuf.Any options = 6;
+  // When true, the entity's Entity.access is read and set.
+  bool include_security = 7;
+}
+
+// Terminal frame of a Fetch stream.
+message FetchCompleted {
+  // Bytes streamed in content chunks (0 when none were requested).
+  int64 content_bytes = 1;
+  // SHA-256 hex of the streamed bytes; empty when none were streamed.
+  string sha256 = 2;
+}
+
+// One frame of a Fetch stream, shared by connector and core facade.
+message FetchFrame {
+  // The envelope comes first, then zero or more chunks, then completed.
+  oneof frame {
+    // The entity envelope (payload included, Content without inline bytes).
+    Entity entity = 1;
+    // A slice of the content bytes, in order. Chunk size is the server's
+    // choice; no total size is implied.
+    bytes content_chunk = 2;
+    // Last frame.
+    FetchCompleted completed = 3;
+  }
+}
+
+// One frame of a connector Fetch stream.
+message FetchResponse {
+  // The frame.
+  FetchFrame frame = 1;
+}
+
+// First frame of a WatchChanges stream.
+message WatchOpen {
+  // The connection to watch.
+  ConnectionContext connection = 1;
+  // Containers to cover; empty = every container the connection allows.
+  repeated EntityRef scope = 2;
+  // Kinds to emit; empty = every kind.
+  repeated string kinds = 3;
+  // Cursors to start from: the stored checkpoint entries for the requested
+  // scopes. Empty = the first pass is a full pass.
+  repeated ScopeCursor since = 4;
+  // Same meaning as ExtractRequest.metadata_only, for every pass.
+  bool metadata_only = 5;
+  // Run id stamped by the core.
+  string run_id = 6;
+  // Connector-declared options (ActionSupport.options_type for WATCH).
+  google.protobuf.Any options = 7;
+  // Same meaning as ExtractRequest.include_security, for every pass.
+  bool include_security = 8;
+  // What to do with an expired cursor; unset = FAIL, which ends the stream.
+  ExpiredCursorPolicy on_expired_cursor = 9;
+  // Wait between passes; unset = the connector's default.
+  google.protobuf.Duration poll_interval = 10;
+  // When true, no pass runs at start; the stream begins with events. The
+  // core sets it only on the first open of a run, never when it opens the
+  // stream again after a failure.
+  bool skip_initial_pass = 11;
+  // How often a pass enumerates every scope in full, so deletes no
+  // incremental pass reports are found; unset = never.
+  google.protobuf.Duration full_pass_interval = 12;
+  // When the run's last full pass completed (PassCompleted.completed_at
+  // of the last recorded pass with `full`), filled by the core, so the
+  // interval is kept across streams; unset = none yet.
+  google.protobuf.Timestamp last_full_pass_at = 13;
+}
+
+// The caller is done with every frame up to one sequence: each change is
+// recorded, every POST hook invocation on it has ended, and the
+// FAIL_ACTION ones completed.
+message WatchAck {
+  // WatchChangesResponse.sequence of the last such frame. The connector
+  // may now acknowledge upstream the source events behind the frames up to
+  // it. Sequences belong to one stream; an ack never refers to an earlier
+  // stream.
+  int64 through_sequence = 1;
+}
+
+// One frame from the caller of a WatchChanges stream.
+message WatchChangesRequest {
+  // `open` first and once, then acks.
+  oneof frame {
+    // Opens the feed.
+    WatchOpen open = 1;
+    // Acknowledges recorded frames.
+    WatchAck ack = 2;
+  }
+}
+
+// One frame of a connector WatchChanges stream.
+message WatchChangesResponse {
+  // The event.
+  ExtractEvent event = 1;
+  // Position within this stream, from 1, increasing by one per frame.
+  int64 sequence = 2;
+}
+
+// Request to run one custom action.
+message InvokeActionRequest {
+  // The connection to run under.
+  ConnectionContext connection = 1;
+  // Which action (CustomAction.custom_action_id).
+  string custom_action_id = 2;
+  // The entity to run on; unset for an action on the connection.
+  EntityRef target = 3;
+  // The action's request (CustomAction.request_type).
+  google.protobuf.Any request = 4;
+  // Caller's idempotency key, for mutating actions.
+  string idempotency_key = 5;
+  // Run id for correlation.
+  string run_id = 6;
+}
+
+// One frame of a custom action's output. The receipt of an entity comes
+// before any change of that entity.
+message InvokeActionResponse {
+  // Exactly one of a typed result, a change, or a write receipt.
+  oneof output {
+    // One result (CustomAction.response_type).
+    google.protobuf.Any result = 1;
+    // An entity the action created, changed or deleted, as read after it.
+    Change change = 2;
+    // Mutating actions: the receipt of one entity written.
+    WriteReceipt receipt = 3;
+  }
+}

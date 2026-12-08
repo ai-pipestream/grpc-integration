@@ -1,0 +1,432 @@
+syntax = "proto3";
+
+package ai.pipestream.integration.v1;
+
+import "ai/pipestream/integration/v1/entity.proto";
+import "ai/pipestream/integration/v1/hook.proto";
+import "google/protobuf/any.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+import "google/rpc/status.proto";
+
+option java_multiple_files = true;
+option java_package = "ai.pipestream.integration.v1";
+
+// Write: create, update or delete an upstream entity through its connector,
+// and the built-in sinks that drive it.
+//
+// A Write stream carries frames. Each write starts with a WriteHeader,
+// optionally followed by content chunks and a WriteContentEnd, all keyed by
+// write_id. Each write is answered once by a WriteResponse with the same
+// write_id. Patches are typed messages packed as Any; their types are
+// declared in KindCapabilities and registered in the schema registry.
+//
+// Echo suppression: the receipt of an accepted write is stored on the
+// ledger row (Asset.last_write); a dry run stores none, so it never hides
+// the receipt of a real write. When a later observation of the entity
+// carries the revision_id of that receipt, the only change is what the
+// platform wrote: the core marks the Change self_write, records the row,
+// and POST hooks, the supersede rule and writeback bindings skip it. The
+// row also keeps which binding wrote (Asset.last_write_binding_id): when
+// that is a publish binding with parse_published, POST hooks run on the
+// echo all the same. A
+// hook registered content_keyed is also skipped when a new revision
+// carries the content_revision_id it last ran on, which covers a write
+// that changed metadata only.
+//
+// Errors (gRPC status + ErrorInfo, domain "integration.pipestream.ai"):
+//   WRITE_CONFLICT       FAILED_PRECONDITION  expected_revision_id is stale
+//   WRITE_UNSUPPORTED    FAILED_PRECONDITION  operation not supported for the kind
+//   WRITE_INVALID_PATCH  INVALID_ARGUMENT     patch type or value rejected
+//   WRITE_TARGET_MISSING NOT_FOUND            target or parent not found
+//   WRITE_DEPENDENCY_FAILED FAILED_PRECONDITION a write it depends on failed
+//   RATE_LIMITED         RESOURCE_EXHAUSTED   upstream 429, with RetryInfo
+//   (upstream 503)       UNAVAILABLE          with RetryInfo
+
+// The kind of write.
+enum WriteOperation {
+  // Zero value; treated as UPDATE.
+  WRITE_OPERATION_UNSPECIFIED = 0;
+  // Create a new entity under WriteHeader.parent.
+  WRITE_OPERATION_CREATE = 1;
+  // Change an existing entity.
+  WRITE_OPERATION_UPDATE = 2;
+  // Delete an existing entity.
+  WRITE_OPERATION_DELETE = 3;
+}
+
+// How a delete is applied upstream.
+enum DeleteMode {
+  // Zero value; treated as RECYCLE.
+  DELETE_MODE_UNSPECIFIED = 0;
+  // Move to the recycle bin or trash.
+  DELETE_MODE_RECYCLE = 1;
+  // Delete permanently.
+  DELETE_MODE_PERMANENT = 2;
+}
+
+// What a write does with a value the target cannot hold as is.
+enum FitPolicy {
+  // Zero value; treated as FIT_POLICY_STRICT.
+  FIT_POLICY_UNSPECIFIED = 0;
+  // Refuse the write (WRITE_INVALID_PATCH).
+  FIT_POLICY_STRICT = 1;
+  // Cut the value to the target's limit.
+  FIT_POLICY_TRUNCATE = 2;
+  // Store the full value in the configured spill field.
+  FIT_POLICY_SPILL = 3;
+  // Reshape the value to the target's rules, such as label case.
+  FIT_POLICY_NORMALIZE = 4;
+  // Store the value in a fallback type, such as text for an unresolved
+  // person.
+  FIT_POLICY_FALLBACK = 5;
+  // Skip the value.
+  FIT_POLICY_DROP = 6;
+}
+
+// Fit policy for one target field of a write.
+message FieldFitPolicy {
+  // Target field in the connector's vocabulary (a column internal name, a
+  // property key, a label); empty = the default for every field.
+  string target_field = 1;
+  // Policy for the field.
+  FitPolicy policy = 2;
+  // Field that receives the full value when the policy is SPILL.
+  string spill_field = 3;
+}
+
+// Why a value was not stored exactly as given. A connector that writes a
+// visible tag on the document uses the case as the tag.
+enum WriteNoteCase {
+  // Zero value; not set.
+  WRITE_NOTE_CASE_UNSPECIFIED = 0;
+  // The value was cut short.
+  WRITE_NOTE_CASE_TRUNCATED = 1;
+  // The value was stored in a spill field.
+  WRITE_NOTE_CASE_SPILLED = 2;
+  // The value was reshaped, by the connector or by the target.
+  WRITE_NOTE_CASE_NORMALIZED = 3;
+  // The value was stored in a fallback type.
+  WRITE_NOTE_CASE_FALLBACK = 4;
+  // The key had no target field and went to the overflow field.
+  WRITE_NOTE_CASE_UNMAPPED = 5;
+  // The value was not stored.
+  WRITE_NOTE_CASE_DROPPED = 6;
+  // Some calls of a multi-call write failed; the others stay written.
+  WRITE_NOTE_CASE_PARTIAL = 7;
+  // A copy was edited in the target and differs from its source of record.
+  WRITE_NOTE_CASE_DIVERGED = 8;
+  // A copy the platform wrote no longer carries its source-of-record marker.
+  WRITE_NOTE_CASE_MARKER_MISSING = 9;
+}
+
+// One deviation from the given value in one write.
+message WriteNote {
+  // What happened.
+  WriteNoteCase note_case = 1;
+  // Target field in the connector's vocabulary.
+  string target_field = 2;
+  // Path of the patch field the value came from.
+  string source_field = 3;
+  // Policy that allowed it.
+  FitPolicy policy = 4;
+  // One-line description for people.
+  string message = 5;
+  // Size of the value before the write, in bytes.
+  int64 original_bytes = 6;
+  // Size of the value as stored, in bytes.
+  int64 stored_bytes = 7;
+  // SHA-256 of the original value, lowercase hex.
+  string original_sha256 = 8;
+  // Where the full value was stored when spilled.
+  string spill_location = 9;
+}
+
+// First frame of one write.
+message WriteHeader {
+  // Unique within the stream; echoed on the response.
+  string write_id = 1;
+  // The connection to write through.
+  ConnectionContext connection = 2;
+  // What to do; unset = UPDATE.
+  WriteOperation operation = 3;
+  // The entity to change or delete. Unset on CREATE.
+  EntityRef target = 4;
+  // The container to create in (folder, library, space, parent page).
+  // CREATE only.
+  EntityRef parent = 5;
+  // Revision the caller believes is current; empty = unconditional.
+  string expected_revision_id = 6;
+  // The typed patch: the kind's create_type on CREATE, write_type on
+  // UPDATE. Unset on DELETE.
+  google.protobuf.Any patch = 7;
+  // Describes the content bytes that follow; unset = no content.
+  Content content = 8;
+  // Caller's idempotency key.
+  string idempotency_key = 9;
+  // Validate and resolve, write nothing.
+  bool dry_run = 10;
+  // Run id for correlation.
+  string run_id = 11;
+  // How a DELETE is applied; unset = RECYCLE.
+  DeleteMode delete_mode = 12;
+  // What to do with values the target cannot hold as given; a field with
+  // no entry, and no default entry, is STRICT. Every value not stored as
+  // given is reported as a WriteNote on the receipt.
+  repeated FieldFitPolicy fit_policies = 13;
+  // CREATE of a copy: the original it is made from. The connector writes
+  // it upstream as the copy's marker and reports it back as Entity
+  // .source_of_record when it reads the copy.
+  SourceOfRecord source_of_record = 14;
+  // write_ids sent earlier on this stream that must succeed first. A write
+  // whose dependency failed is answered FAILED_PRECONDITION /
+  // WRITE_DEPENDENCY_FAILED and not attempted.
+  repeated string depends_on = 15;
+  // CREATE only: create under the entity an earlier write of this stream
+  // created, in place of `parent`. Implies a dependency on that write.
+  string parent_write_id = 16;
+}
+
+// A slice of the content bytes of one write, in order.
+message WriteContentChunk {
+  // The write this chunk belongs to.
+  string write_id = 1;
+  // The bytes.
+  bytes data = 2;
+}
+
+// Last frame of a write that carries content.
+message WriteContentEnd {
+  // The write this frame ends.
+  string write_id = 1;
+  // SHA-256 hex of all chunks; empty = not checked.
+  string sha256 = 2;
+}
+
+// One frame of a Write stream.
+message WriteRequest {
+  // The frame.
+  oneof frame {
+    // Starts a write.
+    WriteHeader header = 1;
+    // Content bytes.
+    WriteContentChunk chunk = 2;
+    // Ends a write's content.
+    WriteContentEnd end = 3;
+  }
+}
+
+// Result of one accepted write.
+message WriteReceipt {
+  // Upstream revision after the write.
+  string revision_id = 1;
+  // Upstream content revision after the write; empty = same as revision_id.
+  string content_revision_id = 2;
+  // True when nothing changed upstream.
+  bool unchanged = 3;
+  // Connector receipt for logs.
+  string receipt = 4;
+  // Connector-typed detail; unset when there is none.
+  google.protobuf.Any detail = 5;
+  // Non-fatal issues.
+  repeated google.rpc.Status warnings = 6;
+  // When the upstream accepted the write.
+  google.protobuf.Timestamp written_at = 7;
+  // The idempotency key the write ran under.
+  string idempotency_key = 8;
+  // True when answered from a dedupe record.
+  bool replayed = 9;
+  // The entity written; on CREATE, the new entity.
+  EntityRef entity = 10;
+  // Link to the entity in the upstream UI; empty when unknown.
+  string web_url = 11;
+  // Content bytes committed upstream.
+  int64 content_bytes = 12;
+  // Every value that was not stored exactly as given; empty when all were.
+  repeated WriteNote notes = 13;
+}
+
+// Progress of a write that carries content.
+message WriteProgress {
+  // Bytes committed upstream so far.
+  int64 committed_bytes = 1;
+}
+
+// Answer to one write.
+message WriteResponse {
+  // The write's write_id.
+  string write_id = 1;
+  // Progress, or exactly one final receipt or error.
+  oneof outcome {
+    // Accepted; final.
+    WriteReceipt ack = 2;
+    // Failed; final.
+    google.rpc.Status error = 3;
+    // Content progress; not final.
+    WriteProgress progress = 4;
+  }
+}
+
+// Request of EntityService.WriteEntity: one write without content.
+message WriteEntityRequest {
+  // The entity to change or delete; for CREATE, the parent.
+  EntityRef ref = 1;
+  // Revision the caller believes is current; empty = unconditional.
+  string expected_revision_id = 2;
+  // Use the ledger's last-seen revision as expected_revision_id.
+  bool expect_recorded_revision = 3;
+  // The typed patch.
+  google.protobuf.Any patch = 4;
+  // Caller's idempotency key; empty = generated.
+  string idempotency_key = 5;
+  // Validate without writing.
+  bool dry_run = 6;
+  // What to do; unset = UPDATE.
+  WriteOperation operation = 7;
+  // How a DELETE is applied; unset = RECYCLE.
+  DeleteMode delete_mode = 8;
+  // Fit policies (WriteHeader.fit_policies).
+  repeated FieldFitPolicy fit_policies = 9;
+}
+
+// Result of EntityService.WriteEntity.
+message WriteEntityResponse {
+  // The connector's receipt.
+  WriteReceipt receipt = 1;
+  // PRE hook outcomes.
+  repeated HookOutcome hooks = 2;
+}
+
+// How the writeback sink finds the entity to write to.
+enum WritebackTargetMode {
+  // Zero value; treated as LINEAGE_ROOT.
+  WRITEBACK_TARGET_MODE_UNSPECIFIED = 0;
+  // The unique depth-0 ancestor in the lineage.
+  WRITEBACK_TARGET_MODE_LINEAGE_ROOT = 1;
+  // The direct derived_from entries.
+  WRITEBACK_TARGET_MODE_DIRECT_SOURCE = 2;
+  // WritebackTarget.target_expression names the target.
+  WRITEBACK_TARGET_MODE_EXPRESSION = 3;
+}
+
+// Target resolution for the writeback sink.
+message WritebackTarget {
+  // How the target is found; unset = LINEAGE_ROOT.
+  WritebackTargetMode mode = 1;
+  // EXPRESSION mode: a CEL expression returning an EntityRef.
+  string target_expression = 2;
+  // Target kinds allowed; empty = every writable kind.
+  repeated string kinds = 3;
+}
+
+// What the writeback sink does when a source entity is deleted.
+enum WritebackDeleteBehavior {
+  // Zero value; treated as IGNORE.
+  WRITEBACK_DELETE_BEHAVIOR_UNSPECIFIED = 0;
+  // Leave written values upstream.
+  WRITEBACK_DELETE_BEHAVIOR_IGNORE = 1;
+  // Apply the matching ClearPatch.
+  WRITEBACK_DELETE_BEHAVIOR_CLEAR = 2;
+}
+
+// A static patch applied when a derived entity of one kind is deleted.
+message ClearPatch {
+  // The derived kind whose deletion triggers it.
+  KindRef source_kind = 1;
+  // The patch.
+  google.protobuf.Any patch = 2;
+}
+
+// Settings of the built-in "writeback" sink: writes derived values onto the
+// entity they came from.
+message WritebackSinkSettings {
+  // Derived kinds that trigger a write.
+  repeated KindRef source_kinds = 1;
+  // Stored transforms whose Mappings build the patch.
+  repeated string transform_ids = 2;
+  // Connection to write through; empty = the source's connection.
+  string target_connection_id = 3;
+  // How the target is resolved.
+  WritebackTarget target = 4;
+  // Write only if the target is unchanged since last read.
+  bool conditional = 5;
+  // Merge deliveries for one target within this window into one write.
+  google.protobuf.Duration coalesce_window = 6;
+  // What a source delete does; unset = IGNORE.
+  WritebackDeleteBehavior on_delete = 7;
+  // Clear patches by source kind.
+  repeated ClearPatch clear_patches = 8;
+  // Report receipts without writing; nothing is stored on the row.
+  bool dry_run = 9;
+  // Fit policies for every write of the binding.
+  repeated FieldFitPolicy fit_policies = 10;
+}
+
+// Which bytes the publish sink sends as content.
+enum PublishContentSource {
+  // Zero value; treated as SOURCE.
+  PUBLISH_CONTENT_SOURCE_UNSPECIFIED = 0;
+  // No content; metadata only.
+  PUBLISH_CONTENT_SOURCE_NONE = 1;
+  // The delivered entity's own content.
+  PUBLISH_CONTENT_SOURCE_SOURCE = 2;
+  // A named part of the stored document (PublishSinkSettings.content_part).
+  PUBLISH_CONTENT_SOURCE_PART = 3;
+}
+
+// What the publish sink does when the published entity changed upstream.
+enum PublishConflictPolicy {
+  // Zero value; treated as STOP.
+  PUBLISH_CONFLICT_POLICY_UNSPECIFIED = 0;
+  // Fail the delivery and leave the upstream entity as it is.
+  PUBLISH_CONFLICT_POLICY_STOP = 1;
+  // Overwrite the upstream entity.
+  PUBLISH_CONFLICT_POLICY_OVERWRITE = 2;
+}
+
+// What the publish sink does when a published source is deleted.
+enum PublishDeleteBehavior {
+  // Zero value; treated as RECYCLE.
+  PUBLISH_DELETE_BEHAVIOR_UNSPECIFIED = 0;
+  // Delete the published entity to the recycle bin or trash.
+  PUBLISH_DELETE_BEHAVIOR_RECYCLE = 1;
+  // Delete the published entity permanently.
+  PUBLISH_DELETE_BEHAVIOR_PERMANENT = 2;
+  // Keep the published entity.
+  PUBLISH_DELETE_BEHAVIOR_KEEP = 3;
+}
+
+// Settings of the built-in "publish" sink: creates and maintains one
+// upstream entity per delivered source entity. Every entity it creates
+// carries the SourceOfRecord of its original. An entity that is itself a
+// copy (Entity.source_of_record set) is never published back into the
+// system its original lives in.
+message PublishSinkSettings {
+  // Kinds that are published.
+  repeated KindRef source_kinds = 1;
+  // Stored transforms whose Mappings build the create or update patch.
+  repeated string transform_ids = 2;
+  // Connection to write through.
+  string target_connection_id = 3;
+  // Container new entities are created in.
+  EntityRef destination = 4;
+  // Optional CEL expression returning the parent EntityRef; overrides
+  // destination when set.
+  string destination_expression = 5;
+  // Which bytes become the content; unset = SOURCE.
+  PublishContentSource content_source = 6;
+  // Part name when content_source is PART.
+  string content_part = 7;
+  // Upstream change policy; unset = STOP.
+  PublishConflictPolicy on_conflict = 8;
+  // Source delete policy; unset = RECYCLE.
+  PublishDeleteBehavior on_delete = 9;
+  // Run parse hooks on published entities when they are read back: POST
+  // hooks then run on the echo of this binding's own writes, which
+  // self_write otherwise skips.
+  bool parse_published = 10;
+  // Report receipts without writing; nothing is stored on the row.
+  bool dry_run = 11;
+  // Fit policies for every write of the binding.
+  repeated FieldFitPolicy fit_policies = 12;
+}

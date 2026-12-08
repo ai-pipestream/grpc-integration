@@ -8,7 +8,7 @@ comments that pass lint, tests that do not need the internet.
 
 ```
 ./gradlew build          # unit tests + javadoc (-Xdoclint:all -Xwerror)
-buf lint                 # STANDARD + COMMENTS on grpc-sync-api
+buf lint                 # STANDARD + COMMENTS on grpc-sync-api and grpc-integration-api
 ```
 
 `buf` is not a Gradle plugin here (codegen stays protoc). Install from

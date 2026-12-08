@@ -1,0 +1,544 @@
+syntax = "proto3";
+
+package ai.pipestream.integration.v1;
+
+import "google/protobuf/any.proto";
+import "google/protobuf/timestamp.proto";
+
+option java_multiple_files = true;
+option java_package = "ai.pipestream.integration.v1";
+
+// ============================================================================
+// ENTITY MODEL - the language-neutral envelope every connector speaks.
+//
+// A connector declares its own entity kinds (page, drive_item, ...) and ships
+// its own typed protobuf payload per kind. The core never enumerates kinds;
+// it reads them from ConnectorDescriptor.kinds and resolves payload types
+// through the descriptor set the connector publishes. Payloads travel as a
+// typed google.protobuf.Any; Struct and JSON are never used on this path.
+//
+// The system is stateless: a change is a new revision of an entity, and a
+// derived entity (a hook, Map or Project output) names the exact source
+// revisions it came from. This follows protomolt's SaveDocumentRequest
+// .derived_from / SourceRevision, with a string revision_id instead of an
+// int64 because upstream systems version by number, etag or content hash.
+//
+// Identity rules: connector_id, connection_id and kind must not contain ':'.
+// The ledger asset_id is the derived string
+// "{connector_id}:{connection_id}:{kind}:{native_id}", split with a limit of
+// four so native_id may contain ':'. APIs always pass EntityRef, never the
+// string.
+// ============================================================================
+
+// The actions the platform knows. Connectors implement DESCRIBE, PROBE,
+// DISCOVER, EXTRACT, FETCH, WRITE, WATCH and CUSTOM over ConnectorService;
+// the core implements RECONCILE, MAP and PROJECT itself.
+// The enum is closed in v1. A verb only one connector has (copy a page,
+// restore a version, invite a user) is not a new enum value: the connector
+// declares it as a CustomAction and it runs under ACTION_CUSTOM.
+enum Action {
+  // Zero value; no action.
+  ACTION_UNSPECIFIED = 0;
+  // Report entity kinds, parent/child links and the settings schema.
+  ACTION_DESCRIBE = 1;
+  // Check that a connection's credentials work.
+  ACTION_PROBE = 2;
+  // List top-level containers (spaces, sites, drives).
+  ACTION_DISCOVER = 3;
+  // One bounded incremental pass streaming changes, ending with cursors.
+  ACTION_EXTRACT = 4;
+  // Read one entity, bytes on request.
+  ACTION_FETCH = 5;
+  // Mark ledger rows of kinds a sweep listed in full, which no run has
+  // seen since that sweep's pass began, as deleted (core ledger).
+  ACTION_RECONCILE = 6;
+  // CEL field mapping from a source payload into a target type, 1:M (core).
+  ACTION_MAP = 7;
+  // Descriptor-driven projection of a payload into a target shape, 1:1 (core).
+  ACTION_PROJECT = 8;
+  // Apply a typed patch to one upstream entity (connector). See write.proto.
+  ACTION_WRITE = 9;
+  // A continuous change feed: passes on a timer plus upstream events,
+  // until cancelled (connector). See ConnectorService.WatchChanges.
+  ACTION_WATCH = 10;
+  // One connector-declared verb (CustomAction) with its own typed request
+  // and response (connector). See ConnectorService.InvokeAction.
+  ACTION_CUSTOM = 11;
+}
+
+// A kind of one producer.
+message KindRef {
+  // The producer that owns the kind: a connector_id, hook_id or transform_id.
+  string connector_id = 1;
+  // The kind id (EntityKind.kind).
+  string kind = 2;
+}
+
+// Stable identity of one entity across the platform.
+//
+// Namespacing: connector_id is the id of the producer that owns the kind. For
+// a connector entity it is the connector's id; for a derived entity it is the
+// hook_id or transform_id that emitted it, while connection_id is copied from
+// the source entity. Connector, hook and transform ids share one namespace
+// that the catalog keeps unique (ALREADY_EXISTS on collision), so a kind name
+// declared by a hook can never collide with one declared by a transform or a
+// connector: "text" under hook "confluence.parse-attachments" and "text"
+// under transform "page-to-text" are different kinds.
+message EntityRef {
+  // Producer that owns the kind: connector id ("confluence"), or for a
+  // derived entity the hook_id or transform_id. No ':'.
+  string connector_id = 1;
+  // Catalog connection the entity was read through. No ':'.
+  string connection_id = 2;
+  // Connector-declared kind id (EntityKind.kind), or a derived kind declared
+  // by a hook or transform. No ':'.
+  string kind = 3;
+  // Native id in the upstream system, or the deterministic id a producer
+  // assigned to a derived entity. May contain ':'.
+  string native_id = 4;
+}
+
+// One exact revision of one entity: the unit of lineage. Follows protomolt's
+// repo.v2.SourceRevision (address + revision).
+message EntityRevision {
+  // The entity.
+  EntityRef ref = 1;
+  // Exact revision (Entity.revision_id) of that entity.
+  string revision_id = 2;
+}
+
+// What kind of producer emitted an entity.
+enum ProducerKind {
+  // Zero value; not recorded.
+  PRODUCER_KIND_UNSPECIFIED = 0;
+  // A connector read it from the upstream system.
+  PRODUCER_KIND_CONNECTOR = 1;
+  // A POST hook derived it.
+  PRODUCER_KIND_HOOK = 2;
+  // A Mapping derived it.
+  PRODUCER_KIND_MAPPING = 3;
+  // A Projection derived it.
+  PRODUCER_KIND_PROJECTION = 4;
+}
+
+// Where a derived entity came from. Every output of a hook, Map or Project
+// carries one; connector-emitted entities leave it unset.
+//
+// Supersede rule: the outputs producer P emits for source revision S replace
+// every earlier output P emitted for S's entity. The core tombstones outputs
+// of P for that entity that the new revision did not re-emit. A DELETE of the
+// source cascades to every derived entity by lineage. Reconcile touches
+// depth-0 rows only; derived rows die only by supersede or cascade.
+//
+// Access: a derived entity has none of its own. The core sets its
+// Entity.access to the access of each depth-0 ancestor (EntityAccess
+// .all_of; a reader must pass every one). When the access of an ancestor
+// changes, the core records the live rows derived from it again with the
+// new value, by lineage. A derived row that is DELETED stays so.
+message Lineage {
+  // Exact source revisions this entity was produced from. One input yields
+  // 0..N outputs, so many entities may share the same derived_from.
+  repeated EntityRevision derived_from = 1;
+  // The action that produced this entity.
+  Action produced_by = 2;
+  // What produced it.
+  ProducerKind producer_kind = 3;
+  // Producer id: a hook_id or transform_id.
+  string producer_id = 4;
+  // Producer version: HookRegistration.version for hooks, Transform.fingerprint
+  // for Map and Project (resolvable in the schema registry, so the exact
+  // definition that produced an entity can always be re-read). Part of the
+  // derived revision_id.
+  string producer_version = 5;
+  // When the producer emitted it.
+  google.protobuf.Timestamp produced_at = 6;
+  // Hook-chain depth: 0 for connector entities, source depth + 1 for derived
+  // ones. POST hooks run only on depth-0 outputs of the primary action, never
+  // on hook outputs, so the chain cannot loop.
+  int32 depth = 7;
+}
+
+// A typed related link from one entity to another (page -> linked page,
+// drive item -> list item). Not a parent.
+message Relation {
+  // The related entity.
+  EntityRef target = 1;
+  // Relation name in the connector's vocabulary ("links_to", "mentions").
+  string relation = 2;
+}
+
+// Binary content of an entity (attachment, file). No size cap is part of this
+// contract: a server may refuse large inline bytes by its own configuration,
+// and large content always streams (Fetch, EntityService.ReadContent).
+message Content {
+  // MIME type of the bytes.
+  string media_type = 1;
+  // Declared byte length; 0 when unknown.
+  int64 size_bytes = 2;
+  // SHA-256 hex digest when known; empty otherwise.
+  string sha256 = 3;
+  // Where the bytes are. Unset means metadata only.
+  oneof location {
+    // Bytes inlined on this message. Producers should prefer `reference`
+    // and streaming for anything that is not trivially small.
+    bytes inline = 4;
+    // Claim check the core resolves with EntityService.ReadContent, so hooks
+    // read bytes without credentials. Connectors may also put an upstream
+    // download locator here; the core replaces it with its own claim check
+    // when it stores the bytes.
+    string reference = 5;
+  }
+}
+
+// Whether the access-control records read for one owner are the whole of
+// them. A consumer that trims by permission denies access unless COMPLETE.
+enum AclCompleteness {
+  // Zero value; not assessed.
+  ACL_COMPLETENESS_UNSPECIFIED = 0;
+  // Every security route of the owner answered and every page of each paged
+  // list was read. A route the source does not serve counts as answered
+  // with no entries.
+  ACL_COMPLETENESS_COMPLETE = 1;
+  // At least one security route was refused or failed, so the records are
+  // missing or partial. Deny by default.
+  ACL_COMPLETENESS_UNAVAILABLE = 2;
+}
+
+// Who can read an entity, by reference. The platform defines no ACL model
+// of its own: the records are the connector's own typed entities (kinds
+// with KIND_ROLE_ACCESS_CONTROL, such as a SharePoint site ACL or a
+// Confluence access chain), and a stored Mapping turns them into the
+// security model of whatever consumes them.
+//
+// Access is a facet beside the revision: it is not part of Entity
+// .fingerprint and does not change revision_id, so a permission change
+// reaches sinks without content hooks running again, and a pass that read
+// no security never disturbs what an earlier pass recorded. An unset
+// Entity.access means security was not read; a set one with no controls
+// means it was read and none applies.
+//
+// The access of an entity changes when its Entity.access changes and also
+// when an entity in `controls` gets a new revision or is deleted (a grant
+// added to a site ACL). The core raises an access_only Change for the
+// first on the entity itself, delivered to every sink. For the second it
+// refreshes every row that names the control (LedgerWriteService
+// .RefreshAccess) and delivers those access_only changes to sinks bound
+// with resolve_access only; it does so when the connection has such a
+// binding. Before such a binding is first put, the stale rows of its
+// connections are refreshed, so it starts level.
+message EntityAccess {
+  // The access-control entities that decide who can read this entity. How
+  // several combine (any grants, or all must grant) is the rule of the
+  // connector's kinds, stated in their descriptions.
+  repeated EntityRef controls = 1;
+  // On an entity of an ACCESS_CONTROL kind: whether its own records were
+  // read in full. On any other entity: COMPLETE only when every entity in
+  // `controls` was resolved; UNAVAILABLE when the pass could not find out
+  // which controls apply.
+  AclCompleteness completeness = 2;
+  // Derived entities only, core-set: the access of each depth-0 ancestor.
+  // A reader must pass every entry; `controls` and `completeness` above
+  // are then unset, and the whole is COMPLETE only when every entry is.
+  repeated EntityAccess all_of = 3;
+}
+
+// The original of an entity that the platform copied into another system
+// (the publish sink). The connector reads it from the marker the copy
+// carries upstream; the core also knows it from the ledger row of the copy.
+// A copy is never published back to its source of record.
+message SourceOfRecord {
+  // The original, at the revision the copy was made from.
+  EntityRevision original = 1;
+  // Link to the original in its own UI; empty when unknown.
+  string web_url = 2;
+  // The transform that built the copy (Transform.fingerprint).
+  string transform_fingerprint = 3;
+  // When the copy was written.
+  google.protobuf.Timestamp copied_at = 4;
+  // True when the copy no longer carries its marker upstream and the core
+  // filled this from its ledger.
+  bool marker_missing = 5;
+}
+
+// The generic typed entity envelope. The core stores and routes the envelope;
+// only the connector (and CEL rules over its descriptor) understand payload.
+//
+// Revision contract: revision_id changes whenever any emitted field of the
+// envelope or payload changes (a composite such as "version:etag" is fine).
+// When the source has no version, the producer leaves revision_id empty and
+// the core sets it from `fingerprint`. For derived entities the core sets
+// revision_id = hash(sorted derived_from revisions, producer_id,
+// producer_version), so re-running a producer is idempotent. Recording the
+// same (ref, revision_id) with a different fingerprint is FAILED_PRECONDITION
+// (REVISION_CONFLICT), never a silent no-op.
+//
+// Partial envelopes: an entity emitted under metadata_only, or by an
+// Extract, WatchChanges or Fetch whose options change the payload
+// representation, is not the canonical envelope. The producer sets
+// `partial` (and the core records options_fingerprint). Fingerprints are
+// compared only between non-partial envelopes, so a partial envelope never
+// raises REVISION_CONFLICT and never overwrites a stored full envelope of
+// the same revision. A value that differs from one observation of a
+// revision to the next (a "changed since the last pass" flag, a short-lived
+// download URL) must not be in the payload.
+message Entity {
+  // Identity.
+  EntityRef ref = 1;
+  // Revision of this entity as observed. A new value means a new entity.
+  string revision_id = 2;
+  // The revision this one replaces, when the producer knows it. Empty on a
+  // first observation.
+  string previous_revision_id = 3;
+  // Deterministic fingerprint of the envelope and the payload bytes under
+  // their descriptor. It leaves out what can differ between two
+  // observations of one revision: fingerprint, previous_revision_id,
+  // observed_at, Content.reference, Lineage.produced_at, access and
+  // attributes. The core computes it when empty.
+  string fingerprint = 4;
+  // Fingerprint of the descriptor set the payload type was emitted under
+  // (ConnectorRegistration.schema_fingerprint or the producer's types).
+  string schema_fingerprint = 5;
+  // Parents by identity (attachment -> page, drive item -> drive). Many
+  // parents are allowed; order carries no meaning.
+  repeated EntityRef parents = 6;
+  // Typed related links.
+  repeated Relation relations = 7;
+  // Human title or filename.
+  string title = 8;
+  // Where the entity lives upstream (web URL or API path).
+  string source_uri = 9;
+  // Upstream last-modified, when the source provides one.
+  google.protobuf.Timestamp modified_at = 10;
+  // When the producer read this revision upstream (for a derived entity,
+  // when it produced it); not when it sent the frame. Required on every
+  // entity a connector emits. The ledger judges a late observation by it;
+  // unset = never late.
+  google.protobuf.Timestamp observed_at = 11;
+  // The payload. A oneof so a field-level delta against previous_revision_id
+  // (protomolt #572) can be added as a second arm later without a wire break.
+  oneof body {
+    // The producer's typed message for this kind, packed as Any. Its type URL
+    // must equal EntityKind.payload_type of the declaring kind.
+    google.protobuf.Any payload = 12;
+  }
+  // Binary content when the kind is binary; unset otherwise.
+  Content content = 13;
+  // Lineage for derived entities; unset on connector-emitted entities.
+  Lineage lineage = 14;
+  // True when this envelope is not the canonical full one (metadata_only
+  // pass, option-dependent Fetch). See the partial rules above.
+  bool partial = 15;
+  // Fingerprint of the request `options` the envelope was produced under;
+  // empty for the canonical envelope. Core-computed.
+  string options_fingerprint = 16;
+  // Revision of the content bytes alone, when the source distinguishes it
+  // from revision_id (SharePoint cTag vs eTag: a metadata-only edit changes
+  // revision_id but not this). Empty = the core treats it as revision_id.
+  // Hooks registered content_keyed are deduplicated on it; see write.proto.
+  string content_revision_id = 17;
+  // Who can read this entity. Set only by a pass or Fetch that read
+  // security (include_security); unset = not read, and the stored value
+  // stays as it is. The canonical payload must be the same with and
+  // without security, so pointers such as an ACL owner id belong here.
+  EntityAccess access = 18;
+  // The part of the connection the sweep that emitted this entity covered
+  // (a drive, a space): the same EntityRef as that sweep's ScopeCursor
+  // .scope and ScopeCompleted.scope. Required on every depth-0 entity of a
+  // kind with EntityKind.scoped, whatever emitted it (a pass, an event, a
+  // Fetch, a custom action), and unset on every other kind (a space or
+  // site itself, a user, a group); the core refuses an entity that breaks
+  // this as an EntityError. An entity that moves to another container
+  // carries the new scope. The scope is part of the fingerprint, so every
+  // path must build it the same way (the same kind and native_id for one
+  // container). A row with a scope is reconciled by ReconcileScope, a row
+  // without one by Reconcile.
+  EntityRef scope = 19;
+  // Set when the entity is a copy the platform published from another
+  // system; unset for an original.
+  SourceOfRecord source_of_record = 20;
+  // Extensible key-value metadata (extension-metadata map - see convention).
+  map<string, string> attributes = 99;
+}
+
+// The kind of change applied to an entity.
+enum ChangeOperation {
+  // Zero value; the operation was not recorded.
+  CHANGE_OPERATION_UNSPECIFIED = 0;
+  // The entity was created or updated; the payload is present.
+  CHANGE_OPERATION_UPSERT = 1;
+  // The entity was deleted; only Entity.ref is meaningful.
+  CHANGE_OPERATION_DELETE = 2;
+}
+
+// Where a change record came from.
+enum ChangeSource {
+  // Zero value; not recorded.
+  CHANGE_SOURCE_UNSPECIFIED = 0;
+  // A full pass over a scope.
+  CHANGE_SOURCE_CRAWL = 1;
+  // An incremental pass from a cursor (CQL lastmodified, Graph delta, a
+  // change log).
+  CHANGE_SOURCE_INCREMENTAL = 2;
+  // An upstream event the connector resolved by reading the entity again
+  // (a webhook, a change notification, an event queue). WatchChanges only.
+  CHANGE_SOURCE_EVENT = 3;
+  // Emitted by a hook, Map or Project, or by the core's supersede rule.
+  CHANGE_SOURCE_DERIVED = 4;
+}
+
+// One upsert or delete observed by a pass or emitted by a producer.
+message Change {
+  // Unique id of this change record within the run.
+  string change_id = 1;
+  // Upsert or delete.
+  ChangeOperation operation = 2;
+  // The entity (full on UPSERT, identity-only on DELETE).
+  Entity entity = 3;
+  // Position this change was observed at (CQL timestamp, delta token, run id).
+  string cursor = 4;
+  // Where the record came from.
+  ChangeSource source = 5;
+  // When the producer read the change upstream: the same clock as
+  // Entity.observed_at, not the time of the upstream event (that belongs
+  // in `cause`). Required on every change a connector emits. On a DELETE
+  // it is what the ledger judges a late delete by
+  // (DeleteAssetRequest.observed_at).
+  google.protobuf.Timestamp occurred_at = 6;
+  // Core-set, never by connectors: true when entity.revision_id equals the
+  // revision the platform's own last Write produced (Asset.last_write), so
+  // the only change is what the platform wrote. The row is recorded; POST
+  // hooks, the supersede rule and writeback bindings skip it (POST hooks
+  // run all the same on a copy written by a publish binding with
+  // parse_published). Never set on an access_only change. See write.proto
+  // for the full rule.
+  bool self_write = 7;
+  // The upstream event that caused the change, as the connector's own typed
+  // message (a Confluence product event, a Graph notification); its type is
+  // one of ConnectorDescriptor.event_types. Set only with
+  // CHANGE_SOURCE_EVENT.
+  google.protobuf.Any cause = 8;
+  // Core-set, never by connectors: true when the entity's revision_id
+  // equals the recorded one (the envelope may be full or partial) and its
+  // access differs, or when an entity in its access controls got a new
+  // revision or was deleted. The row's access is updated and the change is
+  // delivered to sinks as the recorded envelope with the new access; POST
+  // hooks and the supersede rule skip it.
+  bool access_only = 9;
+  // Core-set wherever the core hands out a recorded change (a delivery, a
+  // run stream, the response of an action): Asset.row_version after this
+  // change was recorded. With the asset_id it identifies the change
+  // exactly once. 0 on a change that wrote nothing (a replay, a late
+  // observation).
+  int64 row_version = 10;
+}
+
+// One action a kind supports, with the type of its per-request options so a
+// generic UI or MCP layer can build an input schema from the descriptor.
+message ActionSupport {
+  // The action.
+  Action action = 1;
+  // Fully-qualified type accepted in the request's `options` Any for this
+  // action and kind (e.g. a connector's FetchOptions with a body format).
+  // Empty = the action takes no options for this kind.
+  string options_type = 2;
+}
+
+// What a connector can do for one kind, so the core and callers can plan.
+message KindCapabilities {
+  // Fetch with a past revision_id works (Confluence versions: yes; Graph: no).
+  bool supports_revision_fetch = 1;
+  // Incremental Extract reports deletes, so Reconcile is only needed after
+  // a full pass.
+  bool incremental_reports_deletes = 2;
+  // Upstream calls the connector tolerates in parallel for this kind; 0 =
+  // unknown.
+  int32 max_concurrency = 3;
+  // Upstream requests per minute the connector expects to be allowed; 0 =
+  // unknown.
+  int32 requests_per_minute = 4;
+  // Fully-qualified type accepted as WriteRequest.patch for this kind, held
+  // in ConnectorDescriptor.types (Microsoft: ListItemPatch for drive_item
+  // and list_item). Required when `actions` lists ACTION_WRITE; empty = the
+  // kind is read-only and a Write is FAILED_PRECONDITION / WRITE_UNSUPPORTED.
+  string write_type = 5;
+  // Fully-qualified type accepted as WriteHeader.patch on a CREATE of this
+  // kind. Empty = the kind cannot be created.
+  string create_type = 6;
+  // CREATE is supported for this kind.
+  bool supports_create = 7;
+  // DELETE is supported for this kind.
+  bool supports_delete = 8;
+  // A write may carry content bytes for this kind.
+  bool supports_content_write = 9;
+  // A pass with include_security sets Entity.access on this kind.
+  bool reports_access = 10;
+}
+
+// What the entities of a kind are, so the core and a security-aware sink
+// can tell content from the records that guard it.
+enum KindRole {
+  // Zero value; treated as KIND_ROLE_CONTENT.
+  KIND_ROLE_UNSPECIFIED = 0;
+  // Content and its structure (pages, files, spaces, comments).
+  KIND_ROLE_CONTENT = 1;
+  // Access-control records other entities name in Entity.access (a site
+  // ACL, a space's grants, a restriction chain).
+  KIND_ROLE_ACCESS_CONTROL = 2;
+  // Who a grant can name: users, groups, roles.
+  KIND_ROLE_PRINCIPAL = 3;
+  // Which principals belong to which (group members, site admins).
+  KIND_ROLE_MEMBERSHIP = 4;
+}
+
+// One entity kind a producer declares. The UI lists these per connector and
+// shows `actions` as what a user can do on an entity of this kind.
+message EntityKind {
+  // Kind id, unique within the connector ("page", "drive_item"). No ':'.
+  string kind = 1;
+  // Human name for a UI.
+  string display_name = 2;
+  // Short description.
+  string description = 3;
+  // Fully-qualified protobuf type of Entity.payload for this kind; it must be
+  // present in the declaring descriptor set (ConnectorDescriptor.types,
+  // HookRegistration.types or Mapping/Projection.types).
+  string payload_type = 4;
+  // Kinds that may appear in Entity.parents for this kind.
+  repeated string parent_kinds = 5;
+  // True when Discover returns entities of this kind (space, site, drive).
+  bool top_level = 6;
+  // True when entities of this kind carry Content (attachment, file).
+  bool binary = 7;
+  // Actions the connector supports for this kind, with their options types.
+  // The core adds RECONCILE, MAP and PROJECT to every kind.
+  repeated ActionSupport actions = 8;
+  // Capabilities for planning.
+  KindCapabilities capabilities = 9;
+  // What the kind's entities are. ACCESS_CONTROL kinds are emitted only by
+  // a pass that read security (include_security).
+  KindRole role = 10;
+  // True when entities of this kind live in a container that passes sweep
+  // one at a time (a page in a space, an item in a drive): each carries
+  // Entity.scope. False: the kind belongs to the connection as a whole.
+  bool scoped = 11;
+}
+
+// A connection resolved for a connector call: settings and secrets, both
+// typed. The core builds it from the catalog and hands it to the connector
+// only; hooks, sinks, UI and MCP never receive it.
+message ConnectionContext {
+  // Catalog connection id; empty for an unsaved (inline) probe.
+  string connection_id = 1;
+  // Connector-owned settings message (ConnectorDescriptor.settings_type).
+  google.protobuf.Any settings = 2;
+  // Connector-owned secrets message (ConnectorDescriptor.secrets_type).
+  google.protobuf.Any secrets = 3;
+}
+
+// A resume cursor for one scope of a connection.
+message ScopeCursor {
+  // The container the cursor belongs to; unset = connection-wide cursor.
+  EntityRef scope = 1;
+  // Opaque cursor the connector returned.
+  string cursor = 2;
+}

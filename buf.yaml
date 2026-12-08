@@ -3,6 +3,10 @@
 version: v2
 modules:
   - path: grpc-sync-api/src/main/proto
+  - path: grpc-integration-api/src/main/proto
+# google/rpc/status.proto for grpc-integration-api.
+deps:
+  - buf.build/googleapis/googleapis
 lint:
   use:
     - STANDARD

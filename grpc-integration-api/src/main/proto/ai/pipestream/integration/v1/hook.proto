@@ -1,0 +1,239 @@
+syntax = "proto3";
+
+package ai.pipestream.integration.v1;
+
+import "ai/pipestream/integration/v1/entity.proto";
+import "google/protobuf/any.proto";
+import "google/protobuf/descriptor.proto";
+import "google/protobuf/duration.proto";
+
+option java_multiple_files = true;
+option java_package = "ai.pipestream.integration.v1";
+
+// ============================================================================
+// HOOKS - extra work registered around an action.
+//
+// A hook is a gRPC endpoint (HookService) that the core calls before (PRE) or
+// after (POST) an action. A connector lists its hooks in its descriptor; any
+// other service registers through CatalogService.RegisterHook.
+//
+// Rules the core enforces:
+// - Hooks never see secrets. InvokeRequest carries ids and the facade request
+//   only; bytes come from EntityService.ReadContent by claim check.
+// - PRE hooks may veto and emit nothing. A veto always aborts the action with
+//   FAILED_PRECONDITION / HOOK_VETOED. PRE hooks cannot rewrite the request.
+// - POST hooks run once per output entity of the primary action, only on
+//   depth-0 outputs, never on another hook's outputs, on each change as it
+//   is recorded (a pass does not wait for its end). A hook runs on the
+//   row's current revision as RecordAsset left it: an observation answered
+//   late, and one of a row that stays DELETED, runs none. The core skips a
+//   hook whose last completed run for the asset (Asset.hook_runs) was on
+//   the same revision_id under the same hook version. A revision the
+//   asset returns to after another one runs the hook again, and so does a
+//   row that was deleted and came back: a delete empties the record, since
+//   it took the derived rows with it. A replay is checked like any other
+//   observation.
+// - An invocation is tied to the state of its subject when it started
+//   (ledger.proto SourceGuard). When the subject was deleted or moved to
+//   another revision meanwhile, the outputs go to the history only and
+//   the completion is not recorded, so a slow invocation never replaces
+//   what a newer one made.
+// - A pass's checkpoint and a WatchAck wait until every POST hook
+//   invocation on the changes has ended, whatever its failure_policy. So
+//   a hook that had not ended when the core stopped runs when the pass or
+//   the event is read again. A CONTINUE hook that failed is tried again
+//   the next time the row is read.
+// - An invocation carries a chain token. Any call a hook makes back to the
+//   core must forward it as gRPC metadata "x-integration-hook-chain". The
+//   core refuses actions carrying one (FAILED_PRECONDITION / HOOK_REENTRANT)
+//   but allows EntityService.ReadContent, EntityService.GetLineage and every
+//   LedgerService read.
+// - Hooks run in `order`, then hook_id. failure_policy decides whether a
+//   failed or timed-out hook fails the action.
+// - DESCRIBE and PROBE accept no hooks. WRITE, WATCH and CUSTOM accept PRE
+//   hooks only. POST hooks are registered on EXTRACT and run on every
+//   recorded connector change, whichever action produced it.
+// - A change marked self_write (the platform's own write echoed back) or
+//   access_only (only who can read it changed) runs no POST hook. The one
+//   exception is a copy the publish sink wrote, read back under a binding
+//   with parse_published. A hook registered content_keyed runs only when
+//   Entity.content_revision_id differs from the value of its last
+//   completed run on that asset. See write.proto.
+// - Hook outputs are Changes whose entities carry Lineage; native_id must be
+//   deterministic for the same input revision so re-runs supersede cleanly.
+//   A deterministic hook that re-emits the same derived revision with a
+//   different fingerprint hits REVISION_CONFLICT; a hook that declares
+//   non_deterministic gets a fresh derived revision instead and its earlier
+//   outputs are superseded.
+// ============================================================================
+
+// When a hook runs relative to its action.
+enum HookPhase {
+  // Zero value; the phase was not set.
+  HOOK_PHASE_UNSPECIFIED = 0;
+  // Before the action. The hook sees the action request and may veto it.
+  HOOK_PHASE_PRE = 1;
+  // After the action, once per output entity.
+  HOOK_PHASE_POST = 2;
+}
+
+// What the core does when a hook fails or times out.
+enum HookFailurePolicy {
+  // Zero value; treated as HOOK_FAILURE_POLICY_FAIL_ACTION.
+  HOOK_FAILURE_POLICY_UNSPECIFIED = 0;
+  // The action fails. For Extract, the checkpoint is not stored.
+  HOOK_FAILURE_POLICY_FAIL_ACTION = 1;
+  // The action continues; the failure is reported as a HookOutcome.
+  HOOK_FAILURE_POLICY_CONTINUE = 2;
+}
+
+// How one hook invocation ended.
+enum HookResult {
+  // Zero value; not recorded.
+  HOOK_RESULT_UNSPECIFIED = 0;
+  // The hook completed.
+  HOOK_RESULT_COMPLETED = 1;
+  // A PRE hook vetoed the action.
+  HOOK_RESULT_VETOED = 2;
+  // The call failed.
+  HOOK_RESULT_FAILED = 3;
+  // The call exceeded its timeout.
+  HOOK_RESULT_TIMED_OUT = 4;
+}
+
+// One registered hook.
+message HookRegistration {
+  // Unique id across the platform ("confluence.parse-attachments"). No ':'.
+  string hook_id = 1;
+  // Human description for a UI.
+  string description = 2;
+  // Hook implementation version; part of derived revision ids. Under a
+  // new version the hook runs again on each row as it is next read.
+  string version = 3;
+  // The action this hook wraps. DESCRIBE and PROBE accept no hooks. WRITE,
+  // WATCH and CUSTOM accept PRE only: before the write, before the feed
+  // starts, before the custom action runs. A POST hook on EXTRACT runs on
+  // every recorded change that came from a connector, whichever action
+  // produced it: an Extract pass, a watch run's passes and events, or a
+  // custom action. A PRE hook on EXTRACT runs before an Extract run only.
+  // A hook on CUSTOM names its action in custom_action_id.
+  Action action = 4;
+  // Before or after the action.
+  HookPhase phase = 5;
+  // Connector whose actions it wraps; empty = every connector.
+  string connector_id = 6;
+  // Entity kinds it applies to; empty = every kind of the connector.
+  repeated string kinds = 7;
+  // gRPC target of the HookService ("dns:///hooks.example:9100"). Empty in a
+  // ConnectorDescriptor means the connector's own endpoint.
+  string endpoint = 8;
+  // Run order within the same action and phase: lower first, ties by hook_id.
+  int32 order = 9;
+  // What the core does when the call fails.
+  HookFailurePolicy failure_policy = 10;
+  // Per-invocation deadline; unset = the core default.
+  google.protobuf.Duration timeout = 11;
+  // Derived kinds this hook emits (POST only). The hook owns these kinds.
+  repeated EntityKind emits = 12;
+  // Descriptor set holding every emits[].payload_type and imports. Empty
+  // when the hook emits only kinds the connector already declared.
+  google.protobuf.FileDescriptorSet types = 13;
+  // False (default): the hook is deterministic, and re-running it on the same
+  // input must reproduce the same native_ids and fingerprints, or the core
+  // answers REVISION_CONFLICT. True: the core adds an invocation nonce to the
+  // derived revision_id and supersedes the hook's earlier outputs instead.
+  bool non_deterministic = 14;
+  // POST only. True: the hook's inputs are the entity's content bytes, so
+  // the core deduplicates it on (hook_id, asset_id, content_revision_id)
+  // instead of revision_id and skips it when a new revision carries the
+  // same content_revision_id (metadata-only edit, a person changing a
+  // column, an echoed write). Its earlier outputs stay valid; their lineage
+  // names the older revision of identical content. False (default): the
+  // hook runs on every non-self_write revision.
+  bool content_keyed = 15;
+  // With action CUSTOM: the CustomAction this hook wraps; empty = every
+  // custom action of the connector.
+  string custom_action_id = 16;
+}
+
+// Implemented by a connector or any service that registers a hook.
+service HookService {
+  // Run the hook once. A POST invocation streams 0..N changes and ends with
+  // exactly one `completed`; a PRE invocation ends with `completed` or `veto`.
+  rpc Invoke(InvokeRequest) returns (stream InvokeResponse);
+}
+
+// One hook invocation. Carries no settings or secrets.
+message InvokeRequest {
+  // The registration being invoked (so one endpoint can serve many hooks).
+  string hook_id = 1;
+  // The action that is running (for a POST hook registered on EXTRACT:
+  // ACTION_EXTRACT, ACTION_WATCH or ACTION_CUSTOM); repeated here so an
+  // endpoint needs no registry.
+  Action action = 2;
+  // PRE or POST.
+  HookPhase phase = 3;
+  // Connector the action runs against.
+  string connector_id = 4;
+  // Connection the action runs under. The hook may read catalog metadata
+  // for it; secrets are never returned to it.
+  string connection_id = 5;
+  // Run id of the surrounding action, for correlation.
+  string run_id = 6;
+  // The facade request that started the action, packed as Any: a
+  // StartExtractRequest, StartWatchRequest, WriteEntityRequest or
+  // InvokeEntityActionRequest, as `action` says.
+  google.protobuf.Any action_request = 7;
+  // POST only: the one output entity this invocation is about. Content bytes
+  // are never inlined; use Content.reference with EntityService.ReadContent.
+  Entity subject = 8;
+  // Opaque chain token to forward as gRPC metadata on any call to the core.
+  string chain_token = 9;
+}
+
+// A PRE hook refusing the action.
+message HookVeto {
+  // Why the action must not run. Must not contain secrets.
+  string reason = 1;
+}
+
+// Terminal frame of a hook invocation.
+message HookCompleted {
+  // Changes emitted on this invocation.
+  int32 emitted = 1;
+  // Free-text note for the run log.
+  string note = 2;
+}
+
+// One frame of a hook's output stream.
+message InvokeResponse {
+  // Exactly one of a derived change, a veto, or the terminal marker.
+  oneof output {
+    // POST only: a derived change. Its entity must set ref.kind to one of
+    // the hook's `emits` kinds and a deterministic native_id. The core fills
+    // Lineage (derived_from = subject revision, producer, depth) and the
+    // derived revision_id when left empty.
+    Change change = 1;
+    // PRE only: abort the action.
+    HookVeto veto = 2;
+    // Last frame of a successful invocation.
+    HookCompleted completed = 3;
+  }
+}
+
+// How one hook invocation ended, as reported on the surrounding action.
+message HookOutcome {
+  // The hook.
+  string hook_id = 1;
+  // PRE or POST.
+  HookPhase phase = 2;
+  // How it ended.
+  HookResult result = 3;
+  // POST: the entity revision it ran on. Unset for PRE.
+  EntityRevision subject = 4;
+  // Changes the hook emitted.
+  int32 emitted = 5;
+  // Failure or veto detail when result is not COMPLETED. Never contains
+  // secrets.
+  string error_message = 6;
+}
