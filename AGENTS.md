@@ -158,8 +158,9 @@ if it works.
 - Jackson is allowed only inside the server, at the edge toward the vendor
   REST API.
 - Buf STANDARD plus COMMENTS: every service, rpc, message, field, oneof,
-  enum and enum value has a non-empty comment. `buf breaking` against
-  `main` should stay clean; deprecate, never retype or renumber.
+  enum and enum value has a non-empty comment. Nothing is released: change
+  or remove fields and rpcs outright, with no deprecated fields, reserved
+  numbers, aliases or legacy modes.
 - Full CRUD coverage of the vendor API, not read-only. The Confluence v2
   spec is vendored at `grpc-confluence/docs/upstream/atlassian/`; the gap
   analyses in each repo's `docs/contracts/` map rpcs to routes. Narrowing

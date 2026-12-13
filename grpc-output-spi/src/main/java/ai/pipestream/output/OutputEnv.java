@@ -13,10 +13,8 @@ public final class OutputEnv {
 
     /** Selected store id; default {@link #DEFAULT_STORE}. */
     public static final String STORE = "OUTPUT_STORE";
-    /** Filesystem root (alias of {@code OKF_DIR}). */
+    /** Filesystem root. */
     public static final String DIR = "OUTPUT_DIR";
-    /** Compat filesystem / OKF tree root. */
-    public static final String OKF_DIR = "OKF_DIR";
     /** Run prefix under the store (optional). */
     public static final String PREFIX = "OUTPUT_PREFIX";
     /** Comma-separated format ids. Default {@code okf}. */
@@ -47,14 +45,13 @@ public final class OutputEnv {
     }
 
     /**
-     * Filesystem directory, {@code OUTPUT_DIR} then {@code OKF_DIR}.
+     * Filesystem directory, {@code OUTPUT_DIR}.
      *
      * @param env environment
      * @return path string, or {@code null}
      */
     public static String directory(Map<String, String> env) {
-        String dir = blankToNull(env.get(DIR));
-        return dir != null ? dir : blankToNull(env.get(OKF_DIR));
+        return blankToNull(env.get(DIR));
     }
 
     /**
@@ -78,8 +75,7 @@ public final class OutputEnv {
     }
 
     /**
-     * Selected format ids. Default is {@code okf} so existing {@code OKF_DIR}
-     * runs stay markdown-only.
+     * Selected format ids; {@link #DEFAULT_FORMAT} when unset.
      *
      * @param env environment
      * @return format ids, lowercased

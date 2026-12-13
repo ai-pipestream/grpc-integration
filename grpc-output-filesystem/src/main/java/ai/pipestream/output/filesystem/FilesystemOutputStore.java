@@ -51,7 +51,7 @@ public final class FilesystemOutputStore implements OutputStore {
         if (root == null) {
             String dir = OutputEnv.directory(env);
             if (dir == null) {
-                throw new IOException("filesystem store needs OUTPUT_DIR or OKF_DIR");
+                throw new IOException("filesystem store needs OUTPUT_DIR");
             }
             root = Path.of(dir);
         }

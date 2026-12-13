@@ -40,7 +40,7 @@ and `ReconcileScope` narrows it further to one `scope` within the
 connection (one drive read again from scratch while the others were read
 incrementally).
 
-When `OUTPUT_DIR` / `OKF_DIR` or `OUTPUT_S3_BUCKET` is set, each completed
+When `OUTPUT_DIR` or `OUTPUT_S3_BUCKET` is set, each completed
 `Sync` writes crawl artifacts through the output SPI. `OutputStore`
 implementations are ServiceLoader jars: filesystem is the default;
 `grpc-output-s3` is optional. `OUTPUT_FORMATS` selects protobuf (the same

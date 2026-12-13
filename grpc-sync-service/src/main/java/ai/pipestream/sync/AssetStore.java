@@ -58,6 +58,7 @@ public final class AssetStore implements Ledger {
      * overlaid with the incoming map.</p>
      *
      * @param incoming asset to store; must have a non-blank {@code asset_id}
+     *        and {@code connection_id}
      * @return the stored row after merge
      */
     public Asset upsert(Asset incoming) {
@@ -65,6 +66,7 @@ public final class AssetStore implements Ledger {
         if (incoming.getAssetId().isBlank()) {
             throw new IllegalArgumentException("asset_id is required");
         }
+        requireConnection(incoming.getConnectionId());
         Instant now = Instant.now();
         Asset merged = assets.compute(incoming.getAssetId(), (id, existing) -> {
             Asset.Builder next = incoming.toBuilder();
@@ -208,37 +210,20 @@ public final class AssetStore implements Ledger {
         return deleted;
     }
 
-    /**
-     * Marks rows of {@code source} as deleted when they were not seen in
-     * {@code runId}.
-     *
-     * <p>Skips rows already {@code DELETED}, rows whose phase is {@code SNAPSHOT},
-     * and rows whose {@code run_id} already equals {@code runId}. Optional
-     * {@code kind} restricts the scan.</p>
-     *
-     * @param source source name; required
-     * @param runId current crawl run; required
-     * @param kind asset kind; empty matches any kind
-     * @return number of rows newly marked deleted
-     */
-    public int reconcile(String source, String runId, String kind) {
-        return reconcile(source, runId, kind, "");
-    }
-
     @Override
     public int reconcile(String source, String runId, String kind, String connectionId,
             String scope) {
         if (source.isBlank() || runId.isBlank()) {
             throw new IllegalArgumentException("source and run_id are required");
         }
-        String connection = connectionId == null ? "" : connectionId;
+        requireConnection(connectionId);
         String within = scope == null ? "" : scope;
         int deleted = 0;
         for (Asset asset : List.copyOf(assets.values())) {
             if (!source.equals(asset.getSource())) {
                 continue;
             }
-            if (!connection.isEmpty() && !connection.equals(asset.getConnectionId())) {
+            if (!connectionId.equals(asset.getConnectionId())) {
                 continue;
             }
             if (!kind.isEmpty() && !kind.equals(asset.getKind())) {
@@ -283,6 +268,7 @@ public final class AssetStore implements Ledger {
         if (checkpoint.getSource().isBlank()) {
             throw new IllegalArgumentException("checkpoint.source is required");
         }
+        requireConnection(checkpoint.getConnectionId());
         Checkpoint stored = checkpoint.toBuilder()
                 .setUpdatedAt(timestamp(Instant.now()))
                 .build();
@@ -291,19 +277,9 @@ public final class AssetStore implements Ledger {
         return stored;
     }
 
-    /**
-     * Looks up the checkpoint for {@code source} and {@code scope}.
-     *
-     * @param source source name
-     * @param scope checkpoint scope; {@code null} is treated as empty
-     * @return the checkpoint, or empty when unknown
-     */
-    public Optional<Checkpoint> getCheckpoint(String source, String scope) {
-        return getCheckpoint(source, scope, "");
-    }
-
     @Override
     public Optional<Checkpoint> getCheckpoint(String source, String scope, String connectionId) {
+        requireConnection(connectionId);
         return Optional.ofNullable(checkpoints.get(key(source, scope, connectionId)));
     }
 
@@ -490,8 +466,19 @@ public final class AssetStore implements Ledger {
     }
 
     private static String key(String source, String scope, String connectionId) {
-        return source + "\0" + (connectionId == null ? "" : connectionId) + "\0"
-                + (scope == null ? "" : scope);
+        return source + "\0" + connectionId + "\0" + (scope == null ? "" : scope);
+    }
+
+    /**
+     * Refuses a missing catalog connection.
+     *
+     * @param connectionId the connection a call names
+     * @throws IllegalArgumentException when it is null or blank
+     */
+    static void requireConnection(String connectionId) {
+        if (connectionId == null || connectionId.isBlank()) {
+            throw new IllegalArgumentException("connection_id is required");
+        }
     }
 
     static Timestamp timestamp(Instant instant) {

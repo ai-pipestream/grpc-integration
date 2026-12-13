@@ -21,6 +21,7 @@ class AssetStoreTest {
     void reupsertIsUpdateAndKeepsFirstSeen() {
         AssetStore store = new AssetStore();
         Asset first = store.upsert(Asset.newBuilder()
+                .setConnectionId("c1")
                 .setAssetId("confluence:page:1")
                 .setSource("confluence")
                 .setKind("page")
@@ -41,12 +42,14 @@ class AssetStoreTest {
     void filtersAttachmentsParentAndStatus() {
         AssetStore store = new AssetStore();
         store.upsert(Asset.newBuilder()
+                .setConnectionId("c1")
                 .setAssetId("confluence:page:1")
                 .setSource("confluence")
                 .setKind("page")
                 .setNativeId("1")
                 .build());
         store.upsert(Asset.newBuilder()
+                .setConnectionId("c1")
                 .setAssetId("confluence:attachment:a1")
                 .setSource("confluence")
                 .setKind("attachment")
@@ -55,6 +58,7 @@ class AssetStoreTest {
                 .setParentAssetId("confluence:page:1")
                 .build());
         store.upsert(Asset.newBuilder()
+                .setConnectionId("c1")
                 .setAssetId("microsoft:drive_item:f1")
                 .setSource("microsoft")
                 .setKind("drive_item")
@@ -81,6 +85,7 @@ class AssetStoreTest {
         store.upsert(Asset.newBuilder()
                 .setAssetId("confluence:page:keep")
                 .setSource("confluence")
+                .setConnectionId("c1")
                 .setKind("page")
                 .setNativeId("keep")
                 .setRunId("run-b")
@@ -88,6 +93,7 @@ class AssetStoreTest {
         store.upsert(Asset.newBuilder()
                 .setAssetId("confluence:page:old")
                 .setSource("confluence")
+                .setConnectionId("c1")
                 .setKind("page")
                 .setNativeId("old")
                 .setRunId("run-a")
@@ -95,13 +101,14 @@ class AssetStoreTest {
         store.upsert(Asset.newBuilder()
                 .setAssetId("confluence:snapshot:run-b")
                 .setSource("confluence")
+                .setConnectionId("c1")
                 .setKind("marker")
                 .setNativeId("run-b")
                 .setPhase(AssetPhase.ASSET_PHASE_SNAPSHOT)
                 .setRunId("run-a")
                 .build());
         store.delete("confluence:page:already", "run-b", "c");
-        assertThat(store.reconcile("confluence", "run-b", "page")).isEqualTo(1);
+        assertThat(store.reconcile("confluence", "run-b", "page", "c1")).isEqualTo(1);
         assertThat(store.get("confluence:page:old").orElseThrow().getStatus())
                 .isEqualTo(AssetSyncStatus.ASSET_SYNC_STATUS_DELETED);
         assertThat(store.get("confluence:snapshot:run-b").orElseThrow().getPhase())
@@ -153,19 +160,27 @@ class AssetStoreTest {
         AssetStore store = new AssetStore();
         store.putCheckpoint(Checkpoint.newBuilder()
                 .setSource("confluence")
+                .setConnectionId("c1")
                 .setScope("ENG")
                 .setCursor("2024-03-02T00:00:00Z")
                 .build());
         store.putCheckpoint(Checkpoint.newBuilder()
                 .setSource("confluence")
+                .setConnectionId("c1")
                 .setScope("DOCS")
                 .setCursor("later")
                 .build());
-        assertThat(store.getCheckpoint("confluence", "ENG").orElseThrow().getCursor())
+        assertThat(store.getCheckpoint("confluence", "ENG", "c1").orElseThrow().getCursor())
                 .isEqualTo("2024-03-02T00:00:00Z");
-        assertThat(store.getCheckpoint("confluence", "DOCS").orElseThrow().getCursor())
+        assertThat(store.getCheckpoint("confluence", "DOCS", "c1").orElseThrow().getCursor())
                 .isEqualTo("later");
-        assertThat(store.getCheckpoint("microsoft", "ENG")).isEmpty();
+        assertThat(store.getCheckpoint("microsoft", "ENG", "c1")).isEmpty();
+        assertThat(store.getCheckpoint("confluence", "ENG", "c2")).isEmpty();
+        assertThatThrownBy(() -> store.putCheckpoint(Checkpoint.newBuilder()
+                .setSource("confluence").setScope("ENG").setCursor("x").build()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("connection_id");
+        assertThatThrownBy(() -> store.getCheckpoint("confluence", "ENG", ""))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("connection_id");
     }
 
     @Test
@@ -174,8 +189,11 @@ class AssetStoreTest {
         assertThatThrownBy(() -> store.upsert(Asset.getDefaultInstance()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("asset_id");
-        assertThatThrownBy(() -> store.reconcile("", "run", ""))
+        assertThatThrownBy(() -> store.reconcile("", "run", "", "c1"))
                 .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> store.reconcile("confluence", "run", "", ""))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("connection_id");
         assertThatThrownBy(() -> store.putCheckpoint(Checkpoint.getDefaultInstance()))
                 .isInstanceOf(IllegalArgumentException.class);
     }
@@ -188,6 +206,7 @@ class AssetStoreTest {
             for (int i = 0; i < 80; i++) {
                 int n = i;
                 futures.add(executor.submit(() -> store.upsert(Asset.newBuilder()
+                        .setConnectionId("c1")
                         .setAssetId("microsoft:drive_item:" + n)
                         .setSource("microsoft")
                         .setKind("drive_item")
