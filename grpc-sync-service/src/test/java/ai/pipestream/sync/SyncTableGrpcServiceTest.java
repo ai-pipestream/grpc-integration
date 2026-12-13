@@ -65,6 +65,7 @@ class SyncTableGrpcServiceTest {
                 .setAsset(Asset.newBuilder()
                         .setAssetId("confluence:page:1")
                         .setSource("confluence")
+                        .setConnectionId("c1")
                         .setNativeId("1")
                         .setKind("page")
                         .setTitle("Design")
@@ -84,6 +85,7 @@ class SyncTableGrpcServiceTest {
                 .setAsset(Asset.newBuilder()
                         .setAssetId("confluence:attachment:a1")
                         .setSource("confluence")
+                        .setConnectionId("c1")
                         .setKind("attachment")
                         .setNativeId("a1")
                         .setAttachment(true)
@@ -102,6 +104,7 @@ class SyncTableGrpcServiceTest {
 
         int deleted = stub.reconcile(ReconcileRequest.newBuilder()
                 .setSource("confluence")
+                .setConnectionId("c1")
                 .setRunId("run-b")
                 .build()).getDeleted();
         assertThat(deleted).isZero();
@@ -110,12 +113,14 @@ class SyncTableGrpcServiceTest {
                 .setAsset(Asset.newBuilder()
                         .setAssetId("confluence:page:gone")
                         .setSource("confluence")
+                        .setConnectionId("c1")
                         .setKind("page")
                         .setNativeId("gone")
                         .setRunId("run-old"))
                 .build());
         assertThat(stub.reconcile(ReconcileRequest.newBuilder()
                 .setSource("confluence")
+                .setConnectionId("c1")
                 .setRunId("run-b")
                 .build()).getDeleted()).isEqualTo(1);
         assertThat(stub.getAsset(GetAssetRequest.newBuilder()
@@ -159,6 +164,22 @@ class SyncTableGrpcServiceTest {
         assertThat(status("microsoft:c1:drive:drive-a"))
                 .isEqualTo(AssetSyncStatus.ASSET_SYNC_STATUS_SYNCED);
         assertThat(status("microsoft:c2:drive_item:a-other"))
+                .isEqualTo(AssetSyncStatus.ASSET_SYNC_STATUS_SYNCED);
+    }
+
+    @Test
+    void reconcileWithoutAConnectionIsRefusedAndTouchesNothing() {
+        upsert("microsoft:c1:drive_item:a-old", "c1", "drive_item", "drive-a", "run-1");
+
+        assertThatThrownBy(() -> stub.reconcile(ReconcileRequest.newBuilder()
+                .setSource("microsoft")
+                .setRunId("run-2")
+                .build()))
+                .isInstanceOf(io.grpc.StatusRuntimeException.class)
+                .satisfies(e -> assertThat(((io.grpc.StatusRuntimeException) e).getStatus().getCode())
+                        .isEqualTo(io.grpc.Status.Code.INVALID_ARGUMENT))
+                .hasMessageContaining("connection_id");
+        assertThat(status("microsoft:c1:drive_item:a-old"))
                 .isEqualTo(AssetSyncStatus.ASSET_SYNC_STATUS_SYNCED);
     }
 
@@ -219,6 +240,7 @@ class SyncTableGrpcServiceTest {
                 });
         stub.upsertAsset(UpsertAssetRequest.newBuilder()
                 .setAsset(Asset.newBuilder()
+                        .setConnectionId("c1")
                         .setAssetId("microsoft:drive_item:f1")
                         .setSource("microsoft")
                         .setKind("drive_item")
@@ -234,11 +256,13 @@ class SyncTableGrpcServiceTest {
     void checkpointsAndMissingAsset() {
         stub.putCheckpoint(ai.pipestream.sync.v1.PutCheckpointRequest.newBuilder()
                 .setCheckpoint(ai.pipestream.sync.v1.Checkpoint.newBuilder()
+                        .setConnectionId("c1")
                         .setSource("microsoft")
                         .setScope("drive-1")
                         .setCursor("cursor-9"))
                 .build());
         assertThat(stub.getCheckpoint(ai.pipestream.sync.v1.GetCheckpointRequest.newBuilder()
+                .setConnectionId("c1")
                 .setSource("microsoft")
                 .setScope("drive-1")
                 .build()).getCheckpoint().getCursor()).isEqualTo("cursor-9");

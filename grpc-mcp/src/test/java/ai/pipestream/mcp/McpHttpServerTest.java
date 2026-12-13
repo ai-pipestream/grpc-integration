@@ -65,6 +65,7 @@ class McpHttpServerTest {
                 InProcessChannelBuilder.forName(name).directExecutor().build());
         stub.upsertAsset(UpsertAssetRequest.newBuilder()
                 .setAsset(Asset.newBuilder()
+                        .setConnectionId("c1")
                         .setAssetId("confluence:attachment:a1")
                         .setSource("confluence")
                         .setKind("attachment")

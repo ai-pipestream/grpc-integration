@@ -35,8 +35,9 @@ needed.
   live behind `ConnectionService` / `SyncTableService` gRPC; callers do
   not open the store. The output SPI plus filesystem / S3 ServiceLoader
   jars is the destination seam; do not fold a store into a connector.
-- **Wire compatibility.** Proto packages and Java packages do not change.
-  `buf breaking` with `WIRE_JSON` against `main` should stay clean.
+- **No backward compatibility.** Nothing has been released. Change or
+  remove fields, rpcs and settings outright: no deprecated fields,
+  reserved numbers, aliases, fallbacks or legacy modes.
 - **Secrets stay out of git, logs, and PR text.**
 - **Buf COMMENTS is strict.** Every service, rpc, message, field, oneof,
   enum, and enum value needs a non-empty comment.

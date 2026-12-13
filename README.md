@@ -108,7 +108,7 @@ filesystem is the default; `grpc-output-s3` is optional
 classpath).
 
 ```
-OUTPUT_DIR=/data/okf/run              # alias: OKF_DIR
+OUTPUT_DIR=/data/okf/run
 # OUTPUT_STORE=filesystem             # default; set s3 when grpc-output-s3 is loaded
 # OUTPUT_FORMATS=okf                  # also: protobuf,json, plus source formats
 # OUTPUT_PREFIX=run-2026-08-23
@@ -154,15 +154,14 @@ crawl a connector calls `Reconcile` with that run's id so rows not seen
 this pass become `DELETED`. A connector can stamp `Asset.scope` (the part
 of the connection a row was read under, such as a drive id) and call
 `ReconcileScope` when a run read only that part in full: rows of another
-scope, and rows without one, are left as they are. It is its own rpc so
-that a ledger too old to know scopes answers `UNIMPLEMENTED` and does not
-reconcile the whole connection. Attachments set `attachment=true` and
+scope, and rows without one, are left as they are. Every asset,
+reconcile and checkpoint call names its `connection_id`. Attachments set `attachment=true` and
 `parent_asset_id`. The store is in-memory unless `SYNC_TABLE_JDBC_URL` or
 `SYNC_TABLE_DB` points at SQLite. Handlers run on virtual threads.
 
-`Connection` still carries a `ConnectionKind` enum (`CONFLUENCE`,
-`MICROSOFT`) and per-source credential fields. Removing them would change
-the wire, so they stay for now.
+`Connection` carries a `ConnectionKind` enum (`CONFLUENCE`, `MICROSOFT`)
+and per-source credential fields. The `ai.pipestream.integration.v1`
+catalog replaces `ConnectionService` with one connector-neutral row.
 
 ## MCP (Streamable HTTP)
 

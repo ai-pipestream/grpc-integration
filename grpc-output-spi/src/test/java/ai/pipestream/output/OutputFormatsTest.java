@@ -41,6 +41,7 @@ class OutputFormatsTest {
                 .containsExactly("protobuf", "json");
         assertThat(OutputEnv.destinationSet(Map.of(OutputEnv.S3_BUCKET, "b"))).isTrue();
         assertThat(OutputEnv.destinationSet(Map.of())).isFalse();
-        assertThat(OutputEnv.directory(Map.of(OutputEnv.OKF_DIR, "/tmp/okf"))).isEqualTo("/tmp/okf");
+        assertThat(OutputEnv.directory(Map.of(OutputEnv.DIR, "/tmp/out"))).isEqualTo("/tmp/out");
+        assertThat(OutputEnv.directory(Map.of("OKF_DIR", "/tmp/okf"))).isNull();
     }
 }

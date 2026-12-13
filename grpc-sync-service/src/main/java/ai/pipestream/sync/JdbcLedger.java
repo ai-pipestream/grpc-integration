@@ -96,6 +96,7 @@ public final class JdbcLedger implements Ledger {
         if (incoming.getAssetId().isBlank()) {
             throw new IllegalArgumentException("asset_id is required");
         }
+        AssetStore.requireConnection(incoming.getConnectionId());
         lock.lock();
         try {
             Asset existing = loadAsset(incoming.getAssetId()).orElse(null);
@@ -206,13 +207,13 @@ public final class JdbcLedger implements Ledger {
     @Override
     public int reconcile(String source, String runId, String kind, String connectionId,
             String scope) {
-        if (source == null || source.isBlank() || runId == null || runId.isBlank()) {
-            throw new IllegalArgumentException("source and run_id are required");
+        if (source == null || source.isBlank() || runId == null || runId.isBlank()
+                || connectionId == null || connectionId.isBlank()) {
+            throw new IllegalArgumentException("source, run_id and connection_id are required");
         }
         String within = scope == null ? "" : scope;
         List<Asset> candidates = list(source, kind == null ? "" : kind, "", false,
-                AssetSyncStatus.ASSET_SYNC_STATUS_UNSPECIFIED, 0,
-                connectionId == null ? "" : connectionId);
+                AssetSyncStatus.ASSET_SYNC_STATUS_UNSPECIFIED, 0, connectionId);
         int deleted = 0;
         for (Asset asset : candidates) {
             if (!AssetStore.reconcilable(asset, runId, within)) {
@@ -229,6 +230,7 @@ public final class JdbcLedger implements Ledger {
         if (checkpoint.getSource().isBlank()) {
             throw new IllegalArgumentException("checkpoint.source is required");
         }
+        AssetStore.requireConnection(checkpoint.getConnectionId());
         lock.lock();
         try {
             Checkpoint stored = checkpoint.toBuilder()
@@ -255,6 +257,7 @@ public final class JdbcLedger implements Ledger {
 
     @Override
     public Optional<Checkpoint> getCheckpoint(String source, String scope, String connectionId) {
+        AssetStore.requireConnection(connectionId);
         lock.lock();
         try {
             try (PreparedStatement statement = db.prepareStatement("""
@@ -262,7 +265,7 @@ public final class JdbcLedger implements Ledger {
                     WHERE source = ? AND connection_id = ? AND scope = ?
                     """)) {
                 statement.setString(1, source);
-                statement.setString(2, connectionId == null ? "" : connectionId);
+                statement.setString(2, connectionId);
                 statement.setString(3, scope == null ? "" : scope);
                 try (ResultSet rows = statement.executeQuery()) {
                     if (!rows.next()) {
@@ -583,9 +586,6 @@ public final class JdbcLedger implements Ledger {
             }
             if (next.getParentAssetId().isEmpty()) {
                 next.setParentAssetId(existing.getParentAssetId());
-            }
-            if (next.getConnectionId().isEmpty()) {
-                next.setConnectionId(existing.getConnectionId());
             }
             if (next.getScope().isEmpty()) {
                 next.setScope(existing.getScope());

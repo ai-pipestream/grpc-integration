@@ -32,10 +32,7 @@ service SyncTableService {
   // After a run that read one scope of a connection in full (one drive
   // whose delta link expired, say) and says nothing about the rest: mark
   // that scope's rows not seen in the run deleted. Rows of any other
-  // scope, and rows without a scope, are left as they are. A separate rpc
-  // and not a field of ReconcileRequest, so that a ledger that does not
-  // know scopes answers UNIMPLEMENTED and never reconciles the whole
-  // connection in its place.
+  // scope, and rows without a scope, are left as they are.
   rpc ReconcileScope(ReconcileScopeRequest) returns (ReconcileScopeResponse);
 
   // Resume cursor for a (source, scope) pair.
@@ -118,8 +115,7 @@ message Asset {
   google.protobuf.Timestamp deleted_at = 19;
   // Failure detail when status is FAILED.
   string error_message = 20;
-  // Catalog connection this row belongs to. Empty = the process-default
-  // connection (env credentials, connection_id "default").
+  // Catalog connection this row belongs to; required.
   string connection_id = 21;
   // The part of the connection the row was read under: the same value as
   // Checkpoint.scope for the sweep that wrote it (a drive id, a space key,
@@ -220,9 +216,7 @@ message ReconcileRequest {
   string run_id = 2;
   // Optional kind filter (empty = every kind of the source).
   string kind = 3;
-  // Catalog connection to reconcile. Empty = every connection of source
-  // (legacy). Multi-connection crawlers must set this so one site does
-  // not delete another site's rows.
+  // Catalog connection to reconcile; required.
   string connection_id = 4;
 }
 
@@ -240,7 +234,7 @@ message ReconcileScopeRequest {
   string run_id = 2;
   // Optional kind filter (empty = every kind of the scope).
   string kind = 3;
-  // Catalog connection to reconcile. Empty = every connection of source.
+  // Catalog connection to reconcile; required.
   string connection_id = 4;
   // The scope the run enumerated in full. Required. Only rows whose
   // Asset.scope equals this value are reconciled.
@@ -263,7 +257,7 @@ message Checkpoint {
   string cursor = 3;
   // When this checkpoint was last written.
   google.protobuf.Timestamp updated_at = 4;
-  // Catalog connection this cursor belongs to. Empty = process-default.
+  // Catalog connection this cursor belongs to; required.
   string connection_id = 5;
 }
 
@@ -273,7 +267,7 @@ message GetCheckpointRequest {
   string source = 1;
   // Scope within the source; empty = source-wide.
   string scope = 2;
-  // Catalog connection; empty = process-default.
+  // Catalog connection; required.
   string connection_id = 3;
 }
 

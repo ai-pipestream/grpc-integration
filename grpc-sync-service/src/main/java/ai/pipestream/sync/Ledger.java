@@ -60,14 +60,14 @@ public interface Ledger extends AutoCloseable {
     Asset delete(String assetId, String runId, String cursor);
 
     /**
-     * Marks unseen rows deleted for a source (and optional connection),
-     * whatever their scope. Forwards to
+     * Marks unseen rows deleted for a connection of a source, whatever their
+     * scope. Forwards to
      * {@link #reconcile(String, String, String, String, String)} with no scope.
      *
      * @param source source family; required
      * @param runId current run; required
      * @param kind optional kind filter
-     * @param connectionId optional connection
+     * @param connectionId connection; required
      * @return rows newly marked deleted
      */
     default int reconcile(String source, String runId, String kind, String connectionId) {
@@ -75,7 +75,7 @@ public interface Ledger extends AutoCloseable {
     }
 
     /**
-     * Marks unseen rows deleted for a source, an optional connection and an
+     * Marks unseen rows deleted for a connection of a source and an
      * optional scope within it. With a scope, only rows whose
      * {@code Asset.scope} equals it are looked at: rows of another scope and
      * rows without one are left as they are, because the run that names one
@@ -84,7 +84,7 @@ public interface Ledger extends AutoCloseable {
      * @param source source family; required
      * @param runId current run; required
      * @param kind optional kind filter
-     * @param connectionId optional connection
+     * @param connectionId connection; required
      * @param scope optional scope within the connection ({@code Asset.scope});
      *        empty matches every row
      * @return rows newly marked deleted
@@ -104,7 +104,7 @@ public interface Ledger extends AutoCloseable {
      *
      * @param source source family
      * @param scope scope within the source
-     * @param connectionId catalog connection; empty is the default slot
+     * @param connectionId catalog connection; required
      * @return the checkpoint, or empty
      */
     Optional<Checkpoint> getCheckpoint(String source, String scope, String connectionId);
