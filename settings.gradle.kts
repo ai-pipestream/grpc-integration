@@ -15,6 +15,7 @@ include("grpc-output-filesystem")
 include("grpc-output-s3")
 include("grpc-mcp")
 include("grpc-connect")
+include("grpc-server-support")
 
 dependencyResolutionManagement {
     repositories {
