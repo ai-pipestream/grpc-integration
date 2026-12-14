@@ -37,6 +37,7 @@ Group `ai.pipestream.integration`, version `0.1.0-SNAPSHOT`.
 | `grpc-output-s3` | | Writes artifacts to S3 under the source's path keys. |
 | `grpc-mcp` | 8090 | The one combined Streamable HTTP MCP server. Core tools plus every `McpToolProvider` on the classpath. |
 | `grpc-connect` | | Kafka Connect base classes for sources that emit protobuf change bytes. Test fixtures carry `SourceTaskContext` fakes. |
+| `grpc-server-support` | | Server-side gRPC pieces every connector process installs: `FlowControlInterceptor` makes each server-streaming send wait until the client is ready, and fails it with `CANCELLED` once the call is cancelled. |
 
 ## Extension points
 
