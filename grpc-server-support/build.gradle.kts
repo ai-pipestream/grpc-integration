@@ -5,6 +5,7 @@ plugins {
 description = "Server-side gRPC pieces every connector process shares"
 
 dependencies {
+    api(project(":grpc-integration-api"))
     api(libs.grpc.stub)
 
     testImplementation(libs.grpc.inprocess)
