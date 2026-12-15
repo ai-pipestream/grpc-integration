@@ -167,6 +167,7 @@ class WriteStreamTest {
         stream.onNext(end("size", ""));
         stream.onNext(header(WriteHeader.newBuilder().setWriteId("limit")
                 .setContent(Content.newBuilder().setSizeBytes(9))));
+        stream.onNext(chunk("limit", "nine char"));
         stream.onNext(end("limit", ""));
         stream.onNext(header(WriteHeader.newBuilder().setWriteId("fine")));
         stream.onCompleted();
