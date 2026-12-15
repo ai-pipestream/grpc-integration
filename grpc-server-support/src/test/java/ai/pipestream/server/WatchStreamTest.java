@@ -172,6 +172,56 @@ class WatchStreamTest {
     }
 
     @Test
+    void theLastAckReachesTheSourceWhenTheClientCompletesDuringDrain() throws Exception {
+        Frames frames = new Frames();
+        Passes source = new Passes();
+        CountDownLatch finishDrain = new CountDownLatch(1);
+        List<Long> flushed = new CopyOnWriteArrayList<>();
+        source.events = new WatchSource.Events() {
+            private long pending;
+
+            @Override
+            public Duration interval() {
+                return Duration.ofHours(1);
+            }
+
+            @Override
+            public void drain(WatchSource.Sink sink) throws InterruptedException {
+                sink.send(ExtractEvent.newBuilder().setChange(Change.getDefaultInstance()).build());
+                pending = sink.sequence();
+                if (!finishDrain.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("test did not release the drain");
+                }
+            }
+
+            @Override
+            public void acknowledge(long through) {
+                if (acknowledgeable(through)) {
+                    flushed.add(through);
+                    pending = 0;
+                }
+            }
+
+            @Override
+            public boolean acknowledgeable(long through) {
+                return pending > 0 && through >= pending;
+            }
+        };
+        WatchStream stream = stream(frames, source);
+        try {
+            stream.onNext(open(polling(60_000).setSkipInitialPass(true)));
+            await(() -> !frames.sent.isEmpty());
+            stream.onNext(WatchChangesRequest.newBuilder().setAck(WatchAck.newBuilder().setThroughSequence(1)).build());
+            stream.onCompleted();
+        } finally {
+            finishDrain.countDown();
+        }
+        assertThat(frames.ended.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(frames.error).isNull();
+        assertThat(flushed).containsExactly(1L);
+    }
+
+    @Test
     void aSecondOpenOrAnAckPastTheLastSequenceEndsTheCall() throws Exception {
         Frames twice = new Frames();
         WatchStream stream = stream(twice, new Passes());
