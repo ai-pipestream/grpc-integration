@@ -46,6 +46,7 @@ public final class WatchStream implements StreamObserver<WatchChangesRequest> {
     /** The cursors the next pass starts from, by scope. */
     private final Map<EntityRef, ScopeCursor> cursors = new LinkedHashMap<>();
     private volatile boolean ended;
+    private volatile boolean inputCompleted;
     private volatile Thread worker;
     private boolean opened;
 
@@ -103,6 +104,7 @@ public final class WatchStream implements StreamObserver<WatchChangesRequest> {
 
     @Override
     public void onCompleted() {
+        inputCompleted = true;
         ended = true;
         if (worker == null) {
             complete();
@@ -186,6 +188,15 @@ public final class WatchStream implements StreamObserver<WatchChangesRequest> {
                 return sequence.get();
             }
         };
+        try {
+            watchLoop(open, poll, fullInterval, source, events, sink);
+        } finally {
+            acknowledgeOnCompletion(events);
+        }
+    }
+
+    private void watchLoop(WatchOpen open, Duration poll, Duration fullInterval, WatchSource source,
+            WatchSource.Events events, WatchSource.Sink sink) throws Exception {
         Instant lastFull = open.hasLastFullPassAt() ? Instant.ofEpochSecond(open.getLastFullPassAt().getSeconds(),
                 open.getLastFullPassAt().getNanos()) : null;
         Instant nextPass = open.getSkipInitialPass() ? clock.instant().plus(poll) : clock.instant();
@@ -227,6 +238,21 @@ public final class WatchStream implements StreamObserver<WatchChangesRequest> {
                 if (!ended && (events == null || !events.acknowledgeable(acked.get()))) {
                     wake.wait(millis);
                 }
+            }
+        }
+    }
+
+    private void acknowledgeOnCompletion(WatchSource.Events events) {
+        // A final ack can arrive while drain is still recording the frames it sent.
+        // Once the client finishes input there is no next loop iteration to apply it.
+        if (inputCompleted && !closed.get() && events != null && events.acknowledgeable(acked.get())) {
+            try {
+                events.acknowledge(acked.get());
+            } catch (Exception e) {
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                fail(e);
             }
         }
     }
