@@ -62,7 +62,7 @@ class McpHttpServerTest {
     void streamableHttpListsAndCallsTheContractTools() throws Exception {
         byte[] key = new byte[32];
         new SecureRandom().nextBytes(key);
-        host = IntegrationHost.start(new HostSettings(0, "", "", "", Base64.getEncoder().encodeToString(key)));
+        host = IntegrationHost.start(new HostSettings(0, "", "", "", "", Base64.getEncoder().encodeToString(key)));
         channel = ManagedChannelBuilder.forAddress("127.0.0.1", host.port()).usePlaintext().build();
         EntityRef ref = EntityRef.newBuilder().setConnectorId("fake").setConnectionId("conn-1").setKind("page")
                 .setNativeId("P1").build();
