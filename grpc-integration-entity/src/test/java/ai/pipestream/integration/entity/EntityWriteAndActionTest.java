@@ -89,11 +89,15 @@ class EntityWriteAndActionTest {
                 .setKind(KindRef.newBuilder().setConnectorId("fake").setKind("page")).build()).getActionsList();
 
         assertThat(actions).extracting(ActionDescriptor::getAction).containsExactly(Action.ACTION_PROBE,
-                Action.ACTION_EXTRACT, Action.ACTION_FETCH, Action.ACTION_WRITE, Action.ACTION_CUSTOM,
-                Action.ACTION_CUSTOM);
+                Action.ACTION_EXTRACT, Action.ACTION_FETCH, Action.ACTION_WRITE, Action.ACTION_WATCH,
+                Action.ACTION_CUSTOM, Action.ACTION_CUSTOM);
         assertThat(actions.get(1).getRpc()).isEqualTo("ai.pipestream.integration.v1.EntityService.StartExtract");
         assertThat(actions.get(1).getOptionsType()).isEqualTo("google.protobuf.Duration");
         assertThat(actions.get(1).getScope()).isEqualTo(ActionScope.ACTION_SCOPE_CONNECTION);
+        assertThat(actions.get(4).getRpc()).isEqualTo("ai.pipestream.integration.v1.EntityService.StartWatch");
+        assertThat(actions.get(4).getScope()).isEqualTo(ActionScope.ACTION_SCOPE_CONNECTION);
+        actions = new ArrayList<>(actions);
+        actions.remove(4);
         actions = actions.subList(1, actions.size());
         ActionDescriptor write = actions.get(2);
         assertThat(write.getRpc()).isEqualTo("ai.pipestream.integration.v1.EntityService.WriteEntity");
