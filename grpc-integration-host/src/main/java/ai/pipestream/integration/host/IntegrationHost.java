@@ -6,6 +6,7 @@ import ai.pipestream.integration.catalog.CatalogGrpcService;
 import ai.pipestream.integration.catalog.LedgerPositions;
 import ai.pipestream.integration.entity.EntityGrpcService;
 import ai.pipestream.integration.entity.HookChain;
+import ai.pipestream.integration.entity.RunStore;
 import ai.pipestream.integration.ledger.Ledger;
 import ai.pipestream.integration.ledger.LedgerGrpcService;
 import ai.pipestream.integration.ledger.LedgerWriteGrpcService;
@@ -76,7 +77,9 @@ public final class IntegrationHost implements AutoCloseable {
             }
             Catalog built = catalog.build();
             opened.push(built);
-            EntityGrpcService entities = new EntityGrpcService(built, ledgerChannel);
+            RunStore runs = RunStore.open(settings.runJdbcUrl());
+            opened.push(runs);
+            EntityGrpcService entities = new EntityGrpcService(built, ledgerChannel, runs);
             opened.push(entities);
             ExecutorService calls = Executors.newVirtualThreadPerTaskExecutor();
             opened.push(calls::shutdownNow);
@@ -91,6 +94,7 @@ public final class IntegrationHost implements AutoCloseable {
                     .addService(ProtoReflectionServiceV1.newInstance())
                     .build().start();
             opened.push(() -> stop(server));
+            entities.resumeRuns();
             health.setStatus("", HealthCheckResponse.ServingStatus.SERVING);
             return new IntegrationHost(opened, server);
         } catch (IOException | SQLException | RuntimeException e) {

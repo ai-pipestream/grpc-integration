@@ -50,6 +50,7 @@ final class CoreFixture implements AutoCloseable {
     final EntityServiceGrpc.EntityServiceBlockingStub stub;
     final LedgerServiceGrpc.LedgerServiceBlockingStub ledger;
     final LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite;
+    final RunStore runs = new MemoryRunStore();
 
     /**
      * Starts the core around a connector.
@@ -82,7 +83,7 @@ final class CoreFixture implements AutoCloseable {
                 .setConnectionId(CONNECTION).setConnectorId("fake").setDisplayName("One")
                 .setSettings(Any.pack(Duration.newBuilder().setSeconds(30).build()))
                 .setSecrets(Any.pack(secrets))).build());
-        service = new EntityGrpcService(catalog, ledgerChannel,
+        service = new EntityGrpcService(catalog, ledgerChannel, runs,
                 target -> InProcessChannelBuilder.forName(target).build(), hookTimeout);
         String name = InProcessServerBuilder.generateName();
         server = InProcessServerBuilder.forName(name).executor(executor)
@@ -105,6 +106,7 @@ final class CoreFixture implements AutoCloseable {
         channel.shutdownNow();
         server.shutdownNow();
         service.close();
+        runs.close();
         catalog.close();
         connector.shutdownNow();
         ledgerChannel.shutdownNow();
