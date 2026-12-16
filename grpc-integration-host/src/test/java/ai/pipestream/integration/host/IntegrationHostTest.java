@@ -119,8 +119,8 @@ class IntegrationHostTest {
         return Base64.getEncoder().encodeToString(key);
     }
 
-    private IntegrationHost host(String ledger, String catalog) throws Exception {
-        IntegrationHost host = IntegrationHost.start(new HostSettings(0, ledger, catalog, key));
+    private IntegrationHost host(String ledger, String catalog, String runs) throws Exception {
+        IntegrationHost host = IntegrationHost.start(new HostSettings(0, ledger, catalog, runs, key));
         open.add(host);
         return host;
     }
@@ -142,7 +142,7 @@ class IntegrationHostTest {
 
     @Test
     void servesTheCatalogAndTheLedgerOnOnePort() throws Exception {
-        ManagedChannel channel = channel(host("", ""));
+        ManagedChannel channel = channel(host("", "", ""));
 
         assertThat(HealthGrpc.newBlockingStub(channel).check(HealthCheckRequest.getDefaultInstance()).getStatus())
                 .isEqualTo(HealthCheckResponse.ServingStatus.SERVING);
@@ -158,7 +158,7 @@ class IntegrationHostTest {
 
     @Test
     void entityServiceProbesASavedConnectionWithTheSecretsTheCatalogHolds() throws Exception {
-        ManagedChannel channel = channel(host("", ""));
+        ManagedChannel channel = channel(host("", "", ""));
         registerAndConnect(channel);
 
         assertThat(EntityServiceGrpc.newBlockingStub(channel).probeConnection(ProbeConnectionRequest.newBuilder()
@@ -173,7 +173,7 @@ class IntegrationHostTest {
 
     @Test
     void theCatalogTakesItsSinkBindingPositionsFromTheSameLedger() throws Exception {
-        ManagedChannel channel = channel(host("", ""));
+        ManagedChannel channel = channel(host("", "", ""));
         registerAndConnect(channel);
         CatalogServiceGrpc.CatalogServiceBlockingStub catalog = CatalogServiceGrpc.newBlockingStub(channel);
         LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledger = LedgerWriteServiceGrpc.newBlockingStub(channel);
@@ -193,7 +193,8 @@ class IntegrationHostTest {
     void sqliteStoresKeepTheCatalogAndTheLedgerAcrossARestart() throws Exception {
         String ledgerUrl = "jdbc:sqlite:" + dir.resolve("ledger.db");
         String catalogUrl = "jdbc:sqlite:" + dir.resolve("catalog.db");
-        IntegrationHost first = host(ledgerUrl, catalogUrl);
+        String runUrl = "jdbc:sqlite:" + dir.resolve("runs.db");
+        IntegrationHost first = host(ledgerUrl, catalogUrl, runUrl);
         ManagedChannel firstChannel = channel(first);
         registerAndConnect(firstChannel);
         long taken = LedgerWriteServiceGrpc.newBlockingStub(firstChannel)
@@ -201,7 +202,7 @@ class IntegrationHostTest {
         firstChannel.shutdownNow();
         first.close();
 
-        ManagedChannel channel = channel(host(ledgerUrl, catalogUrl));
+        ManagedChannel channel = channel(host(ledgerUrl, catalogUrl, runUrl));
 
         assertThat(CatalogServiceGrpc.newBlockingStub(channel).listConnectors(ListConnectorsRequest
                 .getDefaultInstance()).getConnectorsList()).singleElement()
@@ -215,11 +216,13 @@ class IntegrationHostTest {
     @Test
     void settingsComeFromTheEnvironment() {
         HostSettings settings = HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
-                HostSettings.ENV_LEDGER_JDBC_URL, " jdbc:sqlite:/data/ledger.db "));
+                HostSettings.ENV_LEDGER_JDBC_URL, " jdbc:sqlite:/data/ledger.db ",
+                HostSettings.ENV_RUN_JDBC_URL, "jdbc:sqlite:/data/runs.db"));
 
         assertThat(settings.port()).isEqualTo(HostSettings.DEFAULT_GRPC_PORT);
         assertThat(settings.ledgerJdbcUrl()).isEqualTo("jdbc:sqlite:/data/ledger.db");
         assertThat(settings.catalogJdbcUrl()).isEmpty();
+        assertThat(settings.runJdbcUrl()).isEqualTo("jdbc:sqlite:/data/runs.db");
         assertThat(settings.toString()).doesNotContain(key);
     }
 
@@ -233,7 +236,7 @@ class IntegrationHostTest {
         assertThatThrownBy(() -> HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
                 HostSettings.ENV_GRPC_PORT, "70000")))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("65535");
-        assertThatThrownBy(() -> IntegrationHost.start(new HostSettings(0, "", "",
+        assertThatThrownBy(() -> IntegrationHost.start(new HostSettings(0, "", "", "",
                 Base64.getEncoder().encodeToString(new byte[16]))))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("32 bytes");
     }

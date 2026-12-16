@@ -13,6 +13,9 @@ import ai.pipestream.integration.v1.DescribeResponse;
 import ai.pipestream.integration.v1.Entity;
 import ai.pipestream.integration.v1.EntityKind;
 import ai.pipestream.integration.v1.EntityRef;
+import ai.pipestream.integration.v1.ExtractEvent;
+import ai.pipestream.integration.v1.ExtractRequest;
+import ai.pipestream.integration.v1.ExtractResponse;
 import ai.pipestream.integration.v1.InvokeActionRequest;
 import ai.pipestream.integration.v1.InvokeActionResponse;
 import ai.pipestream.integration.v1.KindCapabilities;
@@ -29,9 +32,12 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Timestamp;
 import com.google.rpc.Code;
 import com.google.rpc.ErrorInfo;
+import io.grpc.Status;
+import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * A connector for the write and custom action tests. Kinds: {@code space}
@@ -41,7 +47,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * request, Timestamp results; streams a result, the receipt of page P2 and
  * its change) and {@code refresh} on the connection (streams a page with no
  * scope). A write answers a receipt with revision {@code w<seconds>}; a
- * patch of 13 seconds is refused with WRITE_CONFLICT.
+ * patch of 13 seconds is refused with WRITE_CONFLICT. Extract streams
+ * {@link #extractFrames}.
  */
 final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBase {
 
@@ -54,6 +61,10 @@ final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBa
 
     /** Every request the connector received, in order. */
     final List<Object> calls = new CopyOnWriteArrayList<>();
+    /** The frames the next Extract streams; a null entry makes it wait there until the call is cancelled. */
+    volatile List<ExtractEvent> extractFrames = List.of();
+    /** When set, Extract fails with it after its frames. */
+    volatile Status extractFailure;
 
     static EntityRef ref(String kind, String nativeId) {
         return EntityRef.newBuilder().setConnectorId("fake").setConnectionId(CoreFixture.CONNECTION).setKind(kind)
@@ -82,9 +93,12 @@ final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBa
                 .setSettingsType("google.protobuf.Duration").setSecretsType("google.protobuf.Timestamp")
                 .setTypes(TYPES)
                 .addKinds(EntityKind.newBuilder().setKind("space").setPayloadType("google.protobuf.Timestamp")
-                        .setTopLevel(true).addActions(ActionSupport.newBuilder().setAction(Action.ACTION_DISCOVER)))
+                        .setTopLevel(true).addActions(ActionSupport.newBuilder().setAction(Action.ACTION_DISCOVER))
+                        .addActions(ActionSupport.newBuilder().setAction(Action.ACTION_EXTRACT)))
                 .addKinds(EntityKind.newBuilder().setKind("page").setPayloadType("google.protobuf.Timestamp")
                         .addParentKinds("space").setScoped(true)
+                        .addActions(ActionSupport.newBuilder().setAction(Action.ACTION_EXTRACT)
+                                .setOptionsType("google.protobuf.Duration"))
                         .addActions(ActionSupport.newBuilder().setAction(Action.ACTION_FETCH))
                         .addActions(ActionSupport.newBuilder().setAction(Action.ACTION_WRITE))
                         .setCapabilities(KindCapabilities.newBuilder().setWriteType("google.protobuf.Duration")
@@ -114,6 +128,26 @@ final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBa
         } else {
             observer.onNext(InvokeActionResponse.newBuilder().setChange(upsert("x2", page("P3", "r1", 5)
                     .toBuilder().clearScope().build())).build());
+        }
+        observer.onCompleted();
+    }
+
+    @Override
+    public void extract(ExtractRequest request, StreamObserver<ExtractResponse> observer) {
+        calls.add(request);
+        for (ExtractEvent event : extractFrames) {
+            if (event == null) {
+                ServerCallStreamObserver<ExtractResponse> call = (ServerCallStreamObserver<ExtractResponse>) observer;
+                while (!call.isCancelled()) {
+                    LockSupport.parkNanos(10_000_000L);
+                }
+                return;
+            }
+            observer.onNext(ExtractResponse.newBuilder().setEvent(event).build());
+        }
+        if (extractFailure != null) {
+            observer.onError(extractFailure.asRuntimeException());
+            return;
         }
         observer.onCompleted();
     }

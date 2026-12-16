@@ -1,0 +1,172 @@
+package ai.pipestream.integration.entity;
+
+import ai.pipestream.integration.v1.Run;
+import ai.pipestream.integration.v1.WatchRunResponse;
+import com.google.protobuf.InvalidProtocolBufferException;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+
+/** A {@link RunStore} in two tables of a SQLite database: the runs and their logs. */
+final class SqliteRunStore implements RunStore {
+
+    private final Connection db;
+
+    private SqliteRunStore(Connection db) {
+        this.db = db;
+    }
+
+    /**
+     * Opens the database and creates the tables it lacks.
+     *
+     * @param jdbcUrl {@code jdbc:sqlite:<file>}
+     * @return the open store
+     * @throws SQLException when the database cannot be opened
+     */
+    static SqliteRunStore open(String jdbcUrl) throws SQLException {
+        Objects.requireNonNull(jdbcUrl, "jdbcUrl");
+        Connection db = DriverManager.getConnection(jdbcUrl);
+        try {
+            try (Statement statement = db.createStatement()) {
+                statement.execute("PRAGMA journal_mode=WAL");
+                statement.execute("PRAGMA synchronous=FULL");
+                statement.execute("PRAGMA busy_timeout=5000");
+                statement.execute("""
+                        CREATE TABLE IF NOT EXISTS runs (
+                          run_id TEXT PRIMARY KEY,
+                          payload BLOB NOT NULL
+                        )
+                        """);
+                statement.execute("""
+                        CREATE TABLE IF NOT EXISTS run_frames (
+                          run_id TEXT NOT NULL,
+                          seq INTEGER NOT NULL,
+                          payload BLOB NOT NULL,
+                          PRIMARY KEY (run_id, seq)
+                        )
+                        """);
+            }
+            return new SqliteRunStore(db);
+        } catch (SQLException e) {
+            db.close();
+            throw e;
+        }
+    }
+
+    @Override
+    public synchronized void put(Run run) {
+        try (PreparedStatement statement = db.prepareStatement("""
+                INSERT INTO runs (run_id, payload) VALUES (?, ?)
+                ON CONFLICT (run_id) DO UPDATE SET payload = excluded.payload
+                """)) {
+            statement.setString(1, run.getRunId());
+            statement.setBytes(2, run.toBuilder().clearLastSequence().build().toByteArray());
+            statement.executeUpdate();
+        } catch (SQLException e) {
+            throw failed("write a run", e);
+        }
+    }
+
+    @Override
+    public synchronized Optional<Run> get(String runId) {
+        try (PreparedStatement statement = db.prepareStatement("SELECT payload FROM runs WHERE run_id = ?")) {
+            statement.setString(1, runId);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? Optional.of(withSequence(Run.parseFrom(result.getBytes(1))))
+                        : Optional.empty();
+            }
+        } catch (SQLException | InvalidProtocolBufferException e) {
+            throw failed("read a run", e);
+        }
+    }
+
+    @Override
+    public synchronized List<Run> all() {
+        List<Run> all = new ArrayList<>();
+        try (Statement statement = db.createStatement();
+                ResultSet result = statement.executeQuery("SELECT payload FROM runs")) {
+            while (result.next()) {
+                all.add(Run.parseFrom(result.getBytes(1)));
+            }
+        } catch (SQLException | InvalidProtocolBufferException e) {
+            throw failed("read the runs", e);
+        }
+        List<Run> sequenced = new ArrayList<>();
+        for (Run run : all) {
+            sequenced.add(withSequence(run));
+        }
+        sequenced.sort(MemoryRunStore.NEWEST_FIRST);
+        return sequenced;
+    }
+
+    private Run withSequence(Run run) {
+        return run.toBuilder().setLastSequence(last(run.getRunId())).build();
+    }
+
+    private long last(String runId) {
+        try (PreparedStatement statement = db.prepareStatement(
+                "SELECT COALESCE(MAX(seq), 0) FROM run_frames WHERE run_id = ?")) {
+            statement.setString(1, runId);
+            try (ResultSet result = statement.executeQuery()) {
+                result.next();
+                return result.getLong(1);
+            }
+        } catch (SQLException e) {
+            throw failed("read a run's log", e);
+        }
+    }
+
+    @Override
+    public synchronized WatchRunResponse append(String runId, WatchRunResponse frame) {
+        WatchRunResponse logged = frame.toBuilder().setSequence(last(runId) + 1).build();
+        try (PreparedStatement statement = db.prepareStatement(
+                "INSERT INTO run_frames (run_id, seq, payload) VALUES (?, ?, ?)")) {
+            statement.setString(1, runId);
+            statement.setLong(2, logged.getSequence());
+            statement.setBytes(3, logged.toByteArray());
+            statement.executeUpdate();
+        } catch (SQLException e) {
+            throw failed("append to a run's log", e);
+        }
+        return logged;
+    }
+
+    @Override
+    public synchronized List<WatchRunResponse> after(String runId, long afterSequence, int limit) {
+        try (PreparedStatement statement = db.prepareStatement(
+                "SELECT payload FROM run_frames WHERE run_id = ? AND seq > ? ORDER BY seq LIMIT ?")) {
+            statement.setString(1, runId);
+            statement.setLong(2, afterSequence);
+            statement.setInt(3, limit);
+            try (ResultSet result = statement.executeQuery()) {
+                List<WatchRunResponse> frames = new ArrayList<>();
+                while (result.next()) {
+                    frames.add(WatchRunResponse.parseFrom(result.getBytes(1)));
+                }
+                return frames;
+            }
+        } catch (SQLException | InvalidProtocolBufferException e) {
+            throw failed("read a run's log", e);
+        }
+    }
+
+    @Override
+    public synchronized void close() {
+        try {
+            db.close();
+        } catch (SQLException e) {
+            throw failed("close", e);
+        }
+    }
+
+    private static IllegalStateException failed(String what, Exception cause) {
+        return new IllegalStateException("the run store could not " + what, cause);
+    }
+}
