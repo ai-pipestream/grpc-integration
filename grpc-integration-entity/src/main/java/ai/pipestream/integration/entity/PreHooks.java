@@ -28,6 +28,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 /**
  * Runs the PRE hooks registered around an action, in run order. A veto
@@ -76,7 +77,8 @@ final class PreHooks {
      */
     void run(Call call, Consumer<HookOutcome> outcomes) {
         String runId = UUID.randomUUID().toString();
-        for (HookRegistration hook : registered(call)) {
+        for (HookRegistration hook : registered(catalog, call.connectorId(), call.action(),
+                hook -> applies(hook, call))) {
             HookOutcome outcome = invoke(hook, call, runId);
             outcomes.accept(outcome);
             if (outcome.getResult() == HookResult.HOOK_RESULT_VETOED) {
@@ -93,21 +95,42 @@ final class PreHooks {
         }
     }
 
-    /** The PRE hooks of the call, in run order. */
-    private List<HookRegistration> registered(Call call) {
+    /**
+     * The hooks registered on an action of a connector that pass a test, in run order.
+     *
+     * @param catalog where the hooks are registered
+     * @param connectorId the connector
+     * @param action the action
+     * @param test which of them to keep
+     * @return the hooks
+     */
+    static List<HookRegistration> registered(Catalog catalog, String connectorId, Action action,
+            Predicate<HookRegistration> test) {
         List<HookRegistration> hooks = new ArrayList<>();
         String page = "";
         do {
             ListHooksResponse listed = catalog.listHooks(ListHooksRequest.newBuilder()
-                    .setConnectorId(call.connectorId()).setAction(call.action()).setPageToken(page).build());
+                    .setConnectorId(connectorId).setAction(action).setPageToken(page).build());
             for (HookRegistration hook : listed.getHooksList()) {
-                if (applies(hook, call)) {
+                if (test.test(hook)) {
                     hooks.add(hook);
                 }
             }
             page = listed.getNextPageToken();
         } while (!page.isEmpty());
         return hooks;
+    }
+
+    /**
+     * The deadline of one invocation of a hook.
+     *
+     * @param hook the hook
+     * @param defaultTimeout the deadline of a hook that names none
+     * @return the hook's timeout, or the default
+     */
+    static Duration timeout(HookRegistration hook, Duration defaultTimeout) {
+        return hook.hasTimeout() ? Duration.ofSeconds(hook.getTimeout().getSeconds(), hook.getTimeout().getNanos())
+                : defaultTimeout;
     }
 
     private static boolean applies(HookRegistration hook, Call call) {
@@ -120,9 +143,7 @@ final class PreHooks {
     private HookOutcome invoke(HookRegistration hook, Call call, String runId) {
         HookOutcome.Builder outcome = HookOutcome.newBuilder().setHookId(hook.getHookId())
                 .setPhase(HookPhase.HOOK_PHASE_PRE);
-        Duration timeout = hook.hasTimeout()
-                ? Duration.ofSeconds(hook.getTimeout().getSeconds(), hook.getTimeout().getNanos())
-                : defaultTimeout;
+        Duration timeout = timeout(hook, defaultTimeout);
         InvokeRequest request = InvokeRequest.newBuilder().setHookId(hook.getHookId()).setAction(call.action())
                 .setPhase(HookPhase.HOOK_PHASE_PRE).setConnectorId(call.connectorId())
                 .setConnectionId(call.connectionId()).setRunId(runId).setActionRequest(Any.pack(call.request()))
