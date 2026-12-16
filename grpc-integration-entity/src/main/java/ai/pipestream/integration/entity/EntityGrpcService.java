@@ -105,10 +105,11 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
      * @param catalog the catalog the connections, connectors and hooks come from
      * @param ledger a channel serving {@code LedgerService} and {@code LedgerWriteService}
      * @param runs where the runs and their logs are kept; closed by the caller
+     * @param payloads where the envelopes of the rows written are kept; closed by the caller
      */
-    public EntityGrpcService(Catalog catalog, Channel ledger, RunStore runs) {
-        this(catalog, ledger, runs, target -> ManagedChannelBuilder.forTarget(target).usePlaintext().build(),
-                DEFAULT_HOOK_TIMEOUT);
+    public EntityGrpcService(Catalog catalog, Channel ledger, RunStore runs, PayloadStore payloads) {
+        this(catalog, ledger, runs, payloads,
+                target -> ManagedChannelBuilder.forTarget(target).usePlaintext().build(), DEFAULT_HOOK_TIMEOUT);
     }
 
     /**
@@ -117,15 +118,17 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
      * @param catalog the catalog the connections, connectors and hooks come from
      * @param ledger a channel serving {@code LedgerService} and {@code LedgerWriteService}
      * @param runs where the runs and their logs are kept; closed by the caller
+     * @param payloads where the envelopes of the rows written are kept; closed by the caller
      * @param endpoints gives a channel for a connector's or a hook's gRPC target
      * @param hookTimeout the deadline of a hook that names no timeout of its own
      */
-    public EntityGrpcService(Catalog catalog, Channel ledger, RunStore runs,
+    public EntityGrpcService(Catalog catalog, Channel ledger, RunStore runs, PayloadStore payloads,
             Function<String, ManagedChannel> endpoints, Duration hookTimeout) {
         this.catalog = catalog;
         this.connectors = new Connectors(catalog, endpoints);
         this.hooks = new PreHooks(catalog, connectors::channel, hookTimeout);
-        EntityRecorder recorder = new EntityRecorder(catalog, LedgerWriteServiceGrpc.newBlockingStub(ledger));
+        EntityRecorder recorder = new EntityRecorder(catalog, LedgerWriteServiceGrpc.newBlockingStub(ledger),
+                payloads);
         PostHooks postHooks = new PostHooks(catalog, recorder, LedgerWriteServiceGrpc.newBlockingStub(ledger),
                 connectors::channel, hookTimeout);
         this.customActions = new CustomActions(connectors, hooks, postHooks, recorder);

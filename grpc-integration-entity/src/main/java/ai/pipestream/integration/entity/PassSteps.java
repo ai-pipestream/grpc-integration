@@ -102,7 +102,8 @@ final class PassSteps {
      * @param ledger reads the checkpoint
      * @param log the store and log of the runs
      */
-    PassSteps(EntityRecorder recorder, PostHooks hooks, LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite,
+    PassSteps(EntityRecorder recorder, PostHooks hooks,
+            LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite,
             LedgerServiceGrpc.LedgerServiceBlockingStub ledger, RunLog log) {
         this.recorder = recorder;
         this.hooks = hooks;

@@ -6,6 +6,7 @@ import ai.pipestream.integration.catalog.CatalogGrpcService;
 import ai.pipestream.integration.catalog.LedgerPositions;
 import ai.pipestream.integration.entity.EntityGrpcService;
 import ai.pipestream.integration.entity.HookChain;
+import ai.pipestream.integration.entity.PayloadStore;
 import ai.pipestream.integration.entity.RunStore;
 import ai.pipestream.integration.ledger.Ledger;
 import ai.pipestream.integration.ledger.LedgerGrpcService;
@@ -79,7 +80,9 @@ public final class IntegrationHost implements AutoCloseable {
             opened.push(built);
             RunStore runs = RunStore.open(settings.runJdbcUrl());
             opened.push(runs);
-            EntityGrpcService entities = new EntityGrpcService(built, ledgerChannel, runs);
+            PayloadStore payloads = PayloadStore.open(settings.payloadJdbcUrl());
+            opened.push(payloads);
+            EntityGrpcService entities = new EntityGrpcService(built, ledgerChannel, runs, payloads);
             opened.push(entities);
             ExecutorService calls = Executors.newVirtualThreadPerTaskExecutor();
             opened.push(calls::shutdownNow);
