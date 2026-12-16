@@ -34,9 +34,16 @@ jobs:
         working-directory: service
         env:
           DOCKERFILE: ${{ matrix.dockerfile }}
-        run: >-
-          docker buildx build --load --progress plain
-          -f "$DOCKERFILE" -t local/split-smoke:ci .
+        run: |
+          # The Forgejo runner image carries the org Gradle policy that sends
+          # Maven Central and the plugin portal through the Reposilite cache
+          # (maven.rokkon.com); hand it to the Gradle run inside the image build.
+          # GitHub-hosted runners have no such file and cannot reach the cache.
+          init="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/forgejo-maven.gradle"
+          policy=()
+          if [ -f "$init" ]; then policy=(--secret "id=gradle-init,src=$init"); fi
+          docker buildx build --load --progress plain "${policy[@]}" \
+            -f "$DOCKERFILE" -t local/split-smoke:ci .
       - name: Boot image and verify protocol readiness
         working-directory: service
         env:
