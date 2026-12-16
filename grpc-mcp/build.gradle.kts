@@ -6,7 +6,9 @@ plugins {
 description = "Combined Streamable HTTP MCP server; connector tools plug in through McpToolProvider"
 
 dependencies {
-    implementation(project(":grpc-sync-api"))
+    implementation(project(":grpc-integration-api"))
+    implementation(libs.grpc.protobuf)
+    implementation(libs.protobuf.java.util)
     // McpToolProvider hands out MCP SDK tool specs over a gRPC Channel.
     api(libs.grpc.stub)
     api(libs.mcp.core)
@@ -19,7 +21,7 @@ dependencies {
 
     testImplementation(libs.junit.jupiter)
     testImplementation(libs.assertj)
-    testImplementation(project(":grpc-sync-service"))
+    testImplementation(project(":grpc-integration-host"))
     testImplementation(libs.grpc.inprocess)
     testRuntimeOnly(libs.junit.launcher)
 }

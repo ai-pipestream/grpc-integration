@@ -17,12 +17,12 @@ jobs:
         with:
           repository: ai-pipestream/grpc-confluence
           # Pin consumer revisions so main remains testable while split PRs land.
-          ref: 69fb5763106d8f99d5974e5fd6a8f2e860d31d5f
+          ref: 0e26795d22c9d3610911c7b9311de515c5289c1d
           path: grpc-confluence
       - uses: actions/checkout@v5
         with:
           repository: ai-pipestream/grpc-microsoft
-          ref: 95a00d852f7ad37e09ce27d9fcf14c69102f2aa6
+          ref: 58ecd1fe362c9110cbb2ba8921c4dae84cdeb43d
           path: grpc-microsoft
       - uses: actions/setup-java@v5
         with:

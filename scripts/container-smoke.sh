@@ -93,7 +93,7 @@ headers["MCP-Protocol-Version"] = init["result"]["protocolVersion"]
 rpc({"jsonrpc":"2.0", "method":"notifications/initialized"})
 result = rpc({"jsonrpc":"2.0", "id":2, "method":"tools/list", "params":{}})
 names = {tool["name"] for tool in result["result"]["tools"]}
-assert {"app_status", "connection_list", "sync_table_get_asset"} <= names, names
+assert {"app_status", "catalog_list_connections", "ledger_get_asset"} <= names, names
 print("MCP initialize and tools/list PASS:", sorted(names))
 '; then ready=true; break; fi
   else
