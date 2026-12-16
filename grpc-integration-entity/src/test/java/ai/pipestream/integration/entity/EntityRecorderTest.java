@@ -43,7 +43,7 @@ class EntityRecorderTest {
     @BeforeEach
     void start() throws Exception {
         core = new CoreFixture(new WritingConnector(), Timestamp.getDefaultInstance(), java.time.Duration.ofSeconds(5));
-        recorder = new EntityRecorder(core.catalog, core.ledgerWrite);
+        recorder = new EntityRecorder(core.catalog, core.ledgerWrite, core.payloads);
         ConnectorRegistration registration = core.catalog.listConnectors().getConnectors(0);
         source = new EntityRecorder.Source(registration, CoreFixture.CONNECTION, "run-1", Any.getDefaultInstance());
     }
@@ -88,7 +88,7 @@ class EntityRecorderTest {
 
     @Test
     void aRevisionlessEntityTakesItsFingerprintAndARecordedChangeCarriesItsRowVersion() {
-        Change recorded = recorder.record(source, upsert("u1", page("P1", "", 5))).getFirst();
+        Change recorded = recorder.record(source, upsert("u1", page("P1", "", 5))).getFirst().change();
 
         Entity entity = recorded.getEntity();
         assertThat(entity.getFingerprint()).hasSize(64);
@@ -101,7 +101,7 @@ class EntityRecorderTest {
         assertThat(row.getRunId()).isEqualTo("run-1");
         assertThat(row.getCursor()).isEqualTo("c-u1");
 
-        Change replay = recorder.record(source, upsert("u2", page("P1", "", 5))).getFirst();
+        Change replay = recorder.record(source, upsert("u2", page("P1", "", 5))).getFirst().change();
         assertThat(replay.getRowVersion()).isZero();
         assertThat(replay.getEntity().getRevisionId()).isEqualTo(entity.getRevisionId());
     }
@@ -149,7 +149,7 @@ class EntityRecorderTest {
         recorder.record(source, upsert("u1", page("P1", "v1", 5)));
 
         Change recorded = recorder.record(source, upsert("u2", page("P1", "v1", 5).toBuilder()
-                .setAccess(EntityAccess.newBuilder().addControls(ref("group", "G1"))).build())).getFirst();
+                .setAccess(EntityAccess.newBuilder().addControls(ref("group", "G1"))).build())).getFirst().change();
 
         assertThat(recorded.getAccessOnly()).isTrue();
         assertThat(recorded.getSelfWrite()).isFalse();
@@ -160,8 +160,8 @@ class EntityRecorderTest {
     void theEchoOfAStoredReceiptIsASelfWrite() {
         recorder.receipt(source, WriteReceipt.newBuilder().setEntity(ref("page", "P1")).setRevisionId("w1").build());
 
-        Change echo = recorder.record(source, upsert("u1", page("P1", "w1", 5))).getFirst();
-        Change other = recorder.record(source, upsert("u2", page("P1", "v2", 6))).getFirst();
+        Change echo = recorder.record(source, upsert("u1", page("P1", "w1", 5))).getFirst().change();
+        Change other = recorder.record(source, upsert("u2", page("P1", "v2", 6))).getFirst().change();
 
         assertThat(echo.getSelfWrite()).isTrue();
         assertThat(other.getSelfWrite()).isFalse();
@@ -190,7 +190,7 @@ class EntityRecorderTest {
         List<Change> deleted = recorder.record(source, Change.newBuilder().setChangeId("d1")
                 .setOperation(ChangeOperation.CHANGE_OPERATION_DELETE).setEntity(Entity.newBuilder()
                         .setRef(ref("space", "S1"))).setOccurredAt(Timestamp.newBuilder().setSeconds(1_900_000_000L))
-                .build());
+                .build()).stream().map(EntityRecorder.Recorded::change).toList();
 
         assertThat(deleted).extracting(change -> change.getEntity().getRef().getNativeId())
                 .containsExactly("S1", "P1");
@@ -205,10 +205,57 @@ class EntityRecorderTest {
                 "run-1", Any.pack(Duration.newBuilder().setSeconds(3).build()));
 
         Change partial = recorder.record(withOptions, upsert("u1", page("P1", "v1", 5).toBuilder().setPartial(true)
-                .build())).getFirst();
-        Change full = recorder.record(withOptions, upsert("u2", page("P2", "v1", 5))).getFirst();
+                .build())).getFirst().change();
+        Change full = recorder.record(withOptions, upsert("u2", page("P2", "v1", 5))).getFirst().change();
 
         assertThat(partial.getEntity().getOptionsFingerprint()).hasSize(64);
         assertThat(full.getEntity().getOptionsFingerprint()).isEmpty();
+    }
+
+    private static Entity group(String nativeId, String revision) {
+        return Entity.newBuilder().setRef(ref("group", nativeId)).setRevisionId(revision)
+                .setObservedAt(WritingConnector.READ_AT).setPayload(Any.pack(Timestamp.getDefaultInstance())).build();
+    }
+
+    @Test
+    void theEnvelopeOfEveryWrittenRowIsKeptWithTheAccessTheRowHoldsAndADeleteRemovesIt() {
+        recorder.record(source, upsert("u1", page("P1", "v1", 5).toBuilder()
+                .setAccess(EntityAccess.newBuilder().addControls(ref("group", "G1"))).build()));
+        String assetId = row("page", "P1").getAssetId();
+        assertThat(core.payloads.get(assetId).orElseThrow().getPayload())
+                .isEqualTo(Any.pack(Timestamp.newBuilder().setSeconds(5).build()));
+
+        recorder.record(source, upsert("u2", page("P1", "v1", 5).toBuilder().setPartial(true)
+                .setAccess(EntityAccess.newBuilder().addControls(ref("group", "G2"))).build()));
+
+        Entity kept = core.payloads.get(assetId).orElseThrow();
+        assertThat(kept.getPartial()).isFalse();
+        assertThat(kept.getAccess().getControlsList()).containsExactly(ref("group", "G2"));
+
+        recorder.record(source, Change.newBuilder().setChangeId("d1")
+                .setOperation(ChangeOperation.CHANGE_OPERATION_DELETE)
+                .setEntity(Entity.newBuilder().setRef(ref("page", "P1")))
+                .setOccurredAt(Timestamp.newBuilder().setSeconds(1_900_000_000L)).build());
+        assertThat(core.payloads.get(assetId)).isEmpty();
+    }
+
+    @Test
+    void aNewRevisionOrADeleteOfAnAccessControlRefreshesTheRowsItGuards() {
+        recorder.record(source, upsert("g1", group("G1", "r1")));
+        recorder.record(source, upsert("u1", page("P1", "v1", 5).toBuilder()
+                .setAccess(EntityAccess.newBuilder().addControls(ref("group", "G1"))).build()));
+        Asset before = row("page", "P1");
+
+        recorder.record(source, upsert("g2", group("G1", "r2")));
+        Asset refreshed = row("page", "P1");
+
+        assertThat(refreshed.getRowVersion()).isGreaterThan(before.getRowVersion());
+        assertThat(refreshed.getChangePosition()).isEqualTo(before.getChangePosition());
+
+        recorder.record(source, Change.newBuilder().setChangeId("d1")
+                .setOperation(ChangeOperation.CHANGE_OPERATION_DELETE)
+                .setEntity(Entity.newBuilder().setRef(ref("group", "G1")))
+                .setOccurredAt(Timestamp.newBuilder().setSeconds(1_900_000_000L)).build());
+        assertThat(row("page", "P1").getRowVersion()).isGreaterThan(refreshed.getRowVersion());
     }
 }

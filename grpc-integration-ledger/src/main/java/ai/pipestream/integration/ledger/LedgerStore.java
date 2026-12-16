@@ -102,8 +102,8 @@ interface LedgerStore extends AutoCloseable {
 
     /**
      * Reads rows in asset_id order. A store may leave out rows the filter's
-     * connector, connection, kinds, status or scope exclude; it returns
-     * every row those fields admit.
+     * connector, connection, kinds, status, scope or derived_from exclude;
+     * it returns every row those fields admit.
      *
      * @param assetId rows after this key; empty starts at the first
      * @param filter the list request

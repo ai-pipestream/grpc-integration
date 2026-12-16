@@ -120,7 +120,7 @@ class IntegrationHostTest {
     }
 
     private IntegrationHost host(String ledger, String catalog, String runs) throws Exception {
-        IntegrationHost host = IntegrationHost.start(new HostSettings(0, ledger, catalog, runs, key));
+        IntegrationHost host = IntegrationHost.start(new HostSettings(0, ledger, catalog, runs, "", key));
         open.add(host);
         return host;
     }
@@ -217,12 +217,14 @@ class IntegrationHostTest {
     void settingsComeFromTheEnvironment() {
         HostSettings settings = HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
                 HostSettings.ENV_LEDGER_JDBC_URL, " jdbc:sqlite:/data/ledger.db ",
-                HostSettings.ENV_RUN_JDBC_URL, "jdbc:sqlite:/data/runs.db"));
+                HostSettings.ENV_RUN_JDBC_URL, "jdbc:sqlite:/data/runs.db",
+                HostSettings.ENV_PAYLOAD_JDBC_URL, "jdbc:sqlite:/data/payloads.db"));
 
         assertThat(settings.port()).isEqualTo(HostSettings.DEFAULT_GRPC_PORT);
         assertThat(settings.ledgerJdbcUrl()).isEqualTo("jdbc:sqlite:/data/ledger.db");
         assertThat(settings.catalogJdbcUrl()).isEmpty();
         assertThat(settings.runJdbcUrl()).isEqualTo("jdbc:sqlite:/data/runs.db");
+        assertThat(settings.payloadJdbcUrl()).isEqualTo("jdbc:sqlite:/data/payloads.db");
         assertThat(settings.toString()).doesNotContain(key);
     }
 
@@ -236,7 +238,7 @@ class IntegrationHostTest {
         assertThatThrownBy(() -> HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
                 HostSettings.ENV_GRPC_PORT, "70000")))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("65535");
-        assertThatThrownBy(() -> IntegrationHost.start(new HostSettings(0, "", "", "",
+        assertThatThrownBy(() -> IntegrationHost.start(new HostSettings(0, "", "", "", "",
                 Base64.getEncoder().encodeToString(new byte[16]))))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("32 bytes");
     }

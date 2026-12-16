@@ -3,6 +3,8 @@ package ai.pipestream.integration.entity;
 import ai.pipestream.integration.v1.Content;
 import ai.pipestream.integration.v1.Entity;
 import ai.pipestream.integration.v1.EntityRef;
+import ai.pipestream.integration.v1.EntityRevision;
+import ai.pipestream.integration.v1.Lineage;
 import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.CodedOutputStream;
@@ -15,6 +17,7 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
@@ -109,6 +112,24 @@ final class Fingerprints {
             throw new IllegalArgumentException(packed.getTypeUrl() + " does not parse under its descriptor: "
                     + e.getMessage(), e);
         }
+    }
+
+    /**
+     * Computes the revision of a derived entity: a hash of its sorted source
+     * revisions, its producer id and its producer version, and of the
+     * invocation nonce when the producer is not deterministic.
+     *
+     * @param lineage the entity's lineage
+     * @param nonce the invocation nonce; empty for a deterministic producer
+     * @return 64 lowercase hex characters
+     */
+    static String derivedRevision(Lineage lineage, String nonce) {
+        List<EntityRevision> sources = new ArrayList<>(lineage.getDerivedFromList());
+        sources.sort(Comparator.comparing(EntityRevision::getRef, REF_ORDER)
+                .thenComparing(EntityRevision::getRevisionId));
+        Lineage canonical = Lineage.newBuilder().addAllDerivedFrom(sources).setProducerId(lineage.getProducerId())
+                .setProducerVersion(lineage.getProducerVersion()).build();
+        return sha256(nonce.isEmpty() ? "derived" : "derived " + nonce, canonical);
     }
 
     /**
