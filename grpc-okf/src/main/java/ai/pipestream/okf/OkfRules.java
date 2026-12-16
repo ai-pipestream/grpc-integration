@@ -96,8 +96,8 @@ public final class OkfRules {
         }
         CelEvaluator evaluator = new CelEvaluator(environment.advisoryBuilder()
                 .setContainer(CelContainer.ofName(OkfEntry.getDescriptor().getFile().getPackage()))
-                .addCompilerLibraries(CelExtensions.bindings(), CelExtensions.strings())
-                .addRuntimeLibraries(CelExtensions.strings())
+                .addCompilerLibraries(CelExtensions.bindings(), CelExtensions.strings(), CelExtensions.lists())
+                .addRuntimeLibraries(CelExtensions.strings(), CelExtensions.lists())
                 .build());
         List<CelMappingRule> compiled = new ArrayList<>();
         for (OkfRule rule : concat(rules, common)) {
