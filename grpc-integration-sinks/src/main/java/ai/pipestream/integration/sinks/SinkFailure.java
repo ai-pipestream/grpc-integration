@@ -1,0 +1,42 @@
+package ai.pipestream.integration.sinks;
+
+import io.grpc.Status;
+import java.io.Serial;
+
+/** A delivery that failed with the status the sink answers it with. */
+final class SinkFailure extends Exception {
+
+    @Serial
+    private static final long serialVersionUID = 1L;
+
+    private final transient Status status;
+
+    /**
+     * Creates a failure.
+     *
+     * @param status the status answered; its description is the message
+     */
+    SinkFailure(Status status) {
+        super(status.getDescription(), status.getCause());
+        this.status = status;
+    }
+
+    /**
+     * A failure for a binding whose settings or secrets the sink cannot use.
+     *
+     * @param message what is wrong
+     * @return the failure, INVALID_ARGUMENT
+     */
+    static SinkFailure invalid(String message) {
+        return new SinkFailure(Status.INVALID_ARGUMENT.withDescription(message));
+    }
+
+    /**
+     * The status answered.
+     *
+     * @return the status
+     */
+    Status status() {
+        return status;
+    }
+}

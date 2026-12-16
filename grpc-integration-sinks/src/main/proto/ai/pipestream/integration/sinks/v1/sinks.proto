@@ -1,0 +1,91 @@
+syntax = "proto3";
+
+package ai.pipestream.integration.sinks.v1;
+
+import "ai/pipestream/integration/v1/entity.proto";
+
+option java_multiple_files = true;
+option java_package = "ai.pipestream.integration.sinks.v1";
+
+// ============================================================================
+// The settings, secrets and records of the platform's own sinks: the
+// filesystem, S3 and Kafka SinkServices (sink.proto). Each sink writes one
+// SinkRecord per delivery.
+// ============================================================================
+
+// What a sink writes for one delivery: the delivered change and, for a
+// binding with resolve_access, the access-control entities that guard it.
+message SinkRecord {
+  // The binding the delivery ran under.
+  string binding_id = 1;
+  // The run the change belongs to.
+  string run_id = 2;
+  // The change as recorded, at its row_version, payload included.
+  ai.pipestream.integration.v1.Change change = 3;
+  // DeliverRequest.access_controls.
+  repeated ai.pipestream.integration.v1.Entity access_controls = 4;
+  // DeliverRequest.deleted_access_controls.
+  repeated ai.pipestream.integration.v1.EntityRef deleted_access_controls = 5;
+}
+
+// Settings of the filesystem sink (sink_id "filesystem"). It keeps the
+// latest SinkRecord of each entity at
+// {prefix}/{connector_id}/{connection_id}/{kind}/{native_id}.pb under the
+// directory; a DELETE replaces it with the record of the delete.
+message FilesystemSinkSettings {
+  // Directory on the sink's host the records are written under. Required.
+  string directory = 1;
+  // Key prefix under the directory; empty = none.
+  string prefix = 2;
+}
+
+// Settings of the S3 sink (sink_id "s3"). Object keys are those of the
+// filesystem sink.
+message S3SinkSettings {
+  // Bucket. Required.
+  string bucket = 1;
+  // Key prefix in the bucket; empty = none.
+  string prefix = 2;
+  // Region; empty = the region the AWS SDK resolves on the sink's host.
+  string region = 3;
+  // Endpoint of an S3-compatible store (http or https URL); empty = AWS.
+  string endpoint = 4;
+  // True: path-style requests (bucket in the path), as most S3-compatible
+  // stores need.
+  bool path_style = 5;
+}
+
+// Secrets of the S3 sink. Unset access_key_id = the credentials the AWS
+// SDK resolves on the sink's host.
+message S3SinkSecrets {
+  // Access key id.
+  string access_key_id = 1;
+  // Secret access key. Required with access_key_id.
+  string secret_access_key = 2;
+  // Session token of temporary credentials; empty = none.
+  string session_token = 3;
+}
+
+// Settings of the Kafka sink (sink_id "kafka"). Each delivery is one record
+// keyed by the entity's asset id
+// ({connector_id}:{connection_id}:{kind}:{native_id}), so an entity's
+// changes stay in order on one partition; the value is the SinkRecord's
+// bytes.
+message KafkaSinkSettings {
+  // bootstrap.servers. Required.
+  string bootstrap_servers = 1;
+  // Topic. Required.
+  string topic = 2;
+  // Further producer properties (security.protocol, sasl.mechanism,
+  // compression.type, ...). The sink sets acks=all, idempotence and the
+  // serializers itself; these keys are refused here.
+  map<string, string> properties = 3;
+}
+
+// Secrets of the Kafka sink.
+message KafkaSinkSecrets {
+  // Producer properties that hold secrets (sasl.jaas.config,
+  // ssl.key.password, ...). The same keys as KafkaSinkSettings.properties
+  // are refused.
+  map<string, string> properties = 1;
+}
