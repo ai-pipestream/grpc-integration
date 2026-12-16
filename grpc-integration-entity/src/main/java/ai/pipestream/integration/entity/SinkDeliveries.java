@@ -366,7 +366,11 @@ final class SinkDeliveries implements AutoCloseable {
      * @return the delivery, or empty when the row failed or is no longer due
      */
     private Optional<Delivery> withPayload(String deliveryId, Asset row, SinkBinding binding, Any secrets) {
-        Optional<DeliverRequest> request = requests.request(deliveryId, row, binding, secrets);
+        // A recorder may have written this row and not yet kept its envelope;
+        // read the store once that write is done, or the row would look like
+        // one whose envelope is lost.
+        Optional<DeliverRequest> request = recorder.settled(row.getRef(),
+                () -> requests.request(deliveryId, row, binding, secrets));
         if (request.isPresent()) {
             return Optional.of(new Delivery(request.get(), row));
         }
