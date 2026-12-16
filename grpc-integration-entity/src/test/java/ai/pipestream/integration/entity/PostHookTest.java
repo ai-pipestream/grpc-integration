@@ -63,6 +63,7 @@ class PostHookTest {
         private final List<InvokeRequest> calls = new CopyOnWriteArrayList<>();
         private volatile Status failure;
         private volatile String emittedKind = "summary";
+        private volatile String suffix = "/summary";
 
         @Override
         public void invoke(InvokeRequest request, StreamObserver<InvokeResponse> observer) {
@@ -82,7 +83,7 @@ class PostHookTest {
             observer.onNext(InvokeResponse.newBuilder().setChange(Change.newBuilder().setChangeId("s1")
                     .setOperation(ChangeOperation.CHANGE_OPERATION_UPSERT).setEntity(Entity.newBuilder()
                             .setRef(EntityRef.newBuilder().setKind(emittedKind)
-                                    .setNativeId(subject.getNativeId() + "/summary"))
+                                    .setNativeId(subject.getNativeId() + suffix))
                             .setTitle("Summary of " + subject.getNativeId())
                             .setPayload(Any.pack(Duration.newBuilder().setSeconds(seconds).build())))).build());
             observer.onNext(InvokeResponse.newBuilder().setCompleted(HookCompleted.newBuilder().setEmitted(1))
@@ -192,6 +193,38 @@ class PostHookTest {
         assertThat(row("summary", "P1/summary").getRevisionId()).isNotEqualTo(first);
         assertThat(row("page", "P1").getHookRunsList()).singleElement()
                 .satisfies(run -> assertThat(run.getRevisionId()).isEqualTo("v2"));
+    }
+
+    @Test
+    void anOutputTheNextRevisionNoLongerEmitsIsDeletedWithTheHooksLineage() {
+        register(HookFailurePolicy.HOOK_FAILURE_POLICY_FAIL_ACTION);
+        extract(change(page("P1", "v1", 5)), change(page("P2", "v1", 6)), passCompleted());
+
+        summaries.suffix = "/digest";
+        List<WatchRunResponse> log = extract(change(page("P1", "v2", 7)), passCompleted());
+
+        assertThat(log.getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+        assertThat(row("summary", "P1/summary").hasDeletedAt()).isTrue();
+        assertThat(row("summary", "P1/digest").hasDeletedAt()).isFalse();
+        assertThat(row("summary", "P2/summary").hasDeletedAt()).isFalse();
+        Change tombstone = log.stream().filter(WatchRunResponse::hasDerived).map(WatchRunResponse::getDerived)
+                .filter(c -> c.getOperation() == ChangeOperation.CHANGE_OPERATION_DELETE).findFirst().orElseThrow();
+        assertThat(tombstone.getEntity().getRef()).isEqualTo(ref("summary", "P1/summary"));
+        assertThat(tombstone.getSource()).isEqualTo(ChangeSource.CHANGE_SOURCE_DERIVED);
+        assertThat(tombstone.getEntity().getLineage().getProducerId()).isEqualTo("summarize");
+        assertThat(tombstone.getEntity().getLineage().getDerivedFromList()).containsExactly(EntityRevision
+                .newBuilder().setRef(ref("page", "P1")).setRevisionId("v2").build());
+    }
+
+    @Test
+    void aFailedHookSupersedesNothing() {
+        register(HookFailurePolicy.HOOK_FAILURE_POLICY_CONTINUE);
+        extract(change(page("P1", "v1", 5)), passCompleted());
+
+        summaries.failure = Status.INTERNAL.withDescription("parser crashed");
+        extract(change(page("P1", "v2", 7)), passCompleted());
+
+        assertThat(row("summary", "P1/summary").hasDeletedAt()).isFalse();
     }
 
     @Test

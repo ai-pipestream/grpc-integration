@@ -248,9 +248,30 @@ final class EntityRecorder {
         payloads.put(row.getAssetId(), envelope.build());
     }
 
+    /**
+     * Records a supersede tombstone: deletes a derived row its producer did
+     * not emit again, and the rows derived from it.
+     *
+     * @param runId the run recorded on the rows
+     * @param tombstone the DELETE change, its entity the row's ref and lineage
+     * @return the tombstone as recorded, then one change per row the delete cascaded to
+     * @throws StatusRuntimeException when the ledger fails
+     */
+    List<Recorded> supersede(String runId, Change tombstone) {
+        List<Recorded> marked = new ArrayList<>(delete(runId, tombstone));
+        Recorded named = marked.getFirst();
+        marked.set(0, new Recorded(named.change().toBuilder().setEntity(tombstone.getEntity()).build(), named.row(),
+                named.late(), named.staleSource()));
+        return marked;
+    }
+
     private List<Recorded> delete(Source source, Change change) {
+        return delete(source.runId(), change);
+    }
+
+    private List<Recorded> delete(String runId, Change change) {
         DeleteAssetRequest.Builder request = DeleteAssetRequest.newBuilder()
-                .setRef(change.getEntity().getRef()).setRunId(source.runId()).setCursor(change.getCursor())
+                .setRef(change.getEntity().getRef()).setRunId(runId).setCursor(change.getCursor())
                 .setObservedAt(change.getOccurredAt());
         Change base = change.toBuilder().setEntity(Entity.newBuilder().setRef(change.getEntity().getRef()))
                 .clearSelfWrite().clearAccessOnly().setRowVersion(0).build();

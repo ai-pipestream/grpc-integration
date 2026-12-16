@@ -448,6 +448,11 @@ message ListAssetsRequest {
   EntityRef access_control = 10;
   // Only rows a sink binding has still to receive; unset = no constraint.
   UndeliveredFilter undelivered = 11;
+  // Only rows whose Lineage.derived_from names this entity, at any
+  // revision; unset = no constraint.
+  EntityRef derived_from = 12;
+  // Only rows whose Lineage.producer_id is this; empty = no constraint.
+  string producer_id = 13;
 }
 
 // Selects the rows a sink binding has still to receive: those whose

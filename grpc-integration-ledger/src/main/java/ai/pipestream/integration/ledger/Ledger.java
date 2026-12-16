@@ -504,6 +504,9 @@ public final class Ledger implements AutoCloseable {
         int limit = request.getPageSize() > 0 ? request.getPageSize() : DEFAULT_PAGE_SIZE;
         Set<String> kinds = Set.copyOf(request.getKindsList());
         String accessControl = request.hasAccessControl() ? AssetIds.of(request.getAccessControl()) : "";
+        if (request.hasDerivedFrom()) {
+            AssetIds.of(request.getDerivedFrom());
+        }
         return read(() -> {
             List<Asset> page = new ArrayList<>();
             String after = request.getPageToken();
@@ -853,7 +856,21 @@ public final class Ledger implements AutoCloseable {
                 && !LedgerStore.controls(row.getAccess()).contains(accessControl)) {
             return false;
         }
+        if (request.hasDerivedFrom() && row.getLineage().getDerivedFromList().stream()
+                .noneMatch(source -> sameEntity(source.getRef(), request.getDerivedFrom()))) {
+            return false;
+        }
+        if (!request.getProducerId().isEmpty() && !request.getProducerId().equals(row.getLineage().getProducerId())) {
+            return false;
+        }
         return !request.hasUndelivered() || due(row, request.getUndelivered());
+    }
+
+    /** Whether two refs name the same entity (the same asset_id). */
+    private static boolean sameEntity(EntityRef first, EntityRef second) {
+        return first.getConnectorId().equals(second.getConnectorId())
+                && first.getConnectionId().equals(second.getConnectionId())
+                && first.getKind().equals(second.getKind()) && first.getNativeId().equals(second.getNativeId());
     }
 
     /** Whether a binding has still to receive the row. */

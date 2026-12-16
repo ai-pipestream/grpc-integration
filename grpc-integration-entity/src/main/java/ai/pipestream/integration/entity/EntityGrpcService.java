@@ -133,6 +133,7 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         EntityRecorder recorder = new EntityRecorder(catalog, LedgerWriteServiceGrpc.newBlockingStub(ledger),
                 payloads);
         PostHooks postHooks = new PostHooks(catalog, recorder, LedgerWriteServiceGrpc.newBlockingStub(ledger),
+                LedgerServiceGrpc.newBlockingStub(ledger),
                 connectors::channel, hookTimeout);
         this.customActions = new CustomActions(connectors, hooks, postHooks, recorder);
         this.writes = new WriteEntities(connectors, hooks, recorder, LedgerServiceGrpc.newBlockingStub(ledger));
