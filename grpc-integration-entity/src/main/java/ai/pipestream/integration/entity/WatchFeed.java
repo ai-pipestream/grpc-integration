@@ -1,5 +1,6 @@
 package ai.pipestream.integration.entity;
 
+import ai.pipestream.integration.v1.Action;
 import ai.pipestream.integration.v1.Asset;
 import ai.pipestream.integration.v1.ConnectorServiceGrpc;
 import ai.pipestream.integration.v1.EntityRef;
@@ -142,7 +143,8 @@ final class WatchFeed {
         request.getScopeList().forEach(scope -> stream.covered.add(key(scope)));
         since.forEach(cursor -> stream.covered.add(key(cursor.getScope())));
         Any options = request.hasOptions() ? request.getOptions() : Any.getDefaultInstance();
-        PassSteps.Pass pass = steps.begin(run, source(connection, current, current.getPasses() + 1, options));
+        PassSteps.Pass pass = steps.begin(run, source(connection, current, current.getPasses() + 1, options),
+                trigger(request));
         Context.CancellableContext streamContext = run.context.withCancellation();
         try {
             streamContext.run(() -> {
@@ -212,7 +214,7 @@ final class WatchFeed {
         StartWatchRequest request = current.getWatchRequest();
         long number = current.getPasses() + 1;
         PassSteps.Pass next = steps.begin(run, source(connection, current, number + 1,
-                request.hasOptions() ? request.getOptions() : Any.getDefaultInstance()));
+                request.hasOptions() ? request.getOptions() : Any.getDefaultInstance()), trigger(request));
         boolean full = completed.getFull();
         int reconciled = steps.reconcile(pass, request.getReconcile() || (full && request.hasFullPassInterval()));
         PutCheckpointResponse merged = steps.checkpoint(pass, completed.getCursorsList());
@@ -266,6 +268,10 @@ final class WatchFeed {
             open.setLastFullPassAt(run.getLastFullPassAt());
         }
         return open.build();
+    }
+
+    private static PostHooks.Trigger trigger(StartWatchRequest request) {
+        return new PostHooks.Trigger(Action.ACTION_WATCH, request);
     }
 
     private static EntityRecorder.Source source(Connectors.Resolved connection, Run run, long pass, Any options) {

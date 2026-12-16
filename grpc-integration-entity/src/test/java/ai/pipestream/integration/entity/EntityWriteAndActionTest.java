@@ -253,7 +253,7 @@ class EntityWriteAndActionTest {
 
         Change echo = recorder.record(new EntityRecorder.Source(core.catalog.listConnectors().getConnectors(0),
                 CoreFixture.CONNECTION, "run-2", Any.getDefaultInstance()),
-                WritingConnector.upsert("e1", page("P1", "w4", 4))).getFirst();
+                WritingConnector.upsert("e1", page("P1", "w4", 4))).getFirst().change();
 
         assertThat(echo.getSelfWrite()).isTrue();
         assertThat(row("page", "P1").getRevisionId()).isEqualTo("w4");

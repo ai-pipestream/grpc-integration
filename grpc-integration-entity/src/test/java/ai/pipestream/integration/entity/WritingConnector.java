@@ -50,11 +50,11 @@ import java.util.concurrent.locks.LockSupport;
  * Duration patch, created under a space, deletable) and {@code group} (an
  * access control). Custom actions: {@code copy_page} on a page (Duration
  * request, Timestamp results; streams a result, the receipt of page P2 and
- * its change) and {@code refresh} on the connection (streams a page with no
- * scope). A write answers a receipt with revision {@code w<seconds>}; a
- * patch of 13 seconds is refused with WRITE_CONFLICT. Extract streams
- * {@link #extractFrames}; WatchChanges plays {@link #watchScripts} and keeps
- * the acks.
+ * its change, of the receipt's revision unless the request is 3 seconds) and
+ * {@code refresh} on the connection (streams a page with no scope). A write
+ * answers a receipt with revision {@code w<seconds>}; a patch of 13 seconds
+ * is refused with WRITE_CONFLICT. Extract streams {@link #extractFrames};
+ * WatchChanges plays {@link #watchScripts} and keeps the acks.
  */
 final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBase {
 
@@ -142,7 +142,14 @@ final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBa
             observer.onNext(InvokeActionResponse.newBuilder().setReceipt(WriteReceipt.newBuilder()
                     .setEntity(ref("page", "P2")).setRevisionId("r1")
                     .setIdempotencyKey(request.getIdempotencyKey())).build());
-            observer.onNext(InvokeActionResponse.newBuilder().setChange(upsert("x1", page("P2", "r1", 5))).build());
+            long seconds;
+            try {
+                seconds = request.getRequest().unpack(Duration.class).getSeconds();
+            } catch (InvalidProtocolBufferException e) {
+                throw new IllegalStateException(e);
+            }
+            observer.onNext(InvokeActionResponse.newBuilder().setChange(upsert("x1", page("P2",
+                    seconds == 3 ? "r3" : "r1", 5))).build());
         } else {
             observer.onNext(InvokeActionResponse.newBuilder().setChange(upsert("x2", page("P3", "r1", 5)
                     .toBuilder().clearScope().build())).build());

@@ -397,6 +397,17 @@ public final class Catalog implements AutoCloseable {
     }
 
     /**
+     * The fingerprint the catalog keeps a descriptor set under, as in a
+     * registration's schema_fingerprint.
+     *
+     * @param set the descriptor set
+     * @return its fingerprint
+     */
+    public static String schemaFingerprint(FileDescriptorSet set) {
+        return Schemas.fingerprint(set);
+    }
+
+    /**
      * Looks up a message type in a retained descriptor set.
      *
      * @param schemaFingerprint the set's fingerprint, such as a

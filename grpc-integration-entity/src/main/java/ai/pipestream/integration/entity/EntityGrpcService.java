@@ -67,7 +67,8 @@ import java.util.function.Function;
  * connector, so callers never hold secrets. Custom actions and writes store
  * their receipts on the ledger, and the changes a custom action answers are
  * recorded there. Extract and watch runs record their passes on the ledger
- * and log every frame in a {@link RunStore}. {@code ListActions} lists the
+ * and log every frame in a {@link RunStore}. POST hooks run on every
+ * recorded connector change of a run or a custom action. {@code ListActions} lists the
  * actions whose rpc this service serves: probe, discover, extract, fetch,
  * write, watch and custom actions. The other rpcs answer UNIMPLEMENTED.
  */
@@ -125,10 +126,12 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         this.connectors = new Connectors(catalog, endpoints);
         this.hooks = new PreHooks(catalog, connectors::channel, hookTimeout);
         EntityRecorder recorder = new EntityRecorder(catalog, LedgerWriteServiceGrpc.newBlockingStub(ledger));
-        this.customActions = new CustomActions(connectors, hooks, recorder);
+        PostHooks postHooks = new PostHooks(catalog, recorder, LedgerWriteServiceGrpc.newBlockingStub(ledger),
+                connectors::channel, hookTimeout);
+        this.customActions = new CustomActions(connectors, hooks, postHooks, recorder);
         this.writes = new WriteEntities(connectors, hooks, recorder, LedgerServiceGrpc.newBlockingStub(ledger));
         this.runLog = new RunLog(runs);
-        this.runs = new Runs(connectors, hooks, recorder, LedgerWriteServiceGrpc.newBlockingStub(ledger),
+        this.runs = new Runs(connectors, hooks, postHooks, recorder, LedgerWriteServiceGrpc.newBlockingStub(ledger),
                 LedgerServiceGrpc.newBlockingStub(ledger), LedgerServiceGrpc.newStub(ledger), runLog);
     }
 

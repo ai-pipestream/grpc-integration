@@ -15,6 +15,7 @@ import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
 import ai.pipestream.integration.v1.RecordAssetRequest;
 import ai.pipestream.integration.v1.RecordAssetResponse;
 import ai.pipestream.integration.v1.RecordWriteReceiptRequest;
+import ai.pipestream.integration.v1.SourceGuard;
 import ai.pipestream.integration.v1.WriteReceipt;
 import com.google.protobuf.Any;
 import com.google.protobuf.Descriptors.Descriptor;
@@ -52,6 +53,17 @@ final class EntityRecorder {
      *     default instance when the request carried none
      */
     record Source(ConnectorRegistration registration, String connectionId, String runId, Any options) {
+    }
+
+    /**
+     * One change as recorded.
+     *
+     * @param change the change with the core-set fields filled
+     * @param row the ledger row after the call
+     * @param late true when the observation was older than the row and went to the history only
+     * @param staleSource true when a derived row's source moved on and the row went to the history only
+     */
+    record Recorded(Change change, Asset row, boolean late, boolean staleSource) {
     }
 
     /** An entity the core refuses to record, with the error to report for it. */
@@ -96,13 +108,13 @@ final class EntityRecorder {
      *
      * @param source what it is recorded under
      * @param change the change as the connector emitted it
-     * @return the change as recorded; for a delete, also one change per row
-     *     the delete cascaded to
+     * @return the change as recorded, with its row; for a delete, also one
+     *     change per row the delete cascaded to
      * @throws RefusedEntity when the entity breaks a rule of its kind, or
      *     its revision was recorded with another fingerprint
      * @throws StatusRuntimeException when the ledger fails
      */
-    List<Change> record(Source source, Change change) {
+    List<Recorded> record(Source source, Change change) {
         EntityKind kind = checked(source, change);
         return change.getOperation() == ChangeOperation.CHANGE_OPERATION_DELETE
                 ? delete(source, change)
@@ -133,44 +145,64 @@ final class EntityRecorder {
         }
     }
 
-    private Change upsert(Source source, EntityKind kind, Change change) {
+    /**
+     * Records one derived entity a producer emitted, while its source is
+     * still as the guard says.
+     *
+     * @param runId the run recorded on the row
+     * @param change the producer's change, its entity completed (lineage,
+     *     fingerprints, revision)
+     * @param guard the source as it was when the producer started
+     * @return the change as recorded
+     * @throws RefusedEntity when the revision was recorded with another fingerprint
+     * @throws StatusRuntimeException when the ledger fails
+     */
+    Recorded derived(String runId, Change change, SourceGuard guard) {
+        return write(change, RecordAssetRequest.newBuilder().setAsset(asset(change.getEntity(), runId,
+                change.getCursor())).setSourceGuard(guard).build());
+    }
+
+    private Recorded upsert(Source source, EntityKind kind, Change change) {
         Entity entity = completed(source, kind, change.getEntity());
+        return write(change.toBuilder().setEntity(entity).build(), RecordAssetRequest.newBuilder()
+                .setAsset(asset(entity, source.runId(), change.getCursor())).build());
+    }
+
+    private Recorded write(Change change, RecordAssetRequest request) {
         RecordAssetResponse recorded;
         try {
-            recorded = ledger.recordAsset(RecordAssetRequest.newBuilder()
-                    .setAsset(asset(entity, source.runId(), change.getCursor())).build());
+            recorded = ledger.recordAsset(request);
         } catch (StatusRuntimeException e) {
-            throw conflict(entity.getRef(), e).orElseThrow(() -> e);
+            throw conflict(change.getEntity().getRef(), e).orElseThrow(() -> e);
         }
         boolean written = recorded.getWritten();
         boolean accessOnly = recorded.getAccessWritten() && !written;
-        return change.toBuilder()
-                .setEntity(entity)
+        return new Recorded(change.toBuilder()
                 .setSelfWrite(written && recorded.getAsset().getSelfWrite())
                 .setAccessOnly(accessOnly)
                 .setRowVersion(written || accessOnly ? recorded.getAsset().getRowVersion() : 0)
-                .build();
+                .build(), recorded.getAsset(), recorded.getLate(), recorded.getStaleSource());
     }
 
-    private List<Change> delete(Source source, Change change) {
+    private List<Recorded> delete(Source source, Change change) {
         DeleteAssetRequest.Builder request = DeleteAssetRequest.newBuilder()
                 .setRef(change.getEntity().getRef()).setRunId(source.runId()).setCursor(change.getCursor())
                 .setObservedAt(change.getOccurredAt());
         Change base = change.toBuilder().setEntity(Entity.newBuilder().setRef(change.getEntity().getRef()))
                 .clearSelfWrite().clearAccessOnly().setRowVersion(0).build();
-        List<Change> marked = new ArrayList<>();
+        List<Recorded> marked = new ArrayList<>();
         Iterator<DeleteAssetResponse> rows = ledger.deleteAsset(request.build());
         while (rows.hasNext()) {
             DeleteAssetResponse row = rows.next();
             Asset asset = row.getAsset();
-            marked.add(base.toBuilder()
+            marked.add(new Recorded(base.toBuilder()
                     .setChangeId(row.getCascaded() ? base.getChangeId() + "/" + asset.getAssetId()
                             : base.getChangeId())
                     .setEntity(Entity.newBuilder().setRef(asset.getRef()))
                     .setRowVersion(asset.getRowVersion())
-                    .build());
+                    .build(), asset, false, false));
         }
-        return marked.isEmpty() ? List.of(base) : marked;
+        return marked.isEmpty() ? List.of(new Recorded(base, Asset.getDefaultInstance(), false, false)) : marked;
     }
 
     /** Sets the fields the core owns on a checked envelope. */
@@ -233,6 +265,9 @@ final class EntityRecorder {
         }
         if (entity.hasSourceOfRecord()) {
             asset.setSourceOfRecord(entity.getSourceOfRecord());
+        }
+        if (entity.hasLineage()) {
+            asset.setLineage(entity.getLineage());
         }
         return asset.build();
     }

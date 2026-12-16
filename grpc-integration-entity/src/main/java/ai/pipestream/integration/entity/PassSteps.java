@@ -37,14 +37,16 @@ final class PassSteps {
 
         private final ActiveRun run;
         private final EntityRecorder.Source source;
+        private final PostHooks.Trigger trigger;
         private final long begin;
         private final List<ScopeCompleted> markers = new ArrayList<>();
         private final Map<String, Long> counts = new LinkedHashMap<>();
         private int errors;
 
-        private Pass(ActiveRun run, EntityRecorder.Source source, long begin) {
+        private Pass(ActiveRun run, EntityRecorder.Source source, PostHooks.Trigger trigger, long begin) {
             this.run = run;
             this.source = source;
+            this.trigger = trigger;
             this.begin = begin;
         }
 
@@ -86,6 +88,7 @@ final class PassSteps {
     }
 
     private final EntityRecorder recorder;
+    private final PostHooks hooks;
     private final LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite;
     private final LedgerServiceGrpc.LedgerServiceBlockingStub ledger;
     private final RunLog log;
@@ -94,13 +97,15 @@ final class PassSteps {
      * Creates the steps.
      *
      * @param recorder records the changes
+     * @param hooks runs the POST hooks on each recorded change
      * @param ledgerWrite begins passes, marks rows seen, reconciles and stores checkpoints
      * @param ledger reads the checkpoint
      * @param log the store and log of the runs
      */
-    PassSteps(EntityRecorder recorder, LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite,
+    PassSteps(EntityRecorder recorder, PostHooks hooks, LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite,
             LedgerServiceGrpc.LedgerServiceBlockingStub ledger, RunLog log) {
         this.recorder = recorder;
+        this.hooks = hooks;
         this.ledgerWrite = ledgerWrite;
         this.ledger = ledger;
         this.log = log;
@@ -111,13 +116,14 @@ final class PassSteps {
      *
      * @param run the run
      * @param source what the pass's changes are recorded under
+     * @param trigger the action the POST hooks are told about
      * @return the pass
      */
-    Pass begin(ActiveRun run, EntityRecorder.Source source) {
+    Pass begin(ActiveRun run, EntityRecorder.Source source, PostHooks.Trigger trigger) {
         long begin = ledgerWrite.beginPass(BeginPassRequest.newBuilder().setConnectionId(source.connectionId())
                 .setRunId(source.runId()).build()).getPosition();
         run.update(builder -> builder.setBeginPosition(begin));
-        return new Pass(run, source, begin);
+        return new Pass(run, source, trigger, begin);
     }
 
     /**
@@ -137,24 +143,32 @@ final class PassSteps {
     }
 
     /**
-     * Records a change and logs what was recorded; a refused entity is handled as an entity error.
+     * Records a change, logs what was recorded and runs the POST hooks on
+     * it, logging their outcomes and derived changes; a refused entity is
+     * handled as an entity error.
      *
      * @param pass the pass
      * @param change the change as the connector sent it
+     * @throws io.grpc.StatusRuntimeException HOOK_FAILED when a hook that fails the action failed
      */
     void record(Pass pass, Change change) {
-        List<Change> recorded;
+        List<EntityRecorder.Recorded> recorded;
         try {
             recorded = recorder.record(pass.source, change);
         } catch (EntityRecorder.RefusedEntity e) {
             entityError(pass, e.error());
             return;
         }
-        for (Change one : recorded) {
-            String kind = one.getEntity().getRef().getKind();
+        String runId = pass.run.runId();
+        PostHooks.Results results = new PostHooks.Results(
+                outcome -> log.append(runId, WatchRunResponse.newBuilder().setHook(outcome)),
+                derived -> log.append(runId, WatchRunResponse.newBuilder().setDerived(derived)));
+        for (EntityRecorder.Recorded one : recorded) {
+            String kind = one.change().getEntity().getRef().getKind();
             pass.counts.merge(kind, 1L, Long::sum);
             pass.run.update(builder -> builder.putEntityCounts(kind, builder.getEntityCountsOrDefault(kind, 0) + 1));
-            frame(pass.run, ExtractEvent.newBuilder().setChange(one).build());
+            frame(pass.run, ExtractEvent.newBuilder().setChange(one.change()).build());
+            hooks.run(pass.trigger, pass.source, one, results);
         }
     }
 
