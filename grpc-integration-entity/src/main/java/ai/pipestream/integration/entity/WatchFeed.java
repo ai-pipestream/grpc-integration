@@ -2,6 +2,8 @@ package ai.pipestream.integration.entity;
 
 import ai.pipestream.integration.v1.Action;
 import ai.pipestream.integration.v1.Asset;
+import ai.pipestream.integration.v1.Change;
+import ai.pipestream.integration.v1.ChangeOperation;
 import ai.pipestream.integration.v1.ConnectorServiceGrpc;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.ExtractEvent;
@@ -48,8 +50,8 @@ import java.util.concurrent.TimeUnit;
  * reconciles, merges the cursors into the checkpoint and logs PassRecorded.
  * The stream is opened again from the stored checkpoint after UNAVAILABLE or
  * RESOURCE_EXHAUSTED (after RetryInfo's delay or a backoff), and when a
- * scope the run covers is deleted on the ledger or left out of a checkpoint
- * merge. Every other failure ends the feed.
+ * scope the run covers is deleted, by the stream itself or on the ledger, or
+ * is left out of a checkpoint merge. Every other failure ends the feed.
  */
 final class WatchFeed {
 
@@ -188,7 +190,12 @@ final class WatchFeed {
     private PassSteps.Pass frame(ActiveRun run, Connectors.Resolved connection, PassSteps.Pass pass, Stream stream,
             ExtractEvent event) {
         switch (event.getEventCase()) {
-            case CHANGE -> steps.record(pass, event.getChange());
+            case CHANGE -> {
+                steps.record(pass, event.getChange());
+                if (deletesCoveredScope(stream, event.getChange())) {
+                    return null;
+                }
+            }
             case ENTITY_ERROR -> steps.entityError(pass, event.getEntityError());
             case SCOPE_COMPLETED -> steps.marker(pass, event.getScopeCompleted());
             case SOURCE_EVENT -> steps.frame(run, event);
@@ -303,6 +310,12 @@ final class WatchFeed {
                 stream.items.add(new Ended());
             }
         };
+    }
+
+    /** True when the change deletes a scope the stream covers. */
+    private static boolean deletesCoveredScope(Stream stream, Change change) {
+        return change.getOperation() == ChangeOperation.CHANGE_OPERATION_DELETE
+                && stream.covered.contains(key(change.getEntity().getRef()));
     }
 
     /** Asks for the stream to be opened again when the row of a covered scope is deleted. */
