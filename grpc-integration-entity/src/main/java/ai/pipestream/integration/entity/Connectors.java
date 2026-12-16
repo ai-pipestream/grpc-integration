@@ -25,10 +25,15 @@ final class Connectors implements AutoCloseable {
      * @param connection the catalog row, secrets cleared
      * @param registration the connector it belongs to
      * @param context its settings and secrets, for the connector alone
-     * @param connector a stub on the connector's endpoint
+     * @param channel the channel to the connector's endpoint
      */
     record Resolved(Connection connection, ConnectorRegistration registration, ConnectionContext context,
-            ConnectorServiceGrpc.ConnectorServiceBlockingStub connector) {
+            ManagedChannel channel) {
+
+        /** A blocking stub on the connector's endpoint. */
+        ConnectorServiceGrpc.ConnectorServiceBlockingStub connector() {
+            return ConnectorServiceGrpc.newBlockingStub(channel);
+        }
 
         /** The connector's id. */
         String connectorId() {
@@ -65,7 +70,7 @@ final class Connectors implements AutoCloseable {
         Connection connection = catalog.getConnection(GetConnectionRequest.newBuilder()
                 .setConnectionId(connectionId).build()).getConnection();
         ConnectorRegistration registration = registration(connection.getConnectorId());
-        return new Resolved(connection, registration, catalog.context(connectionId), connector(registration));
+        return new Resolved(connection, registration, catalog.context(connectionId), channel(registration.getEndpoint()));
     }
 
     /**

@@ -8,6 +8,7 @@ import ai.pipestream.integration.v1.ActionSupport;
 import ai.pipestream.integration.v1.ConnectionContext;
 import ai.pipestream.integration.v1.ConnectorRegistration;
 import ai.pipestream.integration.v1.ConnectorServiceGrpc;
+import ai.pipestream.integration.v1.CustomAction;
 import ai.pipestream.integration.v1.DiscoverEntitiesRequest;
 import ai.pipestream.integration.v1.DiscoverEntitiesResponse;
 import ai.pipestream.integration.v1.DiscoverRequest;
@@ -19,7 +20,11 @@ import ai.pipestream.integration.v1.FetchEntityResponse;
 import ai.pipestream.integration.v1.FetchRequest;
 import ai.pipestream.integration.v1.HookRegistration;
 import ai.pipestream.integration.v1.InlineConnection;
+import ai.pipestream.integration.v1.InvokeEntityActionRequest;
+import ai.pipestream.integration.v1.InvokeEntityActionResponse;
 import ai.pipestream.integration.v1.KindRef;
+import ai.pipestream.integration.v1.LedgerServiceGrpc;
+import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
 import ai.pipestream.integration.v1.ListActionsRequest;
 import ai.pipestream.integration.v1.ListActionsResponse;
 import ai.pipestream.integration.v1.ListHooksRequest;
@@ -28,6 +33,9 @@ import ai.pipestream.integration.v1.ProbeConnectionRequest;
 import ai.pipestream.integration.v1.ProbeConnectionResponse;
 import ai.pipestream.integration.v1.ProbeRequest;
 import ai.pipestream.integration.v1.ProbeResponse;
+import ai.pipestream.integration.v1.WriteEntityRequest;
+import ai.pipestream.integration.v1.WriteEntityResponse;
+import io.grpc.Channel;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.MethodDescriptor;
@@ -44,8 +52,10 @@ import java.util.function.Function;
 /**
  * Serves {@code EntityService}: it resolves saved connections from the
  * catalog, runs the PRE hooks registered around an action and calls the
- * connector, so callers never hold secrets. {@code ListActions} lists the
- * actions whose rpc this service serves: probe, discover and fetch. The
+ * connector, so callers never hold secrets. Custom actions and writes store
+ * their receipts on the ledger, and the changes a custom action answers are
+ * recorded there. {@code ListActions} lists the actions whose rpc this
+ * service serves: probe, discover, fetch, write and custom actions. The
  * other rpcs answer UNIMPLEMENTED.
  */
 public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImplBase implements AutoCloseable {
@@ -57,19 +67,24 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     private static final Map<Action, MethodDescriptor<?, ?>> SERVED = Map.of(
             Action.ACTION_PROBE, EntityServiceGrpc.getProbeConnectionMethod(),
             Action.ACTION_DISCOVER, EntityServiceGrpc.getDiscoverEntitiesMethod(),
-            Action.ACTION_FETCH, EntityServiceGrpc.getFetchEntityMethod());
+            Action.ACTION_FETCH, EntityServiceGrpc.getFetchEntityMethod(),
+            Action.ACTION_WRITE, EntityServiceGrpc.getWriteEntityMethod(),
+            Action.ACTION_CUSTOM, EntityServiceGrpc.getInvokeEntityActionMethod());
 
     private final Catalog catalog;
     private final Connectors connectors;
     private final PreHooks hooks;
+    private final CustomActions customActions;
+    private final WriteEntities writes;
 
     /**
      * Creates the service on plaintext channels and {@link #DEFAULT_HOOK_TIMEOUT}.
      *
      * @param catalog the catalog the connections, connectors and hooks come from
+     * @param ledger a channel serving {@code LedgerService} and {@code LedgerWriteService}
      */
-    public EntityGrpcService(Catalog catalog) {
-        this(catalog, target -> ManagedChannelBuilder.forTarget(target).usePlaintext().build(),
+    public EntityGrpcService(Catalog catalog, Channel ledger) {
+        this(catalog, ledger, target -> ManagedChannelBuilder.forTarget(target).usePlaintext().build(),
                 DEFAULT_HOOK_TIMEOUT);
     }
 
@@ -77,13 +92,18 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
      * Creates the service.
      *
      * @param catalog the catalog the connections, connectors and hooks come from
+     * @param ledger a channel serving {@code LedgerService} and {@code LedgerWriteService}
      * @param endpoints gives a channel for a connector's or a hook's gRPC target
      * @param hookTimeout the deadline of a hook that names no timeout of its own
      */
-    public EntityGrpcService(Catalog catalog, Function<String, ManagedChannel> endpoints, Duration hookTimeout) {
+    public EntityGrpcService(Catalog catalog, Channel ledger, Function<String, ManagedChannel> endpoints,
+            Duration hookTimeout) {
         this.catalog = catalog;
         this.connectors = new Connectors(catalog, endpoints);
         this.hooks = new PreHooks(catalog, connectors::channel, hookTimeout);
+        EntityRecorder recorder = new EntityRecorder(catalog, LedgerWriteServiceGrpc.newBlockingStub(ledger));
+        this.customActions = new CustomActions(connectors, hooks, recorder);
+        this.writes = new WriteEntities(connectors, hooks, recorder, LedgerServiceGrpc.newBlockingStub(ledger));
     }
 
     /** Shuts down the channels to the connectors and hooks. */
@@ -106,7 +126,7 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
                     .filter(declared -> declared.getKind().equals(subject.getKind())).findFirst()
                     .orElseThrow(() -> EntityErrors.notFound("kind " + subject.getKind() + " of connector "
                             + subject.getConnectorId()));
-            observer.onNext(ListActionsResponse.newBuilder().addAllActions(actions(kind, subject)).build());
+            observer.onNext(ListActionsResponse.newBuilder().addAllActions(actions(registration, kind, subject)).build());
             observer.onCompleted();
         } catch (RuntimeException e) {
             EntityErrors.fail(observer, e);
@@ -114,19 +134,33 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     }
 
     /** The served actions of a kind, in Action enum order, with the hooks registered on each. */
-    private List<ActionDescriptor> actions(EntityKind kind, KindRef subject) {
+    private List<ActionDescriptor> actions(ConnectorRegistration registration, EntityKind kind, KindRef subject) {
         List<ActionDescriptor> actions = new ArrayList<>();
         actions.add(ActionDescriptor.newBuilder().setAction(Action.ACTION_PROBE)
                 .setScope(ActionScope.ACTION_SCOPE_CONNECTION).setRpc(rpc(Action.ACTION_PROBE)).build());
-        for (Action action : List.of(Action.ACTION_DISCOVER, Action.ACTION_FETCH)) {
+        for (Action action : List.of(Action.ACTION_DISCOVER, Action.ACTION_FETCH, Action.ACTION_WRITE)) {
             Optional<ActionSupport> support = kind.getActionsList().stream()
                     .filter(declared -> declared.getAction() == action).findFirst();
             if (support.isPresent()) {
-                actions.add(ActionDescriptor.newBuilder().setAction(action)
-                        .setScope(action == Action.ACTION_FETCH
-                                ? ActionScope.ACTION_SCOPE_ENTITY : ActionScope.ACTION_SCOPE_CONNECTION)
+                ActionDescriptor.Builder descriptor = ActionDescriptor.newBuilder().setAction(action)
+                        .setScope(action == Action.ACTION_DISCOVER
+                                ? ActionScope.ACTION_SCOPE_CONNECTION : ActionScope.ACTION_SCOPE_ENTITY)
                         .setRpc(rpc(action)).setOptionsType(support.get().getOptionsType()).setHookable(true)
-                        .addAllHookIds(hookIds(subject, action)).build());
+                        .addAllHookIds(hookIds(subject, action, ""));
+                if (action == Action.ACTION_WRITE) {
+                    descriptor.setWriteType(kind.getCapabilities().getWriteType());
+                }
+                actions.add(descriptor.build());
+            }
+        }
+        for (CustomAction custom : registration.getConnector().getCustomActionsList()) {
+            if (custom.getKindsCount() == 0 || custom.getKindsList().contains(kind.getKind())) {
+                actions.add(ActionDescriptor.newBuilder().setAction(Action.ACTION_CUSTOM)
+                        .setScope(custom.getKindsCount() == 0
+                                ? ActionScope.ACTION_SCOPE_CONNECTION : ActionScope.ACTION_SCOPE_ENTITY)
+                        .setRpc(rpc(Action.ACTION_CUSTOM)).setHookable(true)
+                        .addAllHookIds(hookIds(subject, Action.ACTION_CUSTOM, custom.getCustomActionId()))
+                        .setCustomAction(custom).build());
             }
         }
         return actions;
@@ -137,15 +171,16 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         return method.getServiceName() + "." + method.getBareMethodName();
     }
 
-    /** The hooks registered on an action of a kind, in run order. */
-    private List<String> hookIds(KindRef subject, Action action) {
+    /** The hooks registered on an action of a kind (and custom action, when one is named), in run order. */
+    private List<String> hookIds(KindRef subject, Action action, String customActionId) {
         List<String> ids = new ArrayList<>();
         String page = "";
         do {
             ListHooksResponse listed = catalog.listHooks(ListHooksRequest.newBuilder()
                     .setConnectorId(subject.getConnectorId()).setAction(action).setPageToken(page).build());
             for (HookRegistration hook : listed.getHooksList()) {
-                if (hook.getKindsCount() == 0 || hook.getKindsList().contains(subject.getKind())) {
+                if ((hook.getKindsCount() == 0 || hook.getKindsList().contains(subject.getKind()))
+                        && (hook.getCustomActionId().isEmpty() || hook.getCustomActionId().equals(customActionId))) {
                     ids.add(hook.getHookId());
                 }
             }
@@ -258,8 +293,37 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         }
     }
 
-    /** Refuses a ref that names another connector or connection than the one resolved. */
-    private static void sameConnection(EntityRef ref, Connectors.Resolved connection, String field) {
+    @Override
+    public void writeEntity(WriteEntityRequest request, StreamObserver<WriteEntityResponse> observer) {
+        try {
+            HookChain.refuseReentry("WriteEntity");
+            observer.onNext(writes.write(request));
+            observer.onCompleted();
+        } catch (RuntimeException e) {
+            EntityErrors.fail(observer, e);
+        }
+    }
+
+    @Override
+    public void invokeEntityAction(InvokeEntityActionRequest request,
+            StreamObserver<InvokeEntityActionResponse> observer) {
+        try {
+            HookChain.refuseReentry("InvokeEntityAction");
+            customActions.invoke(request, observer);
+            observer.onCompleted();
+        } catch (RuntimeException e) {
+            EntityErrors.fail(observer, e);
+        }
+    }
+
+    /**
+     * Refuses a ref that names another connector or connection than the one resolved.
+     *
+     * @param ref the ref the caller sent
+     * @param connection the connection resolved for the call
+     * @param field the request field, for the message
+     */
+    static void sameConnection(EntityRef ref, Connectors.Resolved connection, String field) {
         if (!ref.getConnectorId().equals(connection.connectorId())) {
             throw EntityErrors.invalid(field + ".connector_id is " + ref.getConnectorId() + ", but connection "
                     + connection.connection().getConnectionId() + " belongs to connector "
