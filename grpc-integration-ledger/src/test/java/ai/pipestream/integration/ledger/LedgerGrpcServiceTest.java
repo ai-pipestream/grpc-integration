@@ -28,6 +28,8 @@ import ai.pipestream.integration.v1.RecordAssetResponse;
 import ai.pipestream.integration.v1.RecordDeliveryRequest;
 import ai.pipestream.integration.v1.RecordHookRunRequest;
 import ai.pipestream.integration.v1.RecordHookRunResponse;
+import ai.pipestream.integration.v1.RecordWriteReceiptRequest;
+import ai.pipestream.integration.v1.RecordWriteReceiptResponse;
 import ai.pipestream.integration.v1.RefreshAccessRequest;
 import ai.pipestream.integration.v1.RefreshAccessResponse;
 import ai.pipestream.integration.v1.ScopeCursor;
@@ -36,6 +38,7 @@ import ai.pipestream.integration.v1.TakePositionRequest;
 import ai.pipestream.integration.v1.UndeliveredFilter;
 import ai.pipestream.integration.v1.WatchRequest;
 import ai.pipestream.integration.v1.WatchResponse;
+import ai.pipestream.integration.v1.WriteReceipt;
 import com.google.rpc.ErrorInfo;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
@@ -449,6 +452,22 @@ class LedgerGrpcServiceTest {
         assertThat(moved.getRecorded()).isFalse();
         assertThat(moved.getAsset().getHookRunsList()).extracting(HookRun::getHookId)
                 .containsExactly("parse");
+    }
+
+    @Test
+    void aWriteReceiptIsStoredAndItsEchoIsMarkedSelfWrite() {
+        record(asset(PAGE, "1"));
+        WriteReceipt receipt = WriteReceipt.newBuilder().setEntity(PAGE).setRevisionId("2").build();
+
+        RecordWriteReceiptResponse stored = writes.recordWriteReceipt(RecordWriteReceiptRequest.newBuilder()
+                .setReceipt(receipt).setBindingId("writeback-1").build());
+
+        assertThat(stored.getAsset().getLastWrite()).isEqualTo(receipt);
+        assertThat(stored.getAsset().getLastWriteBindingId()).isEqualTo("writeback-1");
+        assertThat(record(asset(PAGE, "2")).getAsset().getSelfWrite()).isTrue();
+        assertThat(code(() -> writes.recordWriteReceipt(RecordWriteReceiptRequest.newBuilder()
+                .setReceipt(receipt.toBuilder().clearRevisionId()).build())))
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
     }
 
     @Test

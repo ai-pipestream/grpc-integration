@@ -310,6 +310,8 @@ service LedgerWriteService {
   //    full) is FAILED_PRECONDITION / REVISION_CONFLICT; nothing else is
   //    stored.
   // 8. Any other revision is written, also one the row held before.
+  // Every write sets self_write: true when the revision_id equals the
+  // stored last_write.revision_id (the platform's own write echoed back).
   // Access: when the call succeeded and was neither late nor stale, and
   // the entity's access is set and differs from the stored one, it is
   // stored with a new row_version.
@@ -388,6 +390,16 @@ service LedgerWriteService {
   // ignored. A row_version the row has not reached is INVALID_ARGUMENT; an
   // entity the ledger has no row for is NOT_FOUND.
   rpc RecordDelivery(RecordDeliveryRequest) returns (RecordDeliveryResponse);
+
+  // Store the receipt of a write the connector accepted on the row of the
+  // entity written (Asset.last_write and last_write_binding_id), in place
+  // of the one stored before, so the write's echo is recognised
+  // (write.proto). A dry run's receipt is never sent. Nothing else of the
+  // row changes and no position is taken. When the ledger holds no row for
+  // the entity (a CREATE), it keeps one with the receipt alone: it has no
+  // revision, GetAsset returns it, and it is not listed, watched or
+  // reconciled until RecordAsset writes the entity's first revision.
+  rpc RecordWriteReceipt(RecordWriteReceiptRequest) returns (RecordWriteReceiptResponse);
 
   // Record that a POST hook completed on a row's current revision
   // (Asset.hook_runs), replacing the hook's earlier entry. Ignored when
@@ -513,9 +525,9 @@ message GetCheckpointResponse {
 message RecordAssetRequest {
   // The row to write. ref and revision_id are required. The ledger sets
   // asset_id, phase, status, error_message, last_seen_at, deleted_at, the
-  // positions, deliveries, hook_runs and the access_* fields itself,
-  // whatever the caller sends, and first_seen_at when the caller leaves it
-  // unset.
+  // positions, deliveries, hook_runs, last_write, last_write_binding_id,
+  // self_write and the access_* fields itself, whatever the caller sends,
+  // and first_seen_at when the caller leaves it unset.
   Asset asset = 1;
   // Derived rows: the source the producer ran on, as it was when the
   // invocation started. Unset for connector-emitted rows.
@@ -744,6 +756,21 @@ message RecordHookRunRequest {
   HookRun hook_run = 2;
   // Asset.deleted_position of the row when the invocation started.
   int64 deleted_position = 3;
+}
+
+// Request to store the receipt of an accepted write.
+message RecordWriteReceiptRequest {
+  // The connector's receipt. entity and revision_id are required.
+  WriteReceipt receipt = 1;
+  // The writeback or publish binding that made the write; empty for a
+  // write made through EntityService.
+  string binding_id = 2;
+}
+
+// The row with the receipt stored.
+message RecordWriteReceiptResponse {
+  // The stored row.
+  Asset asset = 1;
 }
 
 // The row after the hook run was recorded.
