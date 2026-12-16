@@ -11,10 +11,13 @@ import ai.pipestream.integration.v1.Entity;
 import ai.pipestream.integration.v1.EntityError;
 import ai.pipestream.integration.v1.EntityKind;
 import ai.pipestream.integration.v1.EntityRef;
+import ai.pipestream.integration.v1.KindRole;
 import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
 import ai.pipestream.integration.v1.RecordAssetRequest;
 import ai.pipestream.integration.v1.RecordAssetResponse;
 import ai.pipestream.integration.v1.RecordWriteReceiptRequest;
+import ai.pipestream.integration.v1.RefreshAccessRequest;
+import ai.pipestream.integration.v1.RefreshAccessResponse;
 import ai.pipestream.integration.v1.SourceGuard;
 import ai.pipestream.integration.v1.WriteReceipt;
 import com.google.protobuf.Any;
@@ -36,7 +39,9 @@ import java.util.function.Function;
  * against the connector's kinds, sets the fields the core owns (fingerprint,
  * revision_id when the source has none, schema_fingerprint,
  * options_fingerprint), writes or deletes the row, and answers each change as
- * recorded, with self_write, access_only and row_version set.
+ * recorded, with self_write, access_only and row_version set. The envelope
+ * of every row written is kept in the payload store, and a write or delete
+ * of an access control refreshes the access of the rows it guards.
  */
 final class EntityRecorder {
 
@@ -91,16 +96,20 @@ final class EntityRecorder {
 
     private final Catalog catalog;
     private final LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledger;
+    private final PayloadStore payloads;
 
     /**
      * Creates a recorder.
      *
      * @param catalog the catalog the connectors' descriptor sets come from
      * @param ledger the ledger the rows are written to
+     * @param payloads keeps the current envelope of every row written
      */
-    EntityRecorder(Catalog catalog, LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledger) {
+    EntityRecorder(Catalog catalog, LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledger,
+            PayloadStore payloads) {
         this.catalog = catalog;
         this.ledger = ledger;
+        this.payloads = payloads;
     }
 
     /**
@@ -116,9 +125,36 @@ final class EntityRecorder {
      */
     List<Recorded> record(Source source, Change change) {
         EntityKind kind = checked(source, change);
-        return change.getOperation() == ChangeOperation.CHANGE_OPERATION_DELETE
-                ? delete(source, change)
-                : List.of(upsert(source, kind, change));
+        if (change.getOperation() == ChangeOperation.CHANGE_OPERATION_DELETE) {
+            List<Recorded> marked = delete(source, change);
+            for (Recorded row : marked) {
+                if (role(source, row.change().getEntity().getRef().getKind()) == KindRole.KIND_ROLE_ACCESS_CONTROL
+                        && row.change().getRowVersion() > 0) {
+                    refreshAccess(row.change().getEntity().getRef());
+                }
+            }
+            return marked;
+        }
+        Recorded recorded = upsert(source, kind, change);
+        if (kind.getRole() == KindRole.KIND_ROLE_ACCESS_CONTROL && recorded.change().getRowVersion() > 0
+                && !recorded.change().getAccessOnly()) {
+            refreshAccess(recorded.change().getEntity().getRef());
+        }
+        return List.of(recorded);
+    }
+
+    /** Gives the rows a written or deleted access control guards a new row_version, a page at a time. */
+    private void refreshAccess(EntityRef control) {
+        RefreshAccessResponse page;
+        do {
+            page = ledger.refreshAccess(RefreshAccessRequest.newBuilder().setControl(control).build());
+        } while (page.getMore() && page.getAssetsCount() > 0);
+    }
+
+    private static KindRole role(Source source, String kind) {
+        return source.registration().getConnector().getKindsList().stream()
+                .filter(declared -> declared.getKind().equals(kind)).findFirst()
+                .map(EntityKind::getRole).orElse(KindRole.KIND_ROLE_UNSPECIFIED);
     }
 
     /**
@@ -177,11 +213,25 @@ final class EntityRecorder {
         }
         boolean written = recorded.getWritten();
         boolean accessOnly = recorded.getAccessWritten() && !written;
+        keep(change.getEntity(), recorded.getAsset(), written, accessOnly);
         return new Recorded(change.toBuilder()
                 .setSelfWrite(written && recorded.getAsset().getSelfWrite())
                 .setAccessOnly(accessOnly)
                 .setRowVersion(written || accessOnly ? recorded.getAsset().getRowVersion() : 0)
                 .build(), recorded.getAsset(), recorded.getLate(), recorded.getStaleSource());
+    }
+
+    /** Keeps the envelope of a written row, with the access the row holds, in the payload store. */
+    private void keep(Entity observed, Asset row, boolean written, boolean accessOnly) {
+        if (!written && !accessOnly) {
+            return;
+        }
+        Entity stored = written ? observed : payloads.get(row.getAssetId()).orElse(observed);
+        Entity.Builder envelope = stored.toBuilder();
+        if (row.hasAccess()) {
+            envelope.setAccess(row.getAccess());
+        }
+        payloads.put(row.getAssetId(), envelope.build());
     }
 
     private List<Recorded> delete(Source source, Change change) {
@@ -195,6 +245,7 @@ final class EntityRecorder {
         while (rows.hasNext()) {
             DeleteAssetResponse row = rows.next();
             Asset asset = row.getAsset();
+            payloads.remove(asset.getAssetId());
             marked.add(new Recorded(base.toBuilder()
                     .setChangeId(row.getCascaded() ? base.getChangeId() + "/" + asset.getAssetId()
                             : base.getChangeId())

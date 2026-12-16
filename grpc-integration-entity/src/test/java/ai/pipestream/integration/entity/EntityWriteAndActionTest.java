@@ -249,7 +249,7 @@ class EntityWriteAndActionTest {
     @Test
     void aRecordedEchoOfAWriteIsASelfWrite() {
         core.stub.writeEntity(WriteEntityRequest.newBuilder().setRef(ref("page", "P1")).setPatch(patch(4)).build());
-        EntityRecorder recorder = new EntityRecorder(core.catalog, core.ledgerWrite);
+        EntityRecorder recorder = new EntityRecorder(core.catalog, core.ledgerWrite, core.payloads);
 
         Change echo = recorder.record(new EntityRecorder.Source(core.catalog.listConnectors().getConnectors(0),
                 CoreFixture.CONNECTION, "run-2", Any.getDefaultInstance()),
