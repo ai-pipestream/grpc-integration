@@ -23,7 +23,8 @@ import java.util.function.Function;
 
 /**
  * One {@code ConnectorService.WatchChanges} call: a pass at start (unless the
- * open skips it) and each poll interval, a full pass each full pass
+ * open skips it), each poll interval and when the source asks for one
+ * ({@link WatchSource#takePassRequest()}), a full pass each full pass
  * interval, and between passes the upstream events of the connector's
  * {@link WatchSource}. Frames carry increasing sequences; the caller's acks
  * let the source acknowledge its events upstream.
@@ -170,6 +171,14 @@ public final class WatchStream implements StreamObserver<WatchChangesRequest> {
             throw invalid("poll_interval and full_pass_interval must be positive");
         }
         WatchSource source = sources.apply(open);
+        try {
+            watch(open, poll, fullInterval, source);
+        } finally {
+            source.close();
+        }
+    }
+
+    private void watch(WatchOpen open, Duration poll, Duration fullInterval, WatchSource source) throws Exception {
         WatchSource.Events events = source.events();
         if (events != null && !events.interval().isPositive()) {
             throw invalid("the interval between reads of the events must be positive");
@@ -208,12 +217,15 @@ public final class WatchStream implements StreamObserver<WatchChangesRequest> {
                 events.acknowledge(acked.get());
             }
             Instant now = clock.instant();
-            if (!now.isBefore(nextPass)) {
+            boolean requested = source.takePassRequest();
+            if (requested || !now.isBefore(nextPass)) {
                 boolean fullDue = fullInterval != null
                         && (lastFull == null || !now.isBefore(lastFull.plus(fullInterval)));
                 boolean full = cursors.isEmpty() || fullDue;
                 WatchSource.Trigger trigger = atStart ? WatchSource.Trigger.START
-                        : fullDue ? WatchSource.Trigger.FULL_INTERVAL : WatchSource.Trigger.TIMER;
+                        : fullDue ? WatchSource.Trigger.FULL_INTERVAL
+                        : requested && now.isBefore(nextPass) ? WatchSource.Trigger.REQUESTED
+                        : WatchSource.Trigger.TIMER;
                 atStart = false;
                 PassCompleted completed = pass(source, full ? List.of() : List.copyOf(cursors.values()), ++passes,
                         trigger);
