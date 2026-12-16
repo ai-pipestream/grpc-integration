@@ -31,11 +31,16 @@ settingsEvaluated { settings ->
     }
 }
 GRADLE
+# The consumers are pinned to revisions whose gradle.properties may not yet
+# raise Gradle's retries of a Maven Central 429 (see gradle.properties), so
+# pass the same settings to every build here.
 run_gradle() {
   local checkout=$1
   shift
   "$checkout/gradlew" -p "$checkout" --no-daemon --max-workers=2 \
-    '-Dorg.gradle.jvmargs=-Xmx1g -XX:ActiveProcessorCount=2' "$@"
+    '-Dorg.gradle.jvmargs=-Xmx1g -XX:ActiveProcessorCount=2' \
+    -Dorg.gradle.internal.repository.max.tentatives=8 \
+    -Dorg.gradle.internal.repository.initial.backoff=2000 "$@"
 }
 run_gradle "$core" -I "$scratch/publish.gradle" publishAllPublicationsToVerificationRepository
 for checkout in "$confluence" "$microsoft"; do

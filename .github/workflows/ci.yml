@@ -28,6 +28,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
+          cache: gradle
       - name: Build consumers from published artifacts without composites
         run: ./scripts/verify-published-consumers.sh ../grpc-confluence ../grpc-microsoft
         working-directory: grpc-integration
@@ -40,6 +41,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
+          cache: gradle
       - run: ./gradlew --no-daemon build
 
   buf:
