@@ -85,14 +85,15 @@ final class OkfSink implements DeliverySink {
             Thread.ofPlatform().name("okf-bundles").daemon().factory());
 
     /**
-     * Creates a sink over the mappers on the classpath that writes due bundles every second.
+     * Creates a sink over the mappers {@code loader} finds that writes due bundles every second.
      *
      * @param changes where the latest changes are kept
+     * @param loader where the mappers are looked up
      * @return the sink
      */
-    static OkfSink start(OkfChanges changes) {
+    static OkfSink start(OkfChanges changes, ClassLoader loader) {
         List<OkfEntityMapper> found = new ArrayList<>();
-        ServiceLoader.load(OkfEntityMapper.class, OkfEntityMapper.class.getClassLoader()).forEach(found::add);
+        ServiceLoader.load(OkfEntityMapper.class, loader).forEach(found::add);
         OkfSink sink = new OkfSink(changes, found, Clock.systemUTC());
         sink.writes.scheduleWithFixedDelay(sink::writeDue, 1, 1, TimeUnit.SECONDS);
         return sink;
