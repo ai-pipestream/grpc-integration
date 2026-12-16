@@ -178,11 +178,24 @@ final class SinkDeliveries implements AutoCloseable {
         return wait;
     }
 
-    /** Wakes the loop on every ledger mutation; opens the watch again a second after it fails. */
+    /**
+     * Wakes the loop on every ledger mutation, and once a second after the
+     * watch opens for the mutations made while the ledger registered it;
+     * opens the watch again a second after it fails.
+     */
     private void watchLedger() {
         if (closed) {
             return;
         }
+        executor.execute(() -> {
+            try {
+                Thread.sleep(Retries.FIRST_BACKOFF.toMillis());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            wake.release();
+        });
         context.run(() -> ledgerWatch.watch(WatchRequest.getDefaultInstance(), new StreamObserver<WatchResponse>() {
             @Override
             public void onNext(WatchResponse mutation) {
