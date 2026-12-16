@@ -28,6 +28,19 @@ protobuf {
             task.plugins {
                 id("grpc")
             }
+            task.generateDescriptorSet = true
+            task.descriptorSetOptions.includeSourceInfo = true
+            task.descriptorSetOptions.includeImports = true
+            task.descriptorSetOptions.path =
+                layout.buildDirectory.file("descriptors/${task.sourceSet.name}/integration.desc").get().asFile.path
         }
+    }
+}
+
+// The contract's descriptor set, comments included, for callers that describe the rpcs (the MCP tools).
+tasks.processResources {
+    dependsOn("generateProto")
+    from(layout.buildDirectory.dir("descriptors/main")) {
+        into("ai/pipestream/integration/v1")
     }
 }

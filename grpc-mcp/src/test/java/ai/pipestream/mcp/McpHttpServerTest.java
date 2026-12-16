@@ -1,13 +1,13 @@
 package ai.pipestream.mcp;
 
-import ai.pipestream.sync.AssetStore;
-import ai.pipestream.sync.SyncTableGrpcService;
-import ai.pipestream.sync.v1.Asset;
-import ai.pipestream.sync.v1.SyncTableServiceGrpc;
-import ai.pipestream.sync.v1.UpsertAssetRequest;
-import io.grpc.Server;
-import io.grpc.inprocess.InProcessChannelBuilder;
-import io.grpc.inprocess.InProcessServerBuilder;
+import ai.pipestream.integration.host.HostSettings;
+import ai.pipestream.integration.host.IntegrationHost;
+import ai.pipestream.integration.v1.Asset;
+import ai.pipestream.integration.v1.EntityRef;
+import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
+import ai.pipestream.integration.v1.RecordAssetRequest;
+import io.grpc.ManagedChannel;
+import io.grpc.ManagedChannelBuilder;
 import io.modelcontextprotocol.client.McpClient;
 import io.modelcontextprotocol.client.McpSyncClient;
 import io.modelcontextprotocol.client.transport.HttpClientStreamableHttpTransport;
@@ -17,7 +17,9 @@ import org.junit.jupiter.api.Test;
 
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.security.SecureRandom;
 import java.time.Duration;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 
@@ -25,7 +27,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class McpHttpServerTest {
 
-    private Server grpc;
+    private IntegrationHost host;
+    private ManagedChannel channel;
     private McpHttpServer mcp;
 
     @AfterEach
@@ -33,8 +36,11 @@ class McpHttpServerTest {
         if (mcp != null) {
             mcp.close();
         }
-        if (grpc != null) {
-            grpc.shutdownNow();
+        if (channel != null) {
+            channel.shutdownNow();
+        }
+        if (host != null) {
+            host.close();
         }
     }
 
@@ -53,28 +59,19 @@ class McpHttpServerTest {
     }
 
     @Test
-    void streamableHttpListsAndCallsSyncTableTools() throws Exception {
-        String name = InProcessServerBuilder.generateName();
-        AssetStore store = new AssetStore();
-        grpc = InProcessServerBuilder.forName(name)
-                .directExecutor()
-                .addService(new SyncTableGrpcService(store))
-                .build()
-                .start();
-        var stub = SyncTableServiceGrpc.newBlockingStub(
-                InProcessChannelBuilder.forName(name).directExecutor().build());
-        stub.upsertAsset(UpsertAssetRequest.newBuilder()
-                .setAsset(Asset.newBuilder()
-                        .setConnectionId("c1")
-                        .setAssetId("confluence:attachment:a1")
-                        .setSource("confluence")
-                        .setKind("attachment")
-                        .setNativeId("a1")
-                        .setAttachment(true)
-                        .setTitle("notes.txt"))
+    void streamableHttpListsAndCallsTheContractTools() throws Exception {
+        byte[] key = new byte[32];
+        new SecureRandom().nextBytes(key);
+        host = IntegrationHost.start(new HostSettings(0, "", "", "", "", Base64.getEncoder().encodeToString(key)));
+        channel = ManagedChannelBuilder.forAddress("127.0.0.1", host.port()).usePlaintext().build();
+        EntityRef ref = EntityRef.newBuilder().setConnectorId("fake").setConnectionId("conn-1").setKind("page")
+                .setNativeId("P1").build();
+        LedgerWriteServiceGrpc.newBlockingStub(channel).recordAsset(RecordAssetRequest.newBuilder()
+                .setAsset(Asset.newBuilder().setRef(ref).setRevisionId("r1").setFingerprint("f1").setRunId("run-1")
+                        .setTitle("Notes"))
                 .build());
 
-        mcp = McpHttpServer.start(0, "test-mcp", SyncTableMcpTools.of(stub));
+        mcp = McpHttpServer.start(0, "test-mcp", ContractTools.of(channel));
         HttpClientStreamableHttpTransport transport = HttpClientStreamableHttpTransport
                 .builder("http://127.0.0.1:" + mcp.port())
                 .endpoint(McpHttpServer.ENDPOINT)
@@ -83,14 +80,49 @@ class McpHttpServerTest {
                 .requestTimeout(Duration.ofSeconds(15))
                 .build()) {
             client.initialize();
-            assertThat(client.listTools().tools())
-                    .extracting(McpSchema.Tool::name)
-                    .contains("sync_table_get_asset", "sync_table_list_assets");
-            McpSchema.CallToolResult result = client.callTool(McpSchema.CallToolRequest.builder("sync_table_list_assets")
-                    .arguments(Map.of("attachmentsOnly", true))
-                    .build());
-            assertThat(result.isError()).isFalse();
-            assertThat(result.content().get(0).toString()).contains("confluence:attachment:a1");
+            List<McpSchema.Tool> tools = client.listTools().tools();
+            assertThat(tools).extracting(McpSchema.Tool::name)
+                    .contains("catalog_create_connection", "entity_start_extract", "entity_watch_run",
+                            "ledger_get_asset", "ledger_list_assets", "ledger_watch")
+                    .doesNotContain("ledger_write_record_asset");
+            McpSchema.Tool create = tools.stream().filter(tool -> tool.name().equals("catalog_create_connection"))
+                    .findFirst().orElseThrow();
+            assertThat(create.description()).isNotBlank();
+            assertThat(create.inputSchema()).extractingByKey("properties").asInstanceOf(
+                    org.assertj.core.api.InstanceOfAssertFactories.MAP).containsKey("connection");
+
+            McpSchema.CallToolResult row = call(client, "ledger_get_asset", Map.of("ref", Map.of(
+                    "connectorId", "fake", "connectionId", "conn-1", "kind", "page", "nativeId", "P1")));
+            assertThat(row.isError()).isFalse();
+            assertThat(text(row)).contains("\"title\": \"Notes\"", "\"revisionId\": \"r1\"");
+
+            McpSchema.CallToolResult watched = call(client, "ledger_watch", Map.of("includeSnapshot", true,
+                    "maxFrames", 1));
+            assertThat(watched.isError()).isFalse();
+            assertThat(text(watched)).contains("\"nativeId\": \"P1\"", "\"complete\":false");
+
+            McpSchema.CallToolResult missing = call(client, "entity_get_run", Map.of("runId", "nope"));
+            assertThat(missing.isError()).isTrue();
+            assertThat(text(missing)).startsWith("NOT_FOUND");
+
+            McpSchema.CallToolResult unknown = call(client, "ledger_list_assets", Map.of("bogus", 1));
+            assertThat(unknown.isError()).isTrue();
+            assertThat(text(unknown)).contains("bogus");
+
+            McpSchema.CallToolResult unregistered = call(client, "entity_invoke_entity_action", Map.of(
+                    "connectionId", "conn-1", "customActionId", "copy",
+                    "request", Map.of("@type", "type.googleapis.com/no.such.Type")));
+            assertThat(unregistered.isError()).isTrue();
+            assertThat(text(unregistered)).startsWith("the arguments are not a valid ai.pipestream.integration.v1"
+                    + ".InvokeEntityActionRequest");
         }
+    }
+
+    private static McpSchema.CallToolResult call(McpSyncClient client, String tool, Map<String, Object> args) {
+        return client.callTool(McpSchema.CallToolRequest.builder(tool).arguments(args).build());
+    }
+
+    private static String text(McpSchema.CallToolResult result) {
+        return ((McpSchema.TextContent) result.content().getFirst()).text();
     }
 }

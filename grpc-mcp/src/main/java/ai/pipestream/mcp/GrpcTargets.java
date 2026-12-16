@@ -8,10 +8,10 @@ import java.util.concurrent.TimeUnit;
 /** Plaintext gRPC channels from the MCP process to the services it fronts. */
 public final class GrpcTargets {
 
-    /** Environment variable for the SyncTable gRPC {@code host:port}. */
-    public static final String ENV_SYNC = "SYNC_TABLE_TARGET";
-    /** Fallback SyncTable target when {@link #ENV_SYNC} is unset. */
-    public static final String DEFAULT_SYNC = "localhost:9097";
+    /** Environment variable for the core process's gRPC {@code host:port}. */
+    public static final String ENV_INTEGRATION = "INTEGRATION_GRPC_TARGET";
+    /** Fallback core target when {@link #ENV_INTEGRATION} is unset. */
+    public static final String DEFAULT_INTEGRATION = "localhost:9098";
 
     private GrpcTargets() {
     }

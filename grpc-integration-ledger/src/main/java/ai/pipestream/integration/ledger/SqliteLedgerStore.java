@@ -289,6 +289,10 @@ final class SqliteLedgerStore implements LedgerStore {
             sql.append(" AND scope_id = ?");
             parameters.add(AssetIds.of(filter.getScope()));
         }
+        if (filter.hasDerivedFrom()) {
+            sql.append(" AND asset_id IN (SELECT asset_id FROM ledger_sources WHERE source_id = ?)");
+            parameters.add(AssetIds.of(filter.getDerivedFrom()));
+        }
         sql.append(" ORDER BY asset_id LIMIT ?");
         parameters.add(limit);
         return rows(sql.toString(), parameters);

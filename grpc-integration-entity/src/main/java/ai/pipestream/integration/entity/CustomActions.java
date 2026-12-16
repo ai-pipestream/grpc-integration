@@ -1,7 +1,6 @@
 package ai.pipestream.integration.entity;
 
 import ai.pipestream.integration.v1.Action;
-import ai.pipestream.integration.v1.Change;
 import ai.pipestream.integration.v1.CustomAction;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.InvokeActionRequest;
@@ -12,14 +11,17 @@ import com.google.protobuf.Any;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 /**
  * Runs {@code InvokeEntityAction}: PRE hooks on CUSTOM, then the connector's
  * {@code InvokeAction}. Every receipt is stored on the ledger before it is
- * passed on, and every change is recorded and passed on as recorded.
+ * passed on, and every change is recorded and passed on as recorded, then
+ * followed by the outcomes and derived changes of the POST hooks run on it.
  */
 final class CustomActions {
 
@@ -28,6 +30,7 @@ final class CustomActions {
 
     private final Connectors connectors;
     private final PreHooks hooks;
+    private final PostHooks postHooks;
     private final EntityRecorder recorder;
 
     /**
@@ -35,11 +38,13 @@ final class CustomActions {
      *
      * @param connectors resolves the saved connections
      * @param hooks runs the PRE hooks
+     * @param postHooks runs the POST hooks on each recorded change
      * @param recorder records receipts and changes on the ledger
      */
-    CustomActions(Connectors connectors, PreHooks hooks, EntityRecorder recorder) {
+    CustomActions(Connectors connectors, PreHooks hooks, PostHooks postHooks, EntityRecorder recorder) {
         this.connectors = connectors;
         this.hooks = hooks;
+        this.postHooks = postHooks;
         this.recorder = recorder;
     }
 
@@ -74,14 +79,18 @@ final class CustomActions {
         EntityRecorder.Source source = new EntityRecorder.Source(connection.registration(), connectionId, runId,
                 Any.getDefaultInstance());
         Iterator<InvokeActionResponse> frames = connection.connector().invokeAction(invoke.build());
+        PostHooks.Trigger trigger = new PostHooks.Trigger(Action.ACTION_CUSTOM, request);
+        PostHooks.Results results = new PostHooks.Results(
+                outcome -> observer.onNext(InvokeEntityActionResponse.newBuilder().setHook(outcome).build()),
+                derived -> observer.onNext(InvokeEntityActionResponse.newBuilder().setChange(derived).build()));
         while (frames.hasNext()) {
-            pass(source, frames.next(), observer);
+            pass(source, frames.next(), observer, recorded -> postHooks.run(trigger, source, recorded, results));
         }
     }
 
-    /** Stores, records and passes on one frame of the connector. */
+    /** Stores, records and passes on one frame of the connector, then runs the hooks on each recorded change. */
     private void pass(EntityRecorder.Source source, InvokeActionResponse frame,
-            StreamObserver<InvokeEntityActionResponse> observer) {
+            StreamObserver<InvokeEntityActionResponse> observer, Consumer<EntityRecorder.Recorded> hooked) {
         switch (frame.getOutputCase()) {
             case RESULT -> observer.onNext(InvokeEntityActionResponse.newBuilder().setResult(frame.getResult()).build());
             case RECEIPT -> {
@@ -89,14 +98,17 @@ final class CustomActions {
                 observer.onNext(InvokeEntityActionResponse.newBuilder().setReceipt(frame.getReceipt()).build());
             }
             case CHANGE -> {
+                List<EntityRecorder.Recorded> recorded;
                 try {
-                    for (Change recorded : recorder.record(source, frame.getChange())) {
-                        observer.onNext(InvokeEntityActionResponse.newBuilder().setChange(recorded).build());
-                    }
+                    recorded = recorder.record(source, frame.getChange());
                 } catch (EntityRecorder.RefusedEntity e) {
                     throw Status.INTERNAL.withDescription("connector " + source.registration().getConnector()
                             .getConnectorId() + " answered an entity the core refuses: "
                             + e.getMessage()).asRuntimeException();
+                }
+                for (EntityRecorder.Recorded one : recorded) {
+                    observer.onNext(InvokeEntityActionResponse.newBuilder().setChange(one.change()).build());
+                    hooked.accept(one);
                 }
             }
             default -> throw Status.INTERNAL.withDescription("connector " + source.registration().getConnector()

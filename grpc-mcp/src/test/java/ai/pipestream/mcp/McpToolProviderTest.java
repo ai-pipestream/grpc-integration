@@ -1,8 +1,5 @@
 package ai.pipestream.mcp;
 
-import ai.pipestream.sync.AssetStore;
-import ai.pipestream.sync.ConnectionGrpcService;
-import ai.pipestream.sync.v1.ConnectionServiceGrpc;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
 import io.grpc.inprocess.InProcessChannelBuilder;
@@ -54,11 +51,9 @@ class McpToolProviderTest {
         String name = InProcessServerBuilder.generateName();
         grpc = InProcessServerBuilder.forName(name)
                 .directExecutor()
-                .addService(new ConnectionGrpcService(new AssetStore()))
                 .build()
                 .start();
         channel = InProcessChannelBuilder.forName(name).directExecutor().build();
-        var connections = ConnectionServiceGrpc.newBlockingStub(channel);
 
         List<McpServerFeatures.SyncToolSpecification> tools = new ArrayList<>();
         Map<String, String> targets = new LinkedHashMap<>();
@@ -67,8 +62,8 @@ class McpToolProviderTest {
             targets.put(provider.name(), GrpcTargets.target(provider.targetEnvironmentVariable(),
                     provider.defaultTarget()));
         }
-        tools.addAll(ConnectionMcpTools.of(connections));
-        tools.addAll(AppMcpTools.of(connections, targets));
+        tools.addAll(ContractTools.of(channel));
+        tools.addAll(AppMcpTools.of(targets));
         mcp = McpHttpServer.start(0, "provider-mcp", tools);
 
         HttpClientStreamableHttpTransport transport = HttpClientStreamableHttpTransport
@@ -81,8 +76,7 @@ class McpToolProviderTest {
             client.initialize();
             assertThat(client.listTools().tools())
                     .extracting(McpSchema.Tool::name)
-                    .contains("echo_authority", "connection_create", "app_status")
-                    .doesNotContain("connection_test");
+                    .contains("echo_authority", "catalog_create_connection", "app_status");
             McpSchema.CallToolResult echo = client.callTool(
                     McpSchema.CallToolRequest.builder("echo_authority").arguments(Map.of()).build());
             assertThat(echo.isError()).isFalse();

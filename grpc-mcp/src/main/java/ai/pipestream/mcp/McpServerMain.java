@@ -1,7 +1,5 @@
 package ai.pipestream.mcp;
 
-import ai.pipestream.sync.v1.ConnectionServiceGrpc;
-import ai.pipestream.sync.v1.SyncTableServiceGrpc;
 import io.grpc.ManagedChannel;
 import io.modelcontextprotocol.server.McpServerFeatures;
 
@@ -12,13 +10,13 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 
 /**
- * Combined MCP process. Dials the SyncTable gRPC service for the ledger,
- * connection, and app tools, plus one channel per {@link McpToolProvider}
- * found on the classpath (Confluence, Microsoft, ...), and exposes every
- * tool on one {@code /mcp} endpoint.
+ * Combined MCP process. Dials the core process for the catalog, entity
+ * and ledger tools ({@link ContractTools}), plus one channel per
+ * {@link McpToolProvider} found on the classpath (Confluence, Microsoft,
+ * ...), and exposes every tool on one {@code /mcp} endpoint.
  *
- * <p>{@code MCP_PORT} default 8090. {@code SYNC_TABLE_TARGET} default
- * {@code localhost:9097}; each provider names its own target variable.</p>
+ * <p>{@code MCP_PORT} default 8090. {@code INTEGRATION_GRPC_TARGET} default
+ * {@code localhost:9098}; each provider names its own target variable.</p>
  */
 public final class McpServerMain {
 
@@ -33,7 +31,7 @@ public final class McpServerMain {
     }
 
     /**
-     * Dials SyncTable and every provider target, starts streamable HTTP MCP
+     * Dials the core and every provider target, starts streamable HTTP MCP
      * on {@link #ENV_PORT} (default {@link #DEFAULT_PORT}), and blocks until
      * the process is killed.
      *
@@ -54,13 +52,11 @@ public final class McpServerMain {
             targets.put(provider.name(), target);
             LOG.log(System.Logger.Level.INFO, "mcp tools from {0} -> {1}", provider.name(), target);
         }
-        ManagedChannel sync = GrpcTargets.channel(GrpcTargets.ENV_SYNC, GrpcTargets.DEFAULT_SYNC);
-        channels.add(sync);
-        targets.put("syncTable", GrpcTargets.target(GrpcTargets.ENV_SYNC, GrpcTargets.DEFAULT_SYNC));
-        tools.addAll(SyncTableMcpTools.of(SyncTableServiceGrpc.newBlockingStub(sync)));
-        var connections = ConnectionServiceGrpc.newBlockingStub(sync);
-        tools.addAll(ConnectionMcpTools.of(connections));
-        tools.addAll(AppMcpTools.of(connections, targets));
+        ManagedChannel core = GrpcTargets.channel(GrpcTargets.ENV_INTEGRATION, GrpcTargets.DEFAULT_INTEGRATION);
+        channels.add(core);
+        targets.put("integration", GrpcTargets.target(GrpcTargets.ENV_INTEGRATION, GrpcTargets.DEFAULT_INTEGRATION));
+        tools.addAll(ContractTools.of(core));
+        tools.addAll(AppMcpTools.of(targets));
 
         int port = parseInt(System.getenv(ENV_PORT), DEFAULT_PORT);
         McpHttpServer server = McpHttpServer.start(port, "pipestream-connectors", tools);

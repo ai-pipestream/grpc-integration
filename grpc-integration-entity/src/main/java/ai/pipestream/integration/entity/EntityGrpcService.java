@@ -41,6 +41,8 @@ import ai.pipestream.integration.v1.ProbeRequest;
 import ai.pipestream.integration.v1.ProbeResponse;
 import ai.pipestream.integration.v1.StartExtractRequest;
 import ai.pipestream.integration.v1.StartExtractResponse;
+import ai.pipestream.integration.v1.StartWatchRequest;
+import ai.pipestream.integration.v1.StartWatchResponse;
 import ai.pipestream.integration.v1.WatchRunRequest;
 import ai.pipestream.integration.v1.WatchRunResponse;
 import ai.pipestream.integration.v1.WriteEntityRequest;
@@ -64,10 +66,13 @@ import java.util.function.Function;
  * catalog, runs the PRE hooks registered around an action and calls the
  * connector, so callers never hold secrets. Custom actions and writes store
  * their receipts on the ledger, and the changes a custom action answers are
- * recorded there. Extract runs record their passes on the ledger and log
- * every frame in a {@link RunStore}. {@code ListActions} lists the actions
- * whose rpc this service serves: probe, discover, extract, fetch, write and
- * custom actions. The other rpcs answer UNIMPLEMENTED.
+ * recorded there. Extract and watch runs record their passes on the ledger
+ * and log every frame in a {@link RunStore}. POST hooks run on every
+ * recorded connector change of a run or a custom action. {@code ListActions} lists the
+ * actions whose rpc this service serves: probe, discover, extract, fetch,
+ * write, watch and custom actions. The other rpcs answer UNIMPLEMENTED.
+ * Once started, the recorded rows are delivered to the sinks bound in the
+ * catalog.
  */
 public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImplBase implements AutoCloseable {
 
@@ -79,9 +84,14 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
             Action.ACTION_PROBE, EntityServiceGrpc.getProbeConnectionMethod(),
             Action.ACTION_DISCOVER, EntityServiceGrpc.getDiscoverEntitiesMethod(),
             Action.ACTION_EXTRACT, EntityServiceGrpc.getStartExtractMethod(),
+            Action.ACTION_WATCH, EntityServiceGrpc.getStartWatchMethod(),
             Action.ACTION_FETCH, EntityServiceGrpc.getFetchEntityMethod(),
             Action.ACTION_WRITE, EntityServiceGrpc.getWriteEntityMethod(),
             Action.ACTION_CUSTOM, EntityServiceGrpc.getInvokeEntityActionMethod());
+
+    /** The served actions that act on a connection rather than on one entity. */
+    private static final Set<Action> CONNECTION_ACTIONS = Set.of(Action.ACTION_DISCOVER, Action.ACTION_EXTRACT,
+            Action.ACTION_WATCH);
 
     private final Catalog catalog;
     private final Connectors connectors;
@@ -89,7 +99,8 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     private final CustomActions customActions;
     private final WriteEntities writes;
     private final RunLog runLog;
-    private final ExtractRuns extracts;
+    private final Runs runs;
+    private final SinkDeliveries deliveries;
 
     /**
      * Creates the service on plaintext channels and {@link #DEFAULT_HOOK_TIMEOUT}.
@@ -97,10 +108,11 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
      * @param catalog the catalog the connections, connectors and hooks come from
      * @param ledger a channel serving {@code LedgerService} and {@code LedgerWriteService}
      * @param runs where the runs and their logs are kept; closed by the caller
+     * @param payloads where the envelopes of the rows written are kept; closed by the caller
      */
-    public EntityGrpcService(Catalog catalog, Channel ledger, RunStore runs) {
-        this(catalog, ledger, runs, target -> ManagedChannelBuilder.forTarget(target).usePlaintext().build(),
-                DEFAULT_HOOK_TIMEOUT);
+    public EntityGrpcService(Catalog catalog, Channel ledger, RunStore runs, PayloadStore payloads) {
+        this(catalog, ledger, runs, payloads,
+                target -> ManagedChannelBuilder.forTarget(target).usePlaintext().build(), DEFAULT_HOOK_TIMEOUT);
     }
 
     /**
@@ -109,31 +121,58 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
      * @param catalog the catalog the connections, connectors and hooks come from
      * @param ledger a channel serving {@code LedgerService} and {@code LedgerWriteService}
      * @param runs where the runs and their logs are kept; closed by the caller
+     * @param payloads where the envelopes of the rows written are kept; closed by the caller
      * @param endpoints gives a channel for a connector's or a hook's gRPC target
      * @param hookTimeout the deadline of a hook that names no timeout of its own
      */
-    public EntityGrpcService(Catalog catalog, Channel ledger, RunStore runs,
+    public EntityGrpcService(Catalog catalog, Channel ledger, RunStore runs, PayloadStore payloads,
             Function<String, ManagedChannel> endpoints, Duration hookTimeout) {
         this.catalog = catalog;
         this.connectors = new Connectors(catalog, endpoints);
         this.hooks = new PreHooks(catalog, connectors::channel, hookTimeout);
-        EntityRecorder recorder = new EntityRecorder(catalog, LedgerWriteServiceGrpc.newBlockingStub(ledger));
-        this.customActions = new CustomActions(connectors, hooks, recorder);
+        EntityRecorder recorder = new EntityRecorder(catalog, LedgerWriteServiceGrpc.newBlockingStub(ledger),
+                payloads);
+        PostHooks postHooks = new PostHooks(catalog, recorder, LedgerWriteServiceGrpc.newBlockingStub(ledger),
+                LedgerServiceGrpc.newBlockingStub(ledger),
+                connectors::channel, hookTimeout);
+        this.customActions = new CustomActions(connectors, hooks, postHooks, recorder);
         this.writes = new WriteEntities(connectors, hooks, recorder, LedgerServiceGrpc.newBlockingStub(ledger));
         this.runLog = new RunLog(runs);
-        this.extracts = new ExtractRuns(connectors, hooks, recorder, LedgerWriteServiceGrpc.newBlockingStub(ledger),
-                LedgerServiceGrpc.newBlockingStub(ledger), runLog);
+        AccessRefresh accessRefresh = new AccessRefresh(catalog, LedgerWriteServiceGrpc.newBlockingStub(ledger));
+        this.runs = new Runs(connectors, hooks, postHooks, recorder, LedgerWriteServiceGrpc.newBlockingStub(ledger),
+                LedgerServiceGrpc.newBlockingStub(ledger), LedgerServiceGrpc.newStub(ledger), runLog, accessRefresh);
+        this.deliveries = new SinkDeliveries(catalog, connectors, recorder, postHooks, payloads,
+                LedgerServiceGrpc.newBlockingStub(ledger), LedgerServiceGrpc.newStub(ledger),
+                LedgerWriteServiceGrpc.newBlockingStub(ledger), accessRefresh, SinkDeliveries.DEFAULT_POLL);
     }
 
     /** Runs again the pass of every run the store holds as RUNNING: runs a stopped process left behind. */
     public void resumeRuns() {
-        extracts.resumeInterrupted();
+        runs.resumeInterrupted();
     }
 
-    /** Stops the passes in progress, leaving their runs RUNNING, and shuts down the channels. */
+    /**
+     * Starts delivering the recorded rows to the bound sinks, after refreshing
+     * the access of the connections that bindings with resolve_access deliver.
+     */
+    public void startDeliveries() {
+        deliveries.start();
+    }
+
+    /**
+     * The sink deliverer, for tests that run a round themselves.
+     *
+     * @return the deliverer
+     */
+    SinkDeliveries deliveries() {
+        return deliveries;
+    }
+
+    /** Stops the deliveries and the passes in progress, leaving their runs RUNNING, and shuts down the channels. */
     @Override
     public void close() {
-        extracts.close();
+        deliveries.close();
+        runs.close();
         connectors.close();
     }
 
@@ -164,12 +203,12 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         actions.add(ActionDescriptor.newBuilder().setAction(Action.ACTION_PROBE)
                 .setScope(ActionScope.ACTION_SCOPE_CONNECTION).setRpc(rpc(Action.ACTION_PROBE)).build());
         for (Action action : List.of(Action.ACTION_DISCOVER, Action.ACTION_EXTRACT, Action.ACTION_FETCH,
-                Action.ACTION_WRITE)) {
+                Action.ACTION_WRITE, Action.ACTION_WATCH)) {
             Optional<ActionSupport> support = kind.getActionsList().stream()
                     .filter(declared -> declared.getAction() == action).findFirst();
             if (support.isPresent()) {
                 ActionDescriptor.Builder descriptor = ActionDescriptor.newBuilder().setAction(action)
-                        .setScope(action == Action.ACTION_DISCOVER || action == Action.ACTION_EXTRACT
+                        .setScope(CONNECTION_ACTIONS.contains(action)
                                 ? ActionScope.ACTION_SCOPE_CONNECTION : ActionScope.ACTION_SCOPE_ENTITY)
                         .setRpc(rpc(action)).setOptionsType(support.get().getOptionsType()).setHookable(true)
                         .addAllHookIds(hookIds(subject, action, ""));
@@ -323,7 +362,18 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     public void startExtract(StartExtractRequest request, StreamObserver<StartExtractResponse> observer) {
         try {
             HookChain.refuseReentry("StartExtract");
-            observer.onNext(StartExtractResponse.newBuilder().setRun(extracts.start(request)).build());
+            observer.onNext(StartExtractResponse.newBuilder().setRun(runs.startExtract(request)).build());
+            observer.onCompleted();
+        } catch (RuntimeException e) {
+            EntityErrors.fail(observer, e);
+        }
+    }
+
+    @Override
+    public void startWatch(StartWatchRequest request, StreamObserver<StartWatchResponse> observer) {
+        try {
+            HookChain.refuseReentry("StartWatch");
+            observer.onNext(StartWatchResponse.newBuilder().setRun(runs.startWatch(request)).build());
             observer.onCompleted();
         } catch (RuntimeException e) {
             EntityErrors.fail(observer, e);
@@ -333,7 +383,7 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     @Override
     public void getRun(GetRunRequest request, StreamObserver<GetRunResponse> observer) {
         try {
-            observer.onNext(GetRunResponse.newBuilder().setRun(extracts.current(request.getRunId())).build());
+            observer.onNext(GetRunResponse.newBuilder().setRun(runs.current(request.getRunId())).build());
             observer.onCompleted();
         } catch (RuntimeException e) {
             EntityErrors.fail(observer, e);
@@ -343,7 +393,7 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     @Override
     public void listRuns(ListRunsRequest request, StreamObserver<ListRunsResponse> observer) {
         try {
-            observer.onNext(RunPages.page(extracts.all(), request));
+            observer.onNext(RunPages.page(runs.all(), request));
             observer.onCompleted();
         } catch (RuntimeException e) {
             EntityErrors.fail(observer, e);
@@ -353,7 +403,7 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     @Override
     public void watchRun(WatchRunRequest request, StreamObserver<WatchRunResponse> observer) {
         try {
-            runLog.watch(request, extracts::current, observer);
+            runLog.watch(request, runs::current, observer);
         } catch (RuntimeException e) {
             EntityErrors.fail(observer, e);
         }
@@ -363,7 +413,7 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     public void cancelRun(CancelRunRequest request, StreamObserver<CancelRunResponse> observer) {
         try {
             HookChain.refuseReentry("CancelRun");
-            observer.onNext(CancelRunResponse.newBuilder().setRun(extracts.cancel(request.getRunId())).build());
+            observer.onNext(CancelRunResponse.newBuilder().setRun(runs.cancel(request.getRunId())).build());
             observer.onCompleted();
         } catch (RuntimeException e) {
             EntityErrors.fail(observer, e);
