@@ -21,6 +21,8 @@ jobs:
             dockerfile: Dockerfile.sync
           - mode: integration
             dockerfile: Dockerfile.integration
+          - mode: sinks
+            dockerfile: Dockerfile.sinks
           - mode: mcp
             dockerfile: Dockerfile.mcp
     steps:

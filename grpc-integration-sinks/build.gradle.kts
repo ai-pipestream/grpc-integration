@@ -1,0 +1,42 @@
+import com.google.protobuf.gradle.id
+
+plugins {
+    application
+    alias(libs.plugins.protobuf)
+}
+
+description = "The filesystem, S3 and Kafka SinkServices: one sink per process"
+
+dependencies {
+    implementation(project(":grpc-integration-api"))
+    implementation(project(":grpc-output-spi"))
+    implementation(project(":grpc-output-filesystem"))
+    implementation(project(":grpc-output-s3"))
+    implementation(project(":grpc-server-support"))
+    implementation(libs.awssdk.s3)
+    implementation(libs.kafka.clients)
+    implementation(libs.grpc.netty.shaded)
+    implementation(libs.grpc.services)
+    compileOnly(libs.tomcat.annotations)
+    runtimeOnly(libs.log4j.core)
+
+    testImplementation(libs.grpc.inprocess)
+    testImplementation(libs.junit.jupiter)
+    testImplementation(libs.assertj)
+    testRuntimeOnly(libs.junit.launcher)
+}
+
+protobuf {
+    protoc {
+        artifact = "com.google.protobuf:protoc:${libs.versions.protobuf.get()}"
+    }
+    plugins {
+        id("grpc") {
+            artifact = "io.grpc:protoc-gen-grpc-java:${libs.versions.grpc.get()}"
+        }
+    }
+}
+
+application {
+    mainClass = "ai.pipestream.integration.sinks.SinkServer"
+}

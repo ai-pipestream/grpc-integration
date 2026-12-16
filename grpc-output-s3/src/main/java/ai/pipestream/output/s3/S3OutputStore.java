@@ -49,6 +49,19 @@ public final class S3OutputStore implements OutputStore {
         this.prefix = prefix == null ? "" : prefix;
     }
 
+    /**
+     * Creates an open store that writes through {@code client} and closes it
+     * on {@link #close()}.
+     *
+     * @param client the S3 client
+     * @param bucket bucket
+     * @param prefix key prefix, or blank
+     */
+    public S3OutputStore(S3Client client, String bucket, String prefix) {
+        this(putter(client), bucket, prefix);
+        this.ownedClient = client;
+    }
+
     @Override
     public String id() {
         return ID;
@@ -76,15 +89,19 @@ public final class S3OutputStore implements OutputStore {
             ownedClient = S3Client.builder()
                     .region(Region.of(region == null ? DEFAULT_REGION : region))
                     .build();
-            S3Client client = ownedClient;
-            putter = (bkt, key, body, contentType) -> client.putObject(
-                    PutObjectRequest.builder()
-                            .bucket(bkt)
-                            .key(key)
-                            .contentType(contentType)
-                            .build(),
-                    RequestBody.fromBytes(body));
+            putter = putter(ownedClient);
         }
+    }
+
+    private static S3ObjectPutter putter(S3Client client) {
+        Objects.requireNonNull(client, "client");
+        return (bkt, key, body, contentType) -> client.putObject(
+                PutObjectRequest.builder()
+                        .bucket(bkt)
+                        .key(key)
+                        .contentType(contentType)
+                        .build(),
+                RequestBody.fromBytes(body));
     }
 
     @Override

@@ -77,6 +77,7 @@ subprojects {
             // Generated protobuf contracts are not our comments.
             exclude("**/ai/pipestream/sync/v1/**")
             exclude("**/ai/pipestream/integration/v1/**")
+            exclude("**/ai/pipestream/integration/sinks/v1/**")
             options.encoding = "UTF-8"
             (options as StandardJavadocDocletOptions).apply {
                 addBooleanOption("Xdoclint:all", true)
