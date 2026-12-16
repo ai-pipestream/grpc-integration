@@ -8,6 +8,7 @@ dependencies {
     implementation(libs.jackson.databind)
     implementation(libs.jackson.dataformat.yaml)
     api(libs.protobuf.java)
+    api(project(":grpc-integration-api"))
 
     testImplementation(project(":grpc-output-filesystem"))
     testImplementation(libs.junit.jupiter)

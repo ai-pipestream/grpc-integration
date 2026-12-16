@@ -15,7 +15,7 @@ class SinkServerTest {
 
     @Test
     void eachSinkIdServesThatSink() throws Exception {
-        for (String sinkId : new String[] {"filesystem", "s3", "kafka"}) {
+        for (String sinkId : new String[] {"filesystem", "s3", "kafka", "okf"}) {
             try (SinkServer server = SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, sinkId,
                     SinkServer.ENV_GRPC_PORT, "0"))) {
                 ManagedChannel channel = NettyChannelBuilder.forAddress("localhost", server.port()).usePlaintext()
@@ -33,7 +33,7 @@ class SinkServerTest {
 
     @Test
     void anUnknownSinkIdOrPortIsRefused() {
-        assertThatThrownBy(() -> SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, "okf")))
+        assertThatThrownBy(() -> SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, "warc")))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("SINK_ID");
         assertThatThrownBy(() -> SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, "s3",
                 SinkServer.ENV_GRPC_PORT, "x"))).isInstanceOf(IllegalArgumentException.class)
