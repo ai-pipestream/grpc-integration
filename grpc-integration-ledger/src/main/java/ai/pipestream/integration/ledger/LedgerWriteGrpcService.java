@@ -19,6 +19,8 @@ import ai.pipestream.integration.v1.RecordDeliveryRequest;
 import ai.pipestream.integration.v1.RecordDeliveryResponse;
 import ai.pipestream.integration.v1.RecordHookRunRequest;
 import ai.pipestream.integration.v1.RecordHookRunResponse;
+import ai.pipestream.integration.v1.RecordWriteReceiptRequest;
+import ai.pipestream.integration.v1.RecordWriteReceiptResponse;
 import ai.pipestream.integration.v1.RefreshAccessRequest;
 import ai.pipestream.integration.v1.RefreshAccessResponse;
 import ai.pipestream.integration.v1.TakePositionRequest;
@@ -193,6 +195,18 @@ public final class LedgerWriteGrpcService extends LedgerWriteServiceGrpc.LedgerW
                             request.hasAck() ? Optional.of(request.getAck()) : Optional.empty(),
                             request.getErrorMessage()))
                     .build());
+            observer.onCompleted();
+        } catch (Throwable t) {
+            LedgerErrors.fail(observer, t);
+        }
+    }
+
+    @Override
+    public void recordWriteReceipt(RecordWriteReceiptRequest request,
+            StreamObserver<RecordWriteReceiptResponse> observer) {
+        try {
+            observer.onNext(RecordWriteReceiptResponse.newBuilder()
+                    .setAsset(ledger.recordWriteReceipt(request.getReceipt(), request.getBindingId())).build());
             observer.onCompleted();
         } catch (Throwable t) {
             LedgerErrors.fail(observer, t);
