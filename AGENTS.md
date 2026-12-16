@@ -21,21 +21,21 @@ results per caller.
 ```
                        grpc-mcp :8090 (one MCP endpoint, tools from McpToolProvider jars)
                               |
+                              v
+             core :9098 (grpc-integration-host: catalog, ledger, EntityService)
         +---------------------+----------------------+
         v                     v                      v
- ConfluenceService     MicrosoftService         SyncTableService +
-   :9095                 :9096                  ConnectionService :9097
- (grpc-confluence)     (grpc-microsoft)         (grpc-integration)
-        |  REST v2 / v1       |  Graph + SharePoint REST     ^
-        v                     v                              |
- Confluence Cloud      Microsoft Graph / SPO        ledger rows from every Sync
+ ConnectorService      ConnectorService        SinkService :9099
+ Confluence :9095      Microsoft :9096         (grpc-integration-sinks:
+ (grpc-confluence)     (grpc-microsoft)         filesystem, s3, kafka, okf)
+        |  REST v2 / v1       |  Graph + SharePoint REST
+        v                     v
+ Confluence Cloud      Microsoft Graph / SPO
         |                     |
   Forge app queue       Graph change notifications
   (change stream)       (change stream)
-        |                     |
-        +---- Sync / WatchChanges streams of typed records ----+
                               |
-             Kafka Connect source, OKF/WARC output, sync ledger
+     recorded changes delivered to the sinks bound in the catalog
                               |
                               v
         protomolt (maps native ACL records into DocumentSecurity with CEL config)
@@ -46,8 +46,8 @@ results per caller.
 
 | Repository | Role | Proto package |
 |---|---|---|
-| [grpc-integration](https://github.com/ai-pipestream/grpc-integration) (this repo) | Source-neutral core: sync ledger and connection catalog, output SPI (filesystem, S3), OKF / WARC writer, the combined MCP server, Kafka Connect base classes, the shared `AclCompleteness` marker | `ai.pipestream.sync.v1` |
-| [grpc-confluence](https://github.com/ai-pipestream/grpc-confluence) | Confluence Cloud REST v2 (plus v1 where v2 has no route) as gRPC; reads, writes, `Sync`, ACL records; Forge app for change events | `ai.pipestream.confluence.v1` |
+| [grpc-integration](https://github.com/ai-pipestream/grpc-integration) (this repo) | Source-neutral core: the platform contract and the core process (catalog, ledger, `EntityService`), the platform's sinks (filesystem, S3, Kafka, OKF with CEL rule files), OKF / WARC writer, the combined MCP server | `ai.pipestream.integration.v1`, `ai.pipestream.okf.v1` |
+| [grpc-confluence](https://github.com/ai-pipestream/grpc-confluence) | Confluence Cloud REST v2 (plus v1 where v2 has no route) as gRPC; reads, writes, `ConnectorService`, ACL records; Forge app for change events | `ai.pipestream.confluence.v1` |
 | [grpc-microsoft](https://github.com/ai-pipestream/grpc-microsoft) (GitHub tooling may still call it grpc-sharepoint) | Microsoft Graph (sites, drives, files, lists, Entra users and groups) plus SharePoint REST where Graph has no route; separate admin service for site grants; Copilot (GCA) connector process | `ai.pipestream.microsoft.v1` |
 | [protomolt](https://git.rokkon.com/ai-pipestream/protomolt) (Forgejo is the source of truth; GitHub is a mirror) | The platform. Its repo service stores documents; the ACL work maps connector records into `repo/v1/DocumentSecurity` | `ai.protomolt.*` |
 | [protomolt-opensearch](https://github.com/ai-pipestream/protomolt-opensearch) | `protomolt-acl` OpenSearch plugin: runs beside the built-in Security plugin and filters search, count, msearch and document reads by the ACL fields | none (plugin) |
@@ -197,7 +197,7 @@ if it works.
 **Errors and data integrity**
 - No silent failure. A refused or failed vendor call, ledger write or
   output write must surface as a gRPC status or a typed in-band result, not
-  only a log line. A `Sync` must not hand out a resume cursor past data it
+  only a log line. A pass must not hand out a resume cursor past data it
   failed to record. Fixes are made for real: no skipped tests, no loosened
   assertions.
 - ACL reads are all or nothing per owner. A partial read is marked
@@ -242,18 +242,18 @@ real tenants, and some change tenant permissions.
 
 ## 6. Data flows worth tracing
 
-**Sync.** `Sync` streams typed change records with a resume cursor.
-Optional sinks: the sync ledger (`SYNC_TABLE_TARGET`), Kafka (raw protobuf
-bytes), and output (OKF bundle, sibling WARC, protobuf, JSON file export)
-through the output SPI. Ledger `asset_id` is
-`{source}:{connection_id}:{kind}:{native_id}`. After a full sweep the
-connector calls `Reconcile`, so rows not seen become `DELETED`.
+**Extract and watch runs.** The core calls a connector's
+`ConnectorService.Extract` (or `WatchChanges`) with the connection it
+resolves from the catalog, records each change on the ledger and delivers
+the recorded rows to the sinks bound in the catalog (filesystem, S3,
+Kafka, OKF bundle with sibling WARC). After a scope is listed in full the
+core reconciles it, so rows not seen become `DELETED`.
 
 **Change streams (PoC, open PRs grpc-confluence #29 and grpc-microsoft #4).**
 - Confluence: a Forge app with no UI stores product events in Forge KVS
   (7 days). `ConfluenceChangeService.WatchChanges` polls the app's web
   trigger (`take` / `ack`, shared-secret header), re-reads what each event
-  names, and emits typed changes between timer `Sync` passes. The server
+  names, and emits typed changes between Extract passes. The server
   only calls out, so it needs no public URL.
 - Microsoft: `MicrosoftChangeService.WatchChanges` runs delta passes on a
   timer; a Graph change notification starts a pass early. Subscription rpcs
@@ -264,12 +264,12 @@ connector calls `Reconcile`, so rows not seen become `DELETED`.
 **ACL data (connector side on `main`; protomolt #933 and protomolt-opensearch #1 open).**
 - No ACL model of our own. Each connector emits the source's native ACL
   records; protomolt maps them with CEL config into `DocumentSecurity`.
-- Confluence: `Sync` emits `SpaceAccess`, a `ContentAccessChain` per item
+- Confluence: an Extract pass emits `SpaceAccess`, a `ContentAccessChain` per item
   (the item, then each ancestor that can carry restrictions), groups, group
   members and users. Read access is the space AND every view-restricted
   ancestor AND the item's own restriction, which protomolt expresses as
   `required_rule_sets`.
-- SharePoint: `Sync` with `include_security` emits site groups with
+- SharePoint: an Extract pass with access emits site groups with
   members, site admins, and `SiteAcl` records for the site and every list
   and item with unique role assignments; every drive, list and item carries
   `acl_owner_id` naming the `SiteAcl` it inherits from. Entra users and

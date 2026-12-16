@@ -14,10 +14,9 @@ option java_package = "ai.pipestream.integration.v1";
 // SINKS - where recorded changes go.
 //
 // A sink is a gRPC endpoint (SinkService) the core calls with Changes it has
-// recorded (connector and derived). It replaces today's output SPI
-// (filesystem / S3 / OKF / Kafka) and the per-connection ConnectionOutput and
-// process RuntimeSettings: each becomes a sink with typed settings and
-// write-only typed secrets, bound to a connection or as the default through
+// recorded (connector and derived). Each destination (filesystem, S3,
+// Kafka, OKF, protomolt) is a sink with typed settings and write-only typed
+// secrets, bound to a connection or as the default through
 // CatalogService.PutSinkBinding.
 //
 // Delivery semantics:

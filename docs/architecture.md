@@ -2,11 +2,11 @@
 
 Standalone Java processes expose upstream systems (Confluence Cloud,
 Microsoft Graph) as typed gRPC. Each connector lives in its own
-repository. This repository is what they share: a generic **sync-table**
-gRPC service that is the current database of where a source asset lives
-and whether it has been crawled, updated, or deleted; the connection
-catalog; the output SPI; the OKF / WARC writer; one combined MCP
-endpoint; and the Kafka Connect scaffolding.
+repository and serves `ai.pipestream.integration.v1.ConnectorService`.
+This repository is what they share: the platform contract
+(`ai.pipestream.integration.v1`), the core process that serves its
+catalog, ledger and entity facade, the platform's own sinks, the OKF /
+WARC writer and one combined MCP endpoint.
 
 ```
                     ┌─────────────┐
@@ -15,46 +15,34 @@ endpoint; and the Kafka Connect scaffolding.
            gRPC plaintext  │
      ┌─────────────────────┼─────────────────────┐
      ▼                     ▼                     ▼
-┌─────────────┐     ┌─────────────┐       ┌─────────────┐
-│ confluence  │     │  microsoft  │       │  sync-table │  (this repo)
-│   :9095     │     │    :9096    │       │    :9097    │
-└──────┬──────┘     └──────┬──────┘       └──────▲──────┘
-       │  REST v2          │  Graph REST         │
-       ▼                   ▼                     │
-  Atlassian Cloud     Microsoft Graph            │
-   (grpc-confluence)   (grpc-microsoft)          │
-                                                 │
-   Kafka Connect ──► <source>-connect ── Sync() ─┘
-                     (extends grpc-connect; or in-process crawler)
+┌─────────────┐     ┌─────────────┐     ┌──────────────────┐
+│ confluence  │◄────│    core     │────►│    microsoft     │
+│   :9095     │     │ (this repo) │     │      :9096       │
+└──────┬──────┘     │    :9098    │     └────────┬─────────┘
+       │ REST v2    └──────┬──────┘              │ Graph REST
+       ▼                   │ SinkService.Deliver ▼
+  Atlassian Cloud          ▼               Microsoft Graph
+                    ┌─────────────┐
+                    │    sinks    │  :9099  filesystem, s3, kafka, okf
+                    └─────────────┘  (one sink per process)
 ```
 
-When `SYNC_TABLE_TARGET` is set, each connector `Sync` also writes the
-ledger (attachments included) and calls `Reconcile` after a full crawl so
-rows not seen in that run become `DELETED`. The same process exposes
-`ConnectionService`: create / get / list / update / delete /
-record-probe. Connectors, MCP, and a future UI call that gRPC service;
-they do not open the store. `asset_id` is
-`{source}:{connection_id}:{kind}:{native_id}`. Reconcile is
-connection-scoped so two sites of one source do not delete each other,
-and `ReconcileScope` narrows it further to one `scope` within the
-connection (one drive read again from scratch while the others were read
-incrementally).
-
-When `OUTPUT_DIR` or `OUTPUT_S3_BUCKET` is set, each completed
-`Sync` writes crawl artifacts through the output SPI. `OutputStore`
-implementations are ServiceLoader jars: filesystem is the default;
-`grpc-output-s3` is optional. `OUTPUT_FORMATS` selects protobuf (the same
-binary Kafka publishes), JSON (file export), OKF markdown + sibling WARC,
-and any format a connector registers.
+The core (`grpc-integration-host`) calls each connector's
+`ConnectorService` with the connection it resolves from the catalog,
+records every change on the ledger, runs the hooks registered around
+the action, and delivers the recorded rows to the sinks bound in the
+catalog. Connectors, MCP and a future UI call these gRPC services; they
+do not open the stores.
 
 ## Seams
 
-| Seam | Registered by |
+| Seam | Provided by |
 |---|---|
-| `OkfCatalogSource` | `grpc-<source>-output` |
-| `OutputFormat` / `OutputStore` | `grpc-<source>-output`, `grpc-output-filesystem`, `grpc-output-s3` |
-| `McpToolProvider` | `grpc-<source>-mcp` |
-| `SourceConnector` (Kafka Connect) | `grpc-<source>-connect` |
+| `ConnectorService` (gRPC) | each connector process |
+| `HookService` (gRPC) | each hook process |
+| `SinkService` (gRPC) | `grpc-integration-sinks`, or any other sink process |
+| OKF rule files (`<connector>.okf.txtpb` + `.okf.binpb`) | `grpc-<source>-output`, loaded from the OKF sink's `SINK_PLUGIN_DIR` |
+| `McpToolProvider` (ServiceLoader) | `grpc-<source>-mcp` |
 
 Connector repos depend on these modules as
 `ai.pipestream.integration:*:0.1.0-SNAPSHOT`, resolved from the Forgejo
@@ -66,12 +54,11 @@ Gradle composite build.
 | Process | Port | Threading | Streaming |
 |---|---|---|---|
 | `grpc-integration-host` | 9098 | Netty + virtual-thread executor | `CatalogService`, `EntityService`, `LedgerService`, `LedgerWriteService` |
-| `grpc-sync-service` | 9097 | Netty + virtual-thread executor | `SyncTableService` + `ConnectionService` |
+| `grpc-integration-sinks` | 9099 | Netty + virtual-thread executor | `SinkService` (one sink per process, `SINK_ID`) |
 | `grpc-mcp` | 8090 | Netty HTTP + virtual-thread handlers | Streamable HTTP; tools consume gRPC streams and return a bounded JSON summary |
 
 There is no JDK built-in MCP API. `grpc-mcp` uses MCP Java SDK 2.2.0
-(spec 2025-11-25) on the same shaded Netty as the gRPC processes. Do
-not call unbounded `Watch` from an MCP tool.
+(spec 2025-11-25) on the same shaded Netty as the gRPC processes.
 
 ## Wire
 
@@ -80,17 +67,12 @@ COMMENTS (every service, rpc, message, field, oneof, enum, and enum value
 commented). Codegen is `protoc` via the Gradle protobuf plugin, not
 `buf generate`.
 
-## Sync-table
+## Ledger and catalog
 
-The ledger owns phase: a re-upsert is `UPDATE` even when a crawler still
-labels the write `INITIAL_CRAWL`. `DELETE` and `SNAPSHOT` stay
-caller-controlled. Attachments set `attachment=true` and
-`parent_asset_id`. `AssetStore` is the in-memory store; `JdbcLedger`
-(SQLite via `SYNC_TABLE_JDBC_URL` or `SYNC_TABLE_DB`) is the durable one.
-Both sit behind `SyncTableService` and `ConnectionService` on the same
-port. Secrets on a connection are write-only; Get/List return
-`has_token` instead.
-
-`Connection.kind` (`ConnectionKind`) and the per-source credential
-fields still name Confluence and Microsoft. That is the one place the
-core wire knows its sources; moving them out would change the wire.
+The ledger keeps one row per asset, keyed by connector, connection, kind
+and native id, with its revision, access and deliveries. A pass that
+lists a scope in full reconciles it, so rows not seen become `DELETED`;
+reconcile is scoped to the connection and to the scope listed. The
+catalog holds connectors, hooks, sinks, sink bindings and connections.
+Secrets of connections and bindings are sealed and write-only: the
+catalog never returns them.

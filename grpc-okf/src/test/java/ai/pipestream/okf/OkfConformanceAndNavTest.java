@@ -62,21 +62,6 @@ class OkfConformanceAndNavTest {
     }
 
     @Test
-    void outputEnvParsing() {
-        assertThat(OkfOutput.from(Map.of()).enabled()).isFalse();
-        OkfOutput onlyZip = OkfOutput.from(Map.of("OKF_ZIP", "/tmp/out.zip"));
-        assertThat(onlyZip.zip()).isEqualTo(java.nio.file.Path.of("/tmp/out.zip"));
-        assertThat(onlyZip.directory()).isNull();
-        assertThat(onlyZip.warc()).isNull();
-        OkfOutput overrides = OkfOutput.from(Map.of(
-                "OKF_DIR", "/data/run",
-                "OKF_ZIP", "/data/custom.zip",
-                "OKF_WARC", "/data/custom.warc.gz"));
-        assertThat(overrides.zip()).isEqualTo(java.nio.file.Path.of("/data/custom.zip"));
-        assertThat(overrides.warc()).isEqualTo(java.nio.file.Path.of("/data/custom.warc.gz"));
-    }
-
-    @Test
     void crlfFrontmatterAndRootIndexHeading() {
         OkfBundle ok = new OkfBundle();
         ok.putText("pages/200.md", "---\r\ntype: Page\r\n---\r\n\r\nbody\n");
@@ -99,10 +84,5 @@ class OkfConformanceAndNavTest {
                 .containsExactly("drive-1/file-1.md");
         String log = OkfNav.log("Crawl", Instant.parse("2026-08-23T00:00:00Z"), List.of());
         assertThat(log).contains("* **Initialization**: Created foundational directory structure.");
-    }
-
-    @Test
-    void blankEnvValuesDisableOutput() {
-        assertThat(OkfOutput.from(Map.of("OKF_DIR", "  ", "OKF_ZIP", "")).enabled()).isFalse();
     }
 }

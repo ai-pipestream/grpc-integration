@@ -1,22 +1,24 @@
 package ai.pipestream.okf;
 
+import ai.pipestream.output.OutputObject;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.zip.ZipFile;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 class KnowledgeBundleTest {
 
     @Test
-    void writesDirectoryZipAndWarcAsSiblings(@TempDir Path dir) throws Exception {
+    void writesTreeZipAndWarcThroughTheStore() throws Exception {
         CatalogEntry entry = CatalogEntry.text(
                 "pages/200.md",
                 OkfConcept.of("Page").title("Doc")
@@ -28,9 +30,6 @@ class KnowledgeBundleTest {
                 "text/html",
                 "<p>hello</p>",
                 "page");
-        Path tree = dir.resolve("run");
-        Path zip = dir.resolve("run.zip");
-        Path warc = dir.resolve("run.warc.gz");
         KnowledgeBundle bundle = KnowledgeBundle.assemble(
                 "Confluence crawl",
                 "test bundle",
@@ -38,21 +37,19 @@ class KnowledgeBundleTest {
                 Instant.parse("2026-01-01T00:00:00Z"),
                 "grpc-okf-test",
                 List.of(entry));
-        bundle.write(new OkfOutput(tree, zip, warc));
+        Map<String, OutputObject> written = new LinkedHashMap<>();
+        bundle.write(object -> written.put(object.key(), object), "conf/run");
 
         assertThat(OkfConformance.check(bundle.okf())).isEmpty();
-        assertThat(tree.resolve("index.md")).exists();
-        assertThat(tree.resolve("pages/200.md")).exists();
-        assertThat(tree.resolve("collection.html")).exists();
-        assertThat(Files.readString(tree.resolve("index.md"))).contains("okf_version: \"0.2\"");
-        assertThat(Files.readString(tree.resolve("collection.html")))
+        assertThat(written).containsKeys("conf/run/okf/index.md", "conf/run/okf/pages/200.md",
+                "conf/run/okf/collection.html", "conf/run/bundle.zip", "conf/run/bundle.warc.gz");
+        assertThat(text(written.get("conf/run/okf/index.md"))).contains("okf_version: \"0.2\"");
+        assertThat(text(written.get("conf/run/okf/collection.html")))
                 .contains("href=\"https://wiki.example/wiki/pages/200\"")
                 .doesNotContain("href=\"pages/200.md\"");
-        try (ZipFile zipFile = new ZipFile(zip.toFile())) {
-            assertThat(zipFile.getEntry("pages/200.md")).isNotNull();
-            assertThat(zipFile.getEntry("collection.html")).isNotNull();
-        }
-        assertThat(Files.size(warc)).isPositive();
+        assertThat(zipEntries(written.get("conf/run/bundle.zip").content()))
+                .contains("pages/200.md", "collection.html");
+        assertThat(written.get("conf/run/bundle.warc.gz").content()).isNotEmpty();
         assertThat(bundle.warcRecords()).extracting(r -> r.type())
                 .contains("warcinfo", "resource", "conversion");
         assertThat(bundle.okf().files().values().stream()
@@ -60,12 +57,17 @@ class KnowledgeBundleTest {
                 .isTrue();
     }
 
-    @Test
-    void outputDefaultsZipAndWarcBesideDirectory() {
-        OkfOutput output = OkfOutput.from(Map.of("OKF_DIR", "/tmp/okf-run"));
-        assertThat(output.directory()).isEqualTo(Path.of("/tmp/okf-run"));
-        assertThat(output.zip()).isEqualTo(Path.of("/tmp/okf-run.zip"));
-        assertThat(output.warc()).isEqualTo(Path.of("/tmp/okf-run.warc.gz"));
-        assertThat(output.enabled()).isTrue();
+    private static String text(OutputObject object) {
+        return new String(object.content(), StandardCharsets.UTF_8);
+    }
+
+    private static List<String> zipEntries(byte[] zip) throws Exception {
+        List<String> names = new ArrayList<>();
+        try (ZipInputStream in = new ZipInputStream(new ByteArrayInputStream(zip))) {
+            for (ZipEntry entry = in.getNextEntry(); entry != null; entry = in.getNextEntry()) {
+                names.add(entry.getName());
+            }
+        }
+        return names;
     }
 }

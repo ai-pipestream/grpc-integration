@@ -75,7 +75,6 @@ subprojects {
         }
         tasks.withType<Javadoc>().configureEach {
             // Generated protobuf contracts are not our comments.
-            exclude("**/ai/pipestream/sync/v1/**")
             exclude("**/ai/pipestream/integration/v1/**")
             exclude("**/ai/pipestream/integration/sinks/v1/**")
             exclude("**/ai/pipestream/okf/v1/**")

@@ -20,8 +20,7 @@ import java.util.TreeMap;
 
 /**
  * Assembles catalog entries into a conformant OKF bundle plus a sibling WARC
- * 1.1 file. Writes the directory tree, zip, and {@code .warc.gz} independently
- * according to {@link OkfOutput}.
+ * 1.1 file, and writes the tree, zip and {@code .warc.gz} to an output store.
  */
 public final class KnowledgeBundle {
 
@@ -70,7 +69,7 @@ public final class KnowledgeBundle {
         bundle.putConcept(OkfSkills.EXECUTOR_PATH, OkfSkills.executorSkill(generatedBy, at));
         bundle.putConcept(OkfSkills.ATTESTER_PATH, OkfSkills.attester(generatedBy, at));
         markdownPaths.add(OkfSkills.COMPUTATION_PATH);
-        titles.put(OkfSkills.COMPUTATION_PATH, "Run gRPC Sync");
+        titles.put(OkfSkills.COMPUTATION_PATH, OkfSkills.COMPUTATION_TITLE);
         descriptions.put(OkfSkills.COMPUTATION_PATH, "Attested Computation contract");
         Map<String, List<OkfNav.IndexEntry>> sections =
                 OkfNav.groupByDirectory(markdownPaths, titles, descriptions);
@@ -78,7 +77,7 @@ public final class KnowledgeBundle {
         putNestedIndexes(bundle, copy);
         bundle.putText("log.md", OkfNav.log(title, at, List.of(
                 "* **Creation**: Generated " + copy.size()
-                        + " concepts from a gRPC Sync run by " + generatedBy + ".")));
+                        + " concepts through the OKF sink as " + generatedBy + ".")));
         String collectionHtml = CollectionPage.render(title, description, links);
         bundle.putBytes("collection.html", collectionHtml.getBytes(StandardCharsets.UTF_8));
         OkfConformance.require(bundle);
@@ -113,27 +112,6 @@ public final class KnowledgeBundle {
      */
     public String collectionHtml() {
         return collectionHtml;
-    }
-
-    /**
-     * Writes the configured destinations. Missing paths are skipped.
-     *
-     * @param output destinations
-     * @return this bundle
-     * @throws IOException if a write fails
-     */
-    public KnowledgeBundle write(OkfOutput output) throws IOException {
-        Objects.requireNonNull(output, "output");
-        if (output.directory() != null) {
-            OkfWriter.write(bundle, output.directory());
-        }
-        if (output.zip() != null) {
-            OkfZip.write(bundle, output.zip());
-        }
-        if (output.warc() != null) {
-            WarcWriter.writeGzip(output.warc(), warcRecords);
-        }
-        return this;
     }
 
     /**

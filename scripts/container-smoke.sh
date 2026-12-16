@@ -6,8 +6,8 @@ set -euo pipefail
 mode=${1:-}
 image=${2:-}
 case "$mode" in
-  sync|integration|sinks|mcp) ;;
-  *) echo 'Usage: scripts/container-smoke.sh {sync|integration|sinks|mcp} IMAGE' >&2; exit 2 ;;
+  integration|sinks|mcp) ;;
+  *) echo 'Usage: scripts/container-smoke.sh {integration|sinks|mcp} IMAGE' >&2; exit 2 ;;
 esac
 [[ -n "$image" && $# == 2 ]] || { echo 'An image reference is required' >&2; exit 2; }
 command -v timeout >/dev/null
@@ -59,7 +59,6 @@ runtime=(--network "$network" --read-only --tmpfs /tmp:rw,exec,nosuid,size=128m
          -e JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=2)
 env_args=()
 case "$mode" in
-  sync) port=9097 ;;
   integration) port=9098
     env_args=(-e "INTEGRATION_SECRET_KEY=$(head -c 32 /dev/urandom | base64)") ;;
   sinks) port=9099

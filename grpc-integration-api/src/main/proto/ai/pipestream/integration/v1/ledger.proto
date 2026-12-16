@@ -13,9 +13,8 @@ option java_package = "ai.pipestream.integration.v1";
 // ============================================================================
 // LEDGER - the core's record of what it has seen.
 //
-// Successor of ai.pipestream.sync.v1.SyncTableService. `source` becomes
-// EntityRef.connector_id; every row records the revision it last saw and its
-// fingerprints; derived entities keep their Lineage; rows carry what each
+// A row is keyed by its EntityRef (connector, connection, kind, native id);
+// every row records the revision it last saw and its fingerprints; derived entities keep their Lineage; rows carry what each
 // sink binding acknowledged. asset_id keeps its derived string form.
 // The ledger stores envelopes, never payload or content bytes.
 //
