@@ -55,6 +55,23 @@ class OkfRuleFilesTest {
                 .hasMessageContaining("does not parse as an OkfMapping");
     }
 
+    @Test
+    void writesThePluginFilesOfAMappingFromARootFile(@TempDir Path source) throws Exception {
+        Path mapping = source.resolve("alpha.okf.txtpb");
+        Files.writeString(mapping, MAPPING.formatted("alpha"), StandardCharsets.UTF_8);
+
+        OkfRules rules = OkfPluginWriter.write(mapping, TestPage.getDescriptor().getFile(), plugins);
+
+        assertThat(rules.connectorId()).isEqualTo("alpha");
+        assertThat(OkfRuleFiles.load(plugins)).extracting(OkfRules::connectorId).containsExactly("alpha");
+        assertThat(FileDescriptorSet.parseFrom(Files.readAllBytes(plugins.resolve("alpha.okf.binpb"))).getFileList())
+                .extracting(file -> file.getName()).containsExactly("google/protobuf/timestamp.proto",
+                        TestPage.getDescriptor().getFile().getName());
+        Files.writeString(mapping, MAPPING.formatted("alpha").replace("TestPage", "Nope"), StandardCharsets.UTF_8);
+        assertThatThrownBy(() -> OkfPluginWriter.write(mapping, TestPage.getDescriptor().getFile(), plugins))
+                .isInstanceOf(OkfRuleException.class).hasMessageContaining("ai.pipestream.okf.test.v1.Nope");
+    }
+
     private void write(String file, String connector) throws Exception {
         Files.writeString(plugins.resolve(file + OkfRuleFiles.MAPPING_SUFFIX), MAPPING.formatted(connector),
                 StandardCharsets.UTF_8);

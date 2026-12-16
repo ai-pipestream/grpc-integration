@@ -87,7 +87,15 @@ public final class OkfRuleFiles {
         return descriptors;
     }
 
-    private static OkfMapping mapping(Path file) throws IOException {
+    /**
+     * Reads a mapping file.
+     *
+     * @param file the {@code .okf.txtpb} file
+     * @return the mapping
+     * @throws IOException when the file cannot be read
+     * @throws OkfRuleException when it does not parse
+     */
+    static OkfMapping mapping(Path file) throws IOException {
         OkfMapping.Builder mapping = OkfMapping.newBuilder();
         try {
             TextFormat.merge(Files.readString(file, StandardCharsets.UTF_8), mapping);

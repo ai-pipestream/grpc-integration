@@ -41,7 +41,7 @@ class OkfRulesTest {
               rules { target: "path" selector: "'pages/' + okf.segment(payload.title) + '.md'" }
               rules { target: "kind" selector: "entity.ref.kind" }
               rules { target: "concept.type" selector: "okf.titleCase(entity.ref.kind)" }
-              rules { target: "concept.title" selector: "payload.title" }
+              rules { filter: "payload.title.trim() != ''" target: "concept.title" selector: "payload.title" }
               rules {
                 filter: "entry.concept.title != ''"
                 target: "target_uri"

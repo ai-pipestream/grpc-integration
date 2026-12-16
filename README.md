@@ -74,7 +74,8 @@ files go in the OKF sink's `SINK_PLUGIN_DIR`, two per connector:
 
 Rules see `entity` (the `integration.v1.Entity`), `payload` (the payload as
 its declared type), `actor` (the mapping's actor), `now` (when the delivery
-was kept) and `entry` (the entry built so far), the `cel.bind` macro, and
+was kept) and `entry` (the entry built so far), the `cel.bind` macro, the
+CEL strings extension (`trim()`, `lowerAscii()`, `replace()`, ...), and
 the functions `okf.segment(string)` (a safe path segment),
 `okf.sha256Hex(bytes)`, `okf.titleCase(string)` (`list_item` becomes
 `List Item`), `okf.enumName(message, field)`, `okf.iso(timestamp)` and
