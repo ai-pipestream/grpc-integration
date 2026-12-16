@@ -193,15 +193,22 @@ the same shaded Netty as the gRPC processes. Tool handlers run on virtual
 threads and consume the streaming gRPC RPCs, returning a bounded JSON
 summary.
 
-Core tools (call `ConnectionService` / `SyncTableService` on
-`SYNC_TABLE_TARGET`, default `localhost:9097`):
-
-```
-app_status / app_set_output / app_set_kafka
-connection_create / connection_list / connection_get / connection_update
-connection_set_output / connection_delete
-sync_table_get_asset / sync_table_list_assets
-```
+Core tools call the core process (`grpc-integration-host`) on
+`INTEGRATION_GRPC_TARGET`, default `localhost:9098`: one tool per rpc of
+`CatalogService`, `EntityService` and `LedgerService`, named after the
+service and the rpc (`catalog_create_connection`, `catalog_put_sink_binding`,
+`entity_start_extract`, `entity_watch_run`, `ledger_list_assets`, ...).
+`LedgerWriteService` has no tools. A tool's arguments are the request in
+proto3 JSON and its input schema is generated from the contract, with the
+proto comments as descriptions (the api jar ships its descriptor set with
+source info). It answers the response in proto3 JSON. `Any` fields
+(connection and binding settings and secrets, payloads, custom action
+requests) are read and printed with the types the connectors, hooks and
+sinks registered in the catalog, as `{"@type": "type.googleapis.com/<type>",
+...}`. A server-streaming rpc answers `{"frames": [...], "complete": ...}`,
+reading up to `maxFrames` (default 200) for up to `waitSeconds` (default
+30). A failed call is an error result with the status code, its
+description and its details. `app_status` reports the targets.
 
 Source tools come from `McpToolProvider` jars on the classpath. The
 server dials one plaintext channel per provider, to the provider's target
@@ -213,7 +220,7 @@ classpath.
 
 ```
 MCP_PORT=8090
-SYNC_TABLE_TARGET=localhost:9097
+INTEGRATION_GRPC_TARGET=localhost:9098
 ./gradlew :grpc-mcp:run
 ```
 
