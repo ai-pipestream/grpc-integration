@@ -47,7 +47,8 @@ import java.util.concurrent.TimeoutException;
  * RUNNING run per scope. A run the process stopped under stays RUNNING in
  * the store and starts again when the store is opened by the next process:
  * an Extract run reads its pass again, a watch run opens its feed from the
- * stored checkpoint.
+ * stored checkpoint. When a sink binding with resolve_access delivers the
+ * connection, its stale access is refreshed before the run reads anything.
  */
 final class Runs implements AutoCloseable {
 
@@ -64,6 +65,7 @@ final class Runs implements AutoCloseable {
     private final WatchFeed feeds;
     private final RunStore store;
     private final RunLog log;
+    private final AccessRefresh accessRefresh;
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
     private final Map<String, ActiveRun> active = new ConcurrentHashMap<>();
     private volatile boolean closing;
@@ -79,11 +81,13 @@ final class Runs implements AutoCloseable {
      * @param ledger reads the checkpoint
      * @param ledgerWatch watches the ledger for deleted scopes under a watch run
      * @param log the store and log of the runs
+     * @param accessRefresh refreshes the connection's access when a run starts or resumes
      */
     Runs(Connectors connectors, PreHooks hooks, PostHooks postHooks, EntityRecorder recorder,
             LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite,
             LedgerServiceGrpc.LedgerServiceBlockingStub ledger, LedgerServiceGrpc.LedgerServiceStub ledgerWatch,
-            RunLog log) {
+            RunLog log, AccessRefresh accessRefresh) {
+        this.accessRefresh = accessRefresh;
         this.connectors = connectors;
         this.hooks = hooks;
         this.steps = new PassSteps(recorder, postHooks, ledgerWrite, ledger, log);
@@ -288,7 +292,10 @@ final class Runs implements AutoCloseable {
 
     private void execute(ActiveRun run, Runnable body) {
         try {
-            run.context.run(body);
+            run.context.run(() -> {
+                accessRefresh.connection(run.snapshot().getConnectionId());
+                body.run();
+            });
         } catch (RuntimeException e) {
             if (closing) {
                 return;

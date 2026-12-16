@@ -16,6 +16,9 @@ import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.ExtractEvent;
 import ai.pipestream.integration.v1.ExtractRequest;
 import ai.pipestream.integration.v1.ExtractResponse;
+import ai.pipestream.integration.v1.FetchFrame;
+import ai.pipestream.integration.v1.FetchRequest;
+import ai.pipestream.integration.v1.FetchResponse;
 import ai.pipestream.integration.v1.InvokeActionRequest;
 import ai.pipestream.integration.v1.InvokeActionResponse;
 import ai.pipestream.integration.v1.KindCapabilities;
@@ -54,7 +57,8 @@ import java.util.concurrent.locks.LockSupport;
  * {@code refresh} on the connection (streams a page with no scope). A write
  * answers a receipt with revision {@code w<seconds>}; a patch of 13 seconds
  * is refused with WRITE_CONFLICT. Extract streams {@link #extractFrames};
- * WatchChanges plays {@link #watchScripts} and keeps the acks.
+ * WatchChanges plays {@link #watchScripts} and keeps the acks. Fetch answers
+ * {@link #fetched}, or NOT_FOUND when it is unset.
  */
 final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBase {
 
@@ -75,6 +79,8 @@ final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBa
     final Queue<WatchScript> watchScripts = new ConcurrentLinkedQueue<>();
     /** Every WatchChanges ack received, in order. */
     final List<Long> acks = new CopyOnWriteArrayList<>();
+    /** What Fetch answers; unset = NOT_FOUND. */
+    volatile Entity fetched;
 
     /**
      * One WatchChanges stream: its frames, numbered from 1 (a null entry waits there until the
@@ -154,6 +160,18 @@ final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBa
             observer.onNext(InvokeActionResponse.newBuilder().setChange(upsert("x2", page("P3", "r1", 5)
                     .toBuilder().clearScope().build())).build());
         }
+        observer.onCompleted();
+    }
+
+    @Override
+    public void fetch(FetchRequest request, StreamObserver<FetchResponse> observer) {
+        calls.add(request);
+        Entity entity = fetched;
+        if (entity == null) {
+            observer.onError(Status.NOT_FOUND.withDescription("no such entity").asRuntimeException());
+            return;
+        }
+        observer.onNext(FetchResponse.newBuilder().setFrame(FetchFrame.newBuilder().setEntity(entity)).build());
         observer.onCompleted();
     }
 
