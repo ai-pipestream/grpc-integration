@@ -16,10 +16,15 @@ import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.ExtractEvent;
 import ai.pipestream.integration.v1.ExtractRequest;
 import ai.pipestream.integration.v1.ExtractResponse;
+import ai.pipestream.integration.v1.FetchFrame;
+import ai.pipestream.integration.v1.FetchRequest;
+import ai.pipestream.integration.v1.FetchResponse;
 import ai.pipestream.integration.v1.InvokeActionRequest;
 import ai.pipestream.integration.v1.InvokeActionResponse;
 import ai.pipestream.integration.v1.KindCapabilities;
 import ai.pipestream.integration.v1.KindRole;
+import ai.pipestream.integration.v1.WatchChangesRequest;
+import ai.pipestream.integration.v1.WatchChangesResponse;
 import ai.pipestream.integration.v1.WriteHeader;
 import ai.pipestream.integration.v1.WriteOperation;
 import ai.pipestream.integration.v1.WriteReceipt;
@@ -33,9 +38,12 @@ import com.google.protobuf.Timestamp;
 import com.google.rpc.Code;
 import com.google.rpc.ErrorInfo;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.LockSupport;
 
@@ -45,10 +53,12 @@ import java.util.concurrent.locks.LockSupport;
  * Duration patch, created under a space, deletable) and {@code group} (an
  * access control). Custom actions: {@code copy_page} on a page (Duration
  * request, Timestamp results; streams a result, the receipt of page P2 and
- * its change) and {@code refresh} on the connection (streams a page with no
- * scope). A write answers a receipt with revision {@code w<seconds>}; a
- * patch of 13 seconds is refused with WRITE_CONFLICT. Extract streams
- * {@link #extractFrames}.
+ * its change, of the receipt's revision unless the request is 3 seconds) and
+ * {@code refresh} on the connection (streams a page with no scope). A write
+ * answers a receipt with revision {@code w<seconds>}; a patch of 13 seconds
+ * is refused with WRITE_CONFLICT. Extract streams {@link #extractFrames};
+ * WatchChanges plays {@link #watchScripts} and keeps the acks. Fetch answers
+ * {@link #fetched}, or NOT_FOUND when it is unset.
  */
 final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBase {
 
@@ -65,6 +75,19 @@ final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBa
     volatile List<ExtractEvent> extractFrames = List.of();
     /** When set, Extract fails with it after its frames. */
     volatile Status extractFailure;
+    /** The scripts of the next WatchChanges streams, one per stream opened; with none left a stream waits. */
+    final Queue<WatchScript> watchScripts = new ConcurrentLinkedQueue<>();
+    /** Every WatchChanges ack received, in order. */
+    final List<Long> acks = new CopyOnWriteArrayList<>();
+    /** What Fetch answers; unset = NOT_FOUND. */
+    volatile Entity fetched;
+
+    /**
+     * One WatchChanges stream: its frames, numbered from 1 (a null entry waits there until the
+     * call is cancelled), then the failure it ends with, or waiting when there is none.
+     */
+    record WatchScript(List<ExtractEvent> frames, StatusRuntimeException failure) {
+    }
 
     static EntityRef ref(String kind, String nativeId) {
         return EntityRef.newBuilder().setConnectorId("fake").setConnectionId(CoreFixture.CONNECTION).setKind(kind)
@@ -101,6 +124,7 @@ final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBa
                                 .setOptionsType("google.protobuf.Duration"))
                         .addActions(ActionSupport.newBuilder().setAction(Action.ACTION_FETCH))
                         .addActions(ActionSupport.newBuilder().setAction(Action.ACTION_WRITE))
+                        .addActions(ActionSupport.newBuilder().setAction(Action.ACTION_WATCH))
                         .setCapabilities(KindCapabilities.newBuilder().setWriteType("google.protobuf.Duration")
                                 .setCreateType("google.protobuf.Duration").setSupportsCreate(true)
                                 .setSupportsDelete(true)))
@@ -124,11 +148,30 @@ final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBa
             observer.onNext(InvokeActionResponse.newBuilder().setReceipt(WriteReceipt.newBuilder()
                     .setEntity(ref("page", "P2")).setRevisionId("r1")
                     .setIdempotencyKey(request.getIdempotencyKey())).build());
-            observer.onNext(InvokeActionResponse.newBuilder().setChange(upsert("x1", page("P2", "r1", 5))).build());
+            long seconds;
+            try {
+                seconds = request.getRequest().unpack(Duration.class).getSeconds();
+            } catch (InvalidProtocolBufferException e) {
+                throw new IllegalStateException(e);
+            }
+            observer.onNext(InvokeActionResponse.newBuilder().setChange(upsert("x1", page("P2",
+                    seconds == 3 ? "r3" : "r1", 5))).build());
         } else {
             observer.onNext(InvokeActionResponse.newBuilder().setChange(upsert("x2", page("P3", "r1", 5)
                     .toBuilder().clearScope().build())).build());
         }
+        observer.onCompleted();
+    }
+
+    @Override
+    public void fetch(FetchRequest request, StreamObserver<FetchResponse> observer) {
+        calls.add(request);
+        Entity entity = fetched;
+        if (entity == null) {
+            observer.onError(Status.NOT_FOUND.withDescription("no such entity").asRuntimeException());
+            return;
+        }
+        observer.onNext(FetchResponse.newBuilder().setFrame(FetchFrame.newBuilder().setEntity(entity)).build());
         observer.onCompleted();
     }
 
@@ -150,6 +193,52 @@ final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBa
             return;
         }
         observer.onCompleted();
+    }
+
+    @Override
+    public StreamObserver<WatchChangesRequest> watchChanges(StreamObserver<WatchChangesResponse> observer) {
+        ServerCallStreamObserver<WatchChangesResponse> call = (ServerCallStreamObserver<WatchChangesResponse>) observer;
+        return new StreamObserver<>() {
+            @Override
+            public void onNext(WatchChangesRequest request) {
+                if (request.hasAck()) {
+                    acks.add(request.getAck().getThroughSequence());
+                    return;
+                }
+                calls.add(request.getOpen());
+                WatchScript script = watchScripts.poll();
+                Thread.startVirtualThread(() -> play(call, script));
+            }
+
+            @Override
+            public void onError(Throwable failure) {
+                // the caller cancelled; play() sees the cancelled call and returns
+            }
+
+            @Override
+            public void onCompleted() {
+                // the caller sends no more acks
+            }
+        };
+    }
+
+    private static void play(ServerCallStreamObserver<WatchChangesResponse> call, WatchScript script) {
+        long sequence = 0;
+        boolean waits = script == null;
+        for (ExtractEvent event : waits ? List.<ExtractEvent>of() : script.frames()) {
+            if (event == null) {
+                waits = true;
+                break;
+            }
+            call.onNext(WatchChangesResponse.newBuilder().setEvent(event).setSequence(++sequence).build());
+        }
+        if (!waits && script.failure() != null) {
+            call.onError(script.failure());
+            return;
+        }
+        while (!call.isCancelled()) {
+            LockSupport.parkNanos(10_000_000L);
+        }
     }
 
     @Override

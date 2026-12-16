@@ -143,8 +143,9 @@ message Asset {
   // Processing status.
   AssetStatus status = 13;
   // Run that last touched the row. A pass of a watch run has its own id
-  // (PassRecorded.pass_run_id); a change between passes carries the watch
-  // run's id; a Write or a custom action records under an id of its own.
+  // (PassRecorded.pass_run_id); a change between passes carries the id of
+  // the pass that follows it; a Write or a custom action records under an
+  // id of its own.
   string run_id = 14;
   // Cursor associated with the last write.
   string cursor = 15;
@@ -447,6 +448,11 @@ message ListAssetsRequest {
   EntityRef access_control = 10;
   // Only rows a sink binding has still to receive; unset = no constraint.
   UndeliveredFilter undelivered = 11;
+  // Only rows whose Lineage.derived_from names this entity, at any
+  // revision; unset = no constraint.
+  EntityRef derived_from = 12;
+  // Only rows whose Lineage.producer_id is this; empty = no constraint.
+  string producer_id = 13;
 }
 
 // Selects the rows a sink binding has still to receive: those whose

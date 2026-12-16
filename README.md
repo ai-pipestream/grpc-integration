@@ -30,7 +30,7 @@ Group `ai.pipestream.integration`, version `0.1.0-SNAPSHOT`.
 | `grpc-integration-api` | | Connector platform proto contract (`ai.pipestream.integration.v1`): entity envelope, connector, hook, sink, ledger, catalog and the per-entity facade. The ledger part is served by `grpc-integration-ledger` and the catalog part by `grpc-integration-catalog`; the rest is contract only. |
 | `grpc-integration-ledger` | | The contract's two ledger services (`LedgerService`, `LedgerWriteService`) as a library that `grpc-integration-host` serves. The ledger is kept in memory or in SQLite (`Ledger.open("jdbc:sqlite:<file>")`); in SQLite it survives a restart. |
 | `grpc-integration-catalog` | | The contract's `CatalogService` as a library that `grpc-integration-host` serves: connector, hook and sink registrations read from `Describe`, sink bindings, transforms, connections and the retained schema fingerprints, kept in memory or in SQLite (`Catalog.builder().jdbc("jdbc:sqlite:<file>")`). Secrets are stored sealed (`AesGcmSeal`, AES-256-GCM under a key the host supplies). `PutTransform` needs a `TransformCompiler`, and none is in this repository yet. |
-| `grpc-integration-entity` | | The contract's `EntityService` as a library: it resolves a saved connection from the catalog (secrets included, for the connector alone), runs the PRE hooks registered around the action and calls the connector. Serves `ListActions`, `ProbeConnection`, `DiscoverEntities`, `FetchEntity`, `WriteEntity`, `InvokeEntityAction` and Extract runs (`StartExtract`, `GetRun`, `ListRuns`, `WatchRun`, `CancelRun`); the other rpcs answer UNIMPLEMENTED until they are built. A run's pass begins on the ledger, records every change, marks the rows of entity errors seen, reconciles the scopes listed in full when asked or reswept, and merges its cursors into the checkpoint. Runs and their logs are kept in memory or in SQLite (`INTEGRATION_RUN_JDBC_URL`); a run left RUNNING by a stopped process runs its pass again when the next one starts. It records what a connector emits on the ledger: it checks each entity against its kind, sets the fingerprint (and the revision when the source has none), stores write receipts and marks the echo of a write as `self_write`. An action called with a hook's chain token (`x-integration-hook-chain`) is refused with `HOOK_REENTRANT`. |
+| `grpc-integration-entity` | | The contract's `EntityService` as a library: it resolves a saved connection from the catalog (secrets included, for the connector alone), runs the PRE hooks registered around the action and calls the connector. Serves `ListActions`, `ProbeConnection`, `DiscoverEntities`, `FetchEntity`, `WriteEntity`, `InvokeEntityAction` and runs (`StartExtract`, `StartWatch`, `GetRun`, `ListRuns`, `WatchRun`, `CancelRun`); the other rpcs answer UNIMPLEMENTED until they are built. A pass begins on the ledger, records every change, marks the rows of entity errors seen, reconciles the scopes listed in full when asked or reswept (and, on a watch run with `full_pass_interval`, after a full pass), and merges its cursors into the checkpoint. A watch run keeps the connector's `WatchChanges` open, acks every frame once recorded, records each pass under its own id (`<run>-pass-<n>`) and opens the stream again from the checkpoint after UNAVAILABLE or RESOURCE_EXHAUSTED and when a scope it covers is deleted. Runs and their logs are kept in memory or in SQLite (`INTEGRATION_RUN_JDBC_URL`); a run left RUNNING by a stopped process starts again when the next one starts. It records what a connector emits on the ledger: it checks each entity against its kind, sets the fingerprint (and the revision when the source has none), stores write receipts and marks the echo of a write as `self_write`. The current envelope of every row it writes, payload included, is kept in the payload store (`INTEGRATION_PAYLOAD_JDBC_URL`, memory or SQLite), and a new revision or a delete of an access control refreshes the access of the rows it guards (`RefreshAccess`). POST hooks registered on EXTRACT run on every recorded connector change of a run or a custom action (not on self_write or access_only changes, and once per revision and hook version, per content revision when content_keyed); their outputs are recorded with lineage under a guard on the source, the hook's earlier outputs from that entity which the run did not emit again are deleted (found through `ListAssets` `derived_from` and `producer_id`), and the completed run is kept in `Asset.hook_runs`. A failed hook fails the run or the action unless its failure policy is CONTINUE. An action called with a hook's chain token (`x-integration-hook-chain`) is refused with `HOOK_REENTRANT`. Once started, it delivers the recorded rows to the sinks bound in the catalog (`SinkService.Deliver`, one delivery in flight per binding): the rows due for each binding (`UndeliveredFilter`), a derived row only once its sources are no longer due, with the binding's settings and secrets, the last acknowledged accession as `base`, the sources' accessions and, for a binding with `resolve_access`, the guarding access-control entities. Each outcome is recorded (`RecordDelivery`); UNAVAILABLE and RESOURCE_EXHAUSTED pause the binding with backoff, any other status fails the delivery for good. A row whose envelope is not in the payload store is fetched again through the connector and recorded (NOT_FOUND as a delete). The stale access of a connection a `resolve_access` binding delivers is refreshed when a run starts and when the process starts. |
 | `grpc-integration-host` | 9098 | The core process: `CatalogService`, `EntityService`, `LedgerService` and `LedgerWriteService` on one port, with health and reflection. |
 | `grpc-sync-service` | 9097 | Asset ledger plus `ConnectionService`. Memory or SQLite. |
 | `grpc-integration-sinks` | 9099 | The platform's own sinks, one per process (`SINK_ID` = `filesystem`, `s3` or `kafka`; `SINK_GRPC_PORT`), registered with `CatalogService.RegisterSink`. Each delivery is written as an `ai.pipestream.integration.sinks.v1.SinkRecord` (the change, and the guarding access controls for a `resolve_access` binding). The filesystem and S3 sinks keep the latest record of each entity at `{prefix}/{connector}/{connection}/{kind}/{native_id}.pb` (a delete replaces it with the delete) through the output SPI; the Kafka sink sends one record per delivery keyed by the asset id, through an idempotent producer with `acks=all`. Settings and secrets are typed per binding (`FilesystemSinkSettings`, `S3SinkSettings` and `S3SinkSecrets`, `KafkaSinkSettings` and `KafkaSinkSecrets`). Write failures that may pass answer `UNAVAILABLE`, so the core sends them again; the rest fail the delivery for good. |
@@ -143,6 +143,7 @@ INTEGRATION_GRPC_PORT=9098                                  # default 9098
 INTEGRATION_LEDGER_JDBC_URL=jdbc:sqlite:/data/ledger.db     # unset: in memory
 INTEGRATION_CATALOG_JDBC_URL=jdbc:sqlite:/data/catalog.db   # unset: in memory
 INTEGRATION_RUN_JDBC_URL=jdbc:sqlite:/data/runs.db          # unset: in memory
+INTEGRATION_PAYLOAD_JDBC_URL=jdbc:sqlite:/data/payloads.db  # unset: in memory
 INTEGRATION_SECRET_KEY=<32 random bytes, base64>            # required
 ./gradlew :grpc-integration-host:run
 ```
@@ -194,15 +195,22 @@ the same shaded Netty as the gRPC processes. Tool handlers run on virtual
 threads and consume the streaming gRPC RPCs, returning a bounded JSON
 summary.
 
-Core tools (call `ConnectionService` / `SyncTableService` on
-`SYNC_TABLE_TARGET`, default `localhost:9097`):
-
-```
-app_status / app_set_output / app_set_kafka
-connection_create / connection_list / connection_get / connection_update
-connection_set_output / connection_delete
-sync_table_get_asset / sync_table_list_assets
-```
+Core tools call the core process (`grpc-integration-host`) on
+`INTEGRATION_GRPC_TARGET`, default `localhost:9098`: one tool per rpc of
+`CatalogService`, `EntityService` and `LedgerService`, named after the
+service and the rpc (`catalog_create_connection`, `catalog_put_sink_binding`,
+`entity_start_extract`, `entity_watch_run`, `ledger_list_assets`, ...).
+`LedgerWriteService` has no tools. A tool's arguments are the request in
+proto3 JSON and its input schema is generated from the contract, with the
+proto comments as descriptions (the api jar ships its descriptor set with
+source info). It answers the response in proto3 JSON. `Any` fields
+(connection and binding settings and secrets, payloads, custom action
+requests) are read and printed with the types the connectors, hooks and
+sinks registered in the catalog, as `{"@type": "type.googleapis.com/<type>",
+...}`. A server-streaming rpc answers `{"frames": [...], "complete": ...}`,
+reading up to `maxFrames` (default 200) for up to `waitSeconds` (default
+30). A failed call is an error result with the status code, its
+description and its details. `app_status` reports the targets.
 
 Source tools come from `McpToolProvider` jars on the classpath. The
 server dials one plaintext channel per provider, to the provider's target
@@ -214,7 +222,7 @@ classpath.
 
 ```
 MCP_PORT=8090
-SYNC_TABLE_TARGET=localhost:9097
+INTEGRATION_GRPC_TARGET=localhost:9098
 ./gradlew :grpc-mcp:run
 ```
 

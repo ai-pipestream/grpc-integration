@@ -89,11 +89,15 @@ class EntityWriteAndActionTest {
                 .setKind(KindRef.newBuilder().setConnectorId("fake").setKind("page")).build()).getActionsList();
 
         assertThat(actions).extracting(ActionDescriptor::getAction).containsExactly(Action.ACTION_PROBE,
-                Action.ACTION_EXTRACT, Action.ACTION_FETCH, Action.ACTION_WRITE, Action.ACTION_CUSTOM,
-                Action.ACTION_CUSTOM);
+                Action.ACTION_EXTRACT, Action.ACTION_FETCH, Action.ACTION_WRITE, Action.ACTION_WATCH,
+                Action.ACTION_CUSTOM, Action.ACTION_CUSTOM);
         assertThat(actions.get(1).getRpc()).isEqualTo("ai.pipestream.integration.v1.EntityService.StartExtract");
         assertThat(actions.get(1).getOptionsType()).isEqualTo("google.protobuf.Duration");
         assertThat(actions.get(1).getScope()).isEqualTo(ActionScope.ACTION_SCOPE_CONNECTION);
+        assertThat(actions.get(4).getRpc()).isEqualTo("ai.pipestream.integration.v1.EntityService.StartWatch");
+        assertThat(actions.get(4).getScope()).isEqualTo(ActionScope.ACTION_SCOPE_CONNECTION);
+        actions = new ArrayList<>(actions);
+        actions.remove(4);
         actions = actions.subList(1, actions.size());
         ActionDescriptor write = actions.get(2);
         assertThat(write.getRpc()).isEqualTo("ai.pipestream.integration.v1.EntityService.WriteEntity");
@@ -245,11 +249,11 @@ class EntityWriteAndActionTest {
     @Test
     void aRecordedEchoOfAWriteIsASelfWrite() {
         core.stub.writeEntity(WriteEntityRequest.newBuilder().setRef(ref("page", "P1")).setPatch(patch(4)).build());
-        EntityRecorder recorder = new EntityRecorder(core.catalog, core.ledgerWrite);
+        EntityRecorder recorder = new EntityRecorder(core.catalog, core.ledgerWrite, core.payloads);
 
         Change echo = recorder.record(new EntityRecorder.Source(core.catalog.listConnectors().getConnectors(0),
                 CoreFixture.CONNECTION, "run-2", Any.getDefaultInstance()),
-                WritingConnector.upsert("e1", page("P1", "w4", 4))).getFirst();
+                WritingConnector.upsert("e1", page("P1", "w4", 4))).getFirst().change();
 
         assertThat(echo.getSelfWrite()).isTrue();
         assertThat(row("page", "P1").getRevisionId()).isEqualTo("w4");
