@@ -83,6 +83,16 @@ the functions `okf.segment(string)` (a safe path segment),
 the files, so a connector build can check its rules the same way the sink
 does.
 
+## protomolt
+
+`grpc-okf` runs CEL through protomolt's `protomolt-mapper-cel`
+(`ai.pipestream:protomolt-mapper-cel`, version `protomolt` in
+`gradle/libs.versions.toml`). Gradle looks for it in the local Maven
+repository first, so `./gradlew publishToMavenLocal` in a protomolt
+checkout is what a local build uses, and then in Maven Central's public
+snapshot repository (`https://central.sonatype.com/repository/maven-snapshots/`),
+so anyone can build this without credentials.
+
 ## Using it from a connector repo
 
 Connector repos declare `ai.pipestream.integration:<module>:0.1.0-SNAPSHOT`
