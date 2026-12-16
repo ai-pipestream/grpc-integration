@@ -1,0 +1,29 @@
+# Forgejo copy of the build job in .github/workflows/ci.yml. Forgejo reads
+# only .forgejo/workflows when that folder exists, so pull requests were built
+# only on GitHub-hosted runners, which resolve straight from Maven Central. On
+# the Forgejo runners the runner image's Gradle policy sends the build through
+# the Maven cache (maven.rokkon.com).
+#
+# Pushes to main already run the full build in publish-snapshot.yml.
+# published-consumers stays on GitHub only: the runner policy puts the Forgejo
+# registry first for ai.pipestream.*, so the consumers could resolve the core
+# from the registry instead of the freshly published verification repository.
+# buf stays on GitHub only: its setup action looks up buf releases on
+# github.com with the workflow token.
+name: ci
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: gradle
+      - run: ./gradlew --no-daemon build
