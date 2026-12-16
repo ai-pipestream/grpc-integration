@@ -269,7 +269,7 @@ final class Runs implements AutoCloseable {
     private void refuseOverlap(String connectionId, List<EntityRef> scopes) {
         for (ActiveRun running : active.values()) {
             Run run = running.snapshot();
-            if (run.getConnectionId().equals(connectionId) && overlaps(scopes(run), scopes)) {
+            if (!running.ended && run.getConnectionId().equals(connectionId) && overlaps(scopes(run), scopes)) {
                 throw EntityErrors.reasoned(Status.Code.FAILED_PRECONDITION, RUN_ACTIVE, "run " + run.getRunId()
                         + " is running over that scope", Map.of("run_id", run.getRunId()));
             }
@@ -370,8 +370,9 @@ final class Runs implements AutoCloseable {
         return steps.stored(request.getConnectionId(), request.getScopeList());
     }
 
-    /** Ends a run: logs its terminal frame, then sets and stores its terminal state. */
+    /** Ends a run: releases its scope, logs its terminal frame, then sets and stores its terminal state. */
     private void finish(ActiveRun run, RunState state, com.google.rpc.Status error) {
+        run.ended = true;
         Run.Builder ended = run.snapshot().toBuilder().setState(state).setFinishedAt(now());
         if (error != null) {
             ended.setError(error);
