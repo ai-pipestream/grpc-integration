@@ -12,6 +12,8 @@ dependencies {
     implementation(project(":grpc-output-spi"))
     implementation(project(":grpc-output-filesystem"))
     implementation(project(":grpc-output-s3"))
+    implementation(project(":grpc-okf"))
+    implementation(libs.sqlite.jdbc)
     implementation(project(":grpc-server-support"))
     implementation(libs.awssdk.s3)
     implementation(libs.kafka.clients)

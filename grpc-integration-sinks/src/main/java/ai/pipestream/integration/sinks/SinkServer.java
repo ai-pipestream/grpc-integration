@@ -8,6 +8,16 @@ import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.protobuf.services.HealthStatusManager;
 import io.grpc.protobuf.services.ProtoReflectionServiceV1;
 import java.io.IOException;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -15,14 +25,22 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Serves one sink, chosen by {@value #ENV_SINK_ID} ({@code filesystem},
- * {@code s3} or {@code kafka}), on {@value #ENV_GRPC_PORT} (default
- * {@value #DEFAULT_GRPC_PORT}). The core reaches it once it is registered
- * with {@code CatalogService.RegisterSink}.
+ * {@code s3}, {@code kafka} or {@code okf}), on {@value #ENV_GRPC_PORT}
+ * (default {@value #DEFAULT_GRPC_PORT}). The OKF sink keeps its changes in
+ * the SQLite database {@value #ENV_STATE_JDBC_URL} names, or in memory when
+ * it is unset, and finds the connectors' {@code OkfEntityMapper}s on its
+ * classpath and in the jars of {@value #ENV_PLUGIN_DIR}. The core reaches
+ * the sink once it is registered with
+ * {@code CatalogService.RegisterSink}.
  */
 public final class SinkServer implements AutoCloseable {
 
     /** The sink this process serves. */
     public static final String ENV_SINK_ID = "SINK_ID";
+    /** The OKF sink's {@code jdbc:sqlite:} URL; unset = in memory. */
+    public static final String ENV_STATE_JDBC_URL = "SINK_STATE_JDBC_URL";
+    /** A directory of jars the OKF sink loads connector mappers from; unset = the classpath only. */
+    public static final String ENV_PLUGIN_DIR = "SINK_PLUGIN_DIR";
     /** The gRPC listen port. */
     public static final String ENV_GRPC_PORT = "SINK_GRPC_PORT";
     /** The port when {@value #ENV_GRPC_PORT} is unset. */
@@ -49,7 +67,7 @@ public final class SinkServer implements AutoCloseable {
      * @throws IllegalArgumentException when a variable holds a value the process cannot use
      */
     public static SinkServer start(Map<String, String> env) throws IOException {
-        DeliverySink sink = sink(env.getOrDefault(ENV_SINK_ID, "").strip());
+        DeliverySink sink = sink(env.getOrDefault(ENV_SINK_ID, "").strip(), env);
         ExecutorService calls = Executors.newVirtualThreadPerTaskExecutor();
         HealthStatusManager health = new HealthStatusManager();
         Server server = NettyServerBuilder.forPort(port(env.get(ENV_GRPC_PORT))).executor(calls)
@@ -68,14 +86,44 @@ public final class SinkServer implements AutoCloseable {
         return new SinkServer(sink, server, calls);
     }
 
-    private static DeliverySink sink(String sinkId) {
+    private static DeliverySink sink(String sinkId, Map<String, String> env) {
         return switch (sinkId) {
             case FilesystemTargets.SINK_ID -> new OutputSink(new FilesystemTargets());
             case S3Targets.SINK_ID -> new OutputSink(new S3Targets());
             case KafkaSink.SINK_ID -> new KafkaSink();
-            default -> throw new IllegalArgumentException(ENV_SINK_ID + " must be filesystem, s3 or kafka, not \""
+            case OkfSink.SINK_ID -> OkfSink.start(okfChanges(env.getOrDefault(ENV_STATE_JDBC_URL, "").strip()),
+                    plugins(env.getOrDefault(ENV_PLUGIN_DIR, "").strip()));
+            default -> throw new IllegalArgumentException(ENV_SINK_ID + " must be filesystem, s3, kafka or okf, not \""
                     + sinkId + "\"");
         };
+    }
+
+    private static ClassLoader plugins(String directory) {
+        ClassLoader own = SinkServer.class.getClassLoader();
+        if (directory.isEmpty()) {
+            return own;
+        }
+        List<URL> jars = new ArrayList<>();
+        try (DirectoryStream<Path> found = Files.newDirectoryStream(Path.of(directory), "*.jar")) {
+            for (Path jar : found) {
+                jars.add(jar.toUri().toURL());
+            }
+        } catch (IOException | InvalidPathException e) {
+            throw new IllegalArgumentException(ENV_PLUGIN_DIR + " cannot be read: " + e.getMessage(), e);
+        }
+        jars.sort(Comparator.comparing(URL::toString));
+        return new URLClassLoader("sink-plugins", jars.toArray(URL[]::new), own);
+    }
+
+    private static OkfChanges okfChanges(String jdbcUrl) {
+        if (jdbcUrl.isEmpty()) {
+            return new MemoryOkfChanges();
+        }
+        try {
+            return SqliteOkfChanges.open(jdbcUrl);
+        } catch (SQLException e) {
+            throw new IllegalArgumentException(ENV_STATE_JDBC_URL + " cannot be opened: " + e.getMessage(), e);
+        }
     }
 
     private static int port(String value) {
