@@ -2,10 +2,11 @@ plugins {
     application
 }
 
-description = "The core process: CatalogService, LedgerService and LedgerWriteService on one port"
+description = "The core process: CatalogService, EntityService, LedgerService and LedgerWriteService on one port"
 
 dependencies {
     implementation(project(":grpc-integration-catalog"))
+    implementation(project(":grpc-integration-entity"))
     implementation(project(":grpc-integration-ledger"))
     implementation(project(":grpc-server-support"))
     implementation(libs.grpc.netty.shaded)
