@@ -171,10 +171,17 @@ final class Runs implements AutoCloseable {
         return all;
     }
 
+    /** The run as it stands; an active run's state and last sequence are read together under its lock. */
     private Run withActive(Run stored) {
         ActiveRun running = active.get(stored.getRunId());
-        return running == null ? stored
-                : running.snapshot().toBuilder().setLastSequence(stored.getLastSequence()).build();
+        if (running == null) {
+            return stored;
+        }
+        synchronized (running) {
+            long lastSequence = store.get(stored.getRunId()).map(Run::getLastSequence)
+                    .orElse(stored.getLastSequence());
+            return running.snapshot().toBuilder().setLastSequence(lastSequence).build();
+        }
     }
 
     /**
@@ -370,7 +377,10 @@ final class Runs implements AutoCloseable {
         return steps.stored(request.getConnectionId(), request.getScopeList());
     }
 
-    /** Ends a run: releases its scope, logs its terminal frame, then sets and stores its terminal state. */
+    /**
+     * Ends a run: releases its scope, logs its terminal frame and sets its
+     * terminal state together under the run's lock, then stores it.
+     */
     private void finish(ActiveRun run, RunState state, com.google.rpc.Status error) {
         run.ended = true;
         Run.Builder ended = run.snapshot().toBuilder().setState(state).setFinishedAt(now());
@@ -379,13 +389,15 @@ final class Runs implements AutoCloseable {
         }
         Run done = ended.build();
         boolean watch = done.getKind() == RunKind.RUN_KIND_WATCH;
-        log.append(done.getRunId(), WatchRunResponse.newBuilder().setCompleted(ExtractCompleted.newBuilder()
-                .setRunId(done.getRunId()).addAllCursors(done.getCursorsList())
-                .setCheckpointStored(watch ? done.getPasses() > 0 : done.getCheckpointStored())
-                .putAllEntityCounts(done.getEntityCountsMap()).setErrors(done.getErrors())
-                .setReconciled(done.getReconciled()).setState(state)
-                .setPasses(watch ? done.getPasses() : state == RunState.RUN_STATE_COMPLETED ? 1 : 0)));
-        run.update(builder -> builder.clear().mergeFrom(done));
+        synchronized (run) {
+            log.append(done.getRunId(), WatchRunResponse.newBuilder().setCompleted(ExtractCompleted.newBuilder()
+                    .setRunId(done.getRunId()).addAllCursors(done.getCursorsList())
+                    .setCheckpointStored(watch ? done.getPasses() > 0 : done.getCheckpointStored())
+                    .putAllEntityCounts(done.getEntityCountsMap()).setErrors(done.getErrors())
+                    .setReconciled(done.getReconciled()).setState(state)
+                    .setPasses(watch ? done.getPasses() : state == RunState.RUN_STATE_COMPLETED ? 1 : 0)));
+            run.update(builder -> builder.clear().mergeFrom(done));
+        }
         store.put(done);
         active.remove(done.getRunId());
     }
