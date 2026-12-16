@@ -39,7 +39,7 @@ run_gradle() {
   shift
   "$checkout/gradlew" -p "$checkout" --no-daemon --max-workers=2 \
     '-Dorg.gradle.jvmargs=-Xmx1g -XX:ActiveProcessorCount=2' \
-    -Dorg.gradle.internal.repository.max.tentatives=6 \
+    -Dorg.gradle.internal.repository.max.tentatives=8 \
     -Dorg.gradle.internal.repository.initial.backoff=2000 "$@"
 }
 run_gradle "$core" -I "$scratch/publish.gradle" publishAllPublicationsToVerificationRepository
