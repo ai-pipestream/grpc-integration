@@ -13,6 +13,7 @@ import ai.pipestream.integration.v1.ScopeCursor;
 import ai.pipestream.integration.v1.SinkDelivery;
 import ai.pipestream.integration.v1.SourceGuard;
 import ai.pipestream.integration.v1.UndeliveredFilter;
+import ai.pipestream.integration.v1.WriteReceipt;
 import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.Timestamp;
 import io.grpc.StatusRuntimeException;
@@ -332,7 +333,7 @@ public final class Ledger implements AutoCloseable {
             List<Deleted> marked = new ArrayList<>();
             for (Asset candidate : store.unseen(connectionId, wanted, scope, beginPosition)) {
                 Asset row = store.row(candidate.getAssetId());
-                if (row.getStatus() != AssetStatus.ASSET_STATUS_DELETED
+                if (row.getStatus() != AssetStatus.ASSET_STATUS_DELETED && !receiptOnly(row)
                         && row.getSeenPosition() < beginPosition) {
                     cascade(row, false, runId, "", observedAt, now, marked);
                 }
@@ -440,6 +441,30 @@ public final class Ledger implements AutoCloseable {
         });
     }
 
+    /** Stores the receipt of an accepted write on its entity's row, making a row that holds it alone when there is none. */
+    Asset recordWriteReceipt(WriteReceipt receipt, String bindingId) {
+        if (!receipt.hasEntity()) {
+            throw LedgerErrors.invalid("receipt.entity is required");
+        }
+        String id = AssetIds.of(receipt.getEntity());
+        if (receipt.getRevisionId().isEmpty()) {
+            throw LedgerErrors.invalid("receipt.revision_id is required");
+        }
+        return write(() -> {
+            Asset row = store.row(id);
+            Asset.Builder next = row != null ? row.toBuilder()
+                    : Asset.newBuilder().setAssetId(id).setRef(receipt.getEntity());
+            Asset stored = next.setLastWrite(receipt).setLastWriteBindingId(bindingId).build();
+            store.put(stored);
+            return stored;
+        });
+    }
+
+    /** True for a row that holds a write receipt and has never held a revision. */
+    private static boolean receiptOnly(Asset row) {
+        return row.getRevisionId().isEmpty() && row.getStatus() != AssetStatus.ASSET_STATUS_DELETED;
+    }
+
     /** Records a completed hook run when the row still is where the run started. */
     HookRecorded recordHookRun(EntityRef ref, HookRun run, long deletedPosition) {
         String id = AssetIds.of(ref);
@@ -486,7 +511,7 @@ public final class Ledger implements AutoCloseable {
                 List<Asset> batch = store.after(after, request, limit + 1);
                 for (Asset row : batch) {
                     after = row.getAssetId();
-                    if (!matches(row, request, kinds, accessControl)) {
+                    if (receiptOnly(row) || !matches(row, request, kinds, accessControl)) {
                         continue;
                     }
                     if (page.size() == limit) {
@@ -589,6 +614,9 @@ public final class Ledger implements AutoCloseable {
                 .clearDeletedPosition()
                 .clearDeliveries()
                 .clearHookRuns()
+                .clearLastWrite()
+                .clearLastWriteBindingId()
+                .clearSelfWrite()
                 .build();
     }
 
@@ -667,8 +695,9 @@ public final class Ledger implements AutoCloseable {
         if (!incoming.hasObservedAt() && row.hasObservedAt()) {
             next.setObservedAt(row.getObservedAt());
         }
-        if (!incoming.hasLastWrite() && row.hasLastWrite()) {
-            next.setLastWrite(row.getLastWrite()).setLastWriteBindingId(row.getLastWriteBindingId());
+        if (row.hasLastWrite()) {
+            next.setLastWrite(row.getLastWrite()).setLastWriteBindingId(row.getLastWriteBindingId())
+                    .setSelfWrite(row.getLastWrite().getRevisionId().equals(incoming.getRevisionId()));
         }
         if (!incoming.hasSourceOfRecord() && row.hasSourceOfRecord()) {
             next.setSourceOfRecord(row.getSourceOfRecord().toBuilder().setMarkerMissing(true));
