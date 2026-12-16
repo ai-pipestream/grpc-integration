@@ -1,7 +1,7 @@
 [versions]
 grpc = "1.86.0"
 protobuf = "4.36.2"
-protomolt = "0.0.0-local"
+protomolt = "0.1.0-SNAPSHOT"
 jackson = "2.23.0"
 log4j = "2.26.1"
 junit = "5.14.5"
