@@ -1,0 +1,15 @@
+plugins {
+    `java-library`
+}
+
+description = "The contract's EntityService: the per-entity facade over the catalog, the hooks and the connectors"
+
+dependencies {
+    api(project(":grpc-integration-api"))
+    api(project(":grpc-integration-catalog"))
+
+    testImplementation(libs.grpc.inprocess)
+    testImplementation(libs.junit.jupiter)
+    testImplementation(libs.assertj)
+    testRuntimeOnly(libs.junit.launcher)
+}

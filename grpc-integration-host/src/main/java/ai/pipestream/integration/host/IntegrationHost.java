@@ -4,6 +4,8 @@ import ai.pipestream.integration.catalog.AesGcmSeal;
 import ai.pipestream.integration.catalog.Catalog;
 import ai.pipestream.integration.catalog.CatalogGrpcService;
 import ai.pipestream.integration.catalog.LedgerPositions;
+import ai.pipestream.integration.entity.EntityGrpcService;
+import ai.pipestream.integration.entity.HookChain;
 import ai.pipestream.integration.ledger.Ledger;
 import ai.pipestream.integration.ledger.LedgerGrpcService;
 import ai.pipestream.integration.ledger.LedgerWriteGrpcService;
@@ -27,9 +29,10 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * One running core process: the ledger and the catalog, served as
- * {@code CatalogService}, {@code LedgerService} and {@code LedgerWriteService}
- * on one port with health and reflection. The catalog reaches the ledger
- * through {@code LedgerWriteService} on an in-process channel.
+ * {@code CatalogService}, {@code EntityService}, {@code LedgerService} and
+ * {@code LedgerWriteService} on one port with health and reflection. The
+ * catalog reaches the ledger through {@code LedgerWriteService} on an
+ * in-process channel.
  */
 public final class IntegrationHost implements AutoCloseable {
 
@@ -72,12 +75,15 @@ public final class IntegrationHost implements AutoCloseable {
             }
             Catalog built = catalog.build();
             opened.push(built);
+            EntityGrpcService entities = new EntityGrpcService(built);
+            opened.push(entities);
             ExecutorService calls = Executors.newVirtualThreadPerTaskExecutor();
             opened.push(calls::shutdownNow);
             HealthStatusManager health = new HealthStatusManager();
             FlowControlInterceptor flow = new FlowControlInterceptor();
             Server server = NettyServerBuilder.forPort(settings.port()).executor(calls)
                     .addService(ServerInterceptors.intercept(new CatalogGrpcService(built), flow))
+                    .addService(ServerInterceptors.intercept(entities, flow, new HookChain()))
                     .addService(ServerInterceptors.intercept(new LedgerGrpcService(ledger), flow))
                     .addService(ServerInterceptors.intercept(new LedgerWriteGrpcService(ledger), flow))
                     .addService(health.getHealthService())

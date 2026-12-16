@@ -30,7 +30,8 @@ Group `ai.pipestream.integration`, version `0.1.0-SNAPSHOT`.
 | `grpc-integration-api` | | Connector platform proto contract (`ai.pipestream.integration.v1`): entity envelope, connector, hook, sink, ledger, catalog and the per-entity facade. The ledger part is served by `grpc-integration-ledger` and the catalog part by `grpc-integration-catalog`; the rest is contract only. |
 | `grpc-integration-ledger` | | The contract's two ledger services (`LedgerService`, `LedgerWriteService`) as a library that `grpc-integration-host` serves. The ledger is kept in memory or in SQLite (`Ledger.open("jdbc:sqlite:<file>")`); in SQLite it survives a restart. |
 | `grpc-integration-catalog` | | The contract's `CatalogService` as a library that `grpc-integration-host` serves: connector, hook and sink registrations read from `Describe`, sink bindings, transforms, connections and the retained schema fingerprints, kept in memory or in SQLite (`Catalog.builder().jdbc("jdbc:sqlite:<file>")`). Secrets are stored sealed (`AesGcmSeal`, AES-256-GCM under a key the host supplies). `PutTransform` needs a `TransformCompiler`, and none is in this repository yet. |
-| `grpc-integration-host` | 9098 | The core process: `CatalogService`, `LedgerService` and `LedgerWriteService` on one port, with health and reflection. |
+| `grpc-integration-entity` | | The contract's `EntityService` as a library: it resolves a saved connection from the catalog (secrets included, for the connector alone), runs the PRE hooks registered around the action and calls the connector. Serves `ListActions`, `ProbeConnection`, `DiscoverEntities` and `FetchEntity`; the other rpcs answer UNIMPLEMENTED until they are built. An action called with a hook's chain token (`x-integration-hook-chain`) is refused with `HOOK_REENTRANT`. |
+| `grpc-integration-host` | 9098 | The core process: `CatalogService`, `EntityService`, `LedgerService` and `LedgerWriteService` on one port, with health and reflection. |
 | `grpc-sync-service` | 9097 | Asset ledger plus `ConnectionService`. Memory or SQLite. |
 | `grpc-okf` | | Writer for Open Knowledge Format v0.2 bundles and a sibling WARC 1.1 archive. Sources plug in through `OkfCatalogSource`. Test fixtures carry a WARC parser. |
 | `grpc-output-spi` | | Output seam. Pick a store (filesystem, S3) and formats (OKF, protobuf, JSON, plus source formats). |
@@ -132,8 +133,8 @@ Kafka Connect publishes; JSON is a file export, not the gRPC wire.
 
 ## Core process
 
-`grpc-integration-host` serves the catalog and the ledger of
-`ai.pipestream.integration.v1` on one port. The catalog reaches the
+`grpc-integration-host` serves the catalog, the entity facade and the
+ledger of `ai.pipestream.integration.v1` on one port. The catalog reaches the
 ledger through `LedgerWriteService` inside the process.
 
 ```

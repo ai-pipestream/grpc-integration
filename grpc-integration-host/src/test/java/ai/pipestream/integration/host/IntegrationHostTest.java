@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import ai.pipestream.integration.v1.CatalogServiceGrpc;
 import ai.pipestream.integration.v1.Connection;
+import ai.pipestream.integration.v1.ConnectionStatus;
 import ai.pipestream.integration.v1.ConnectorDescriptor;
 import ai.pipestream.integration.v1.ConnectorServiceGrpc;
 import ai.pipestream.integration.v1.CreateConnectionRequest;
@@ -12,11 +13,15 @@ import ai.pipestream.integration.v1.DescribeRequest;
 import ai.pipestream.integration.v1.DescribeResponse;
 import ai.pipestream.integration.v1.DescribeSinkRequest;
 import ai.pipestream.integration.v1.DescribeSinkResponse;
+import ai.pipestream.integration.v1.EntityServiceGrpc;
 import ai.pipestream.integration.v1.GetConnectionRequest;
 import ai.pipestream.integration.v1.LedgerServiceGrpc;
 import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.ListConnectorsRequest;
+import ai.pipestream.integration.v1.ProbeConnectionRequest;
+import ai.pipestream.integration.v1.ProbeRequest;
+import ai.pipestream.integration.v1.ProbeResponse;
 import ai.pipestream.integration.v1.PutSinkBindingRequest;
 import ai.pipestream.integration.v1.RegisterConnectorRequest;
 import ai.pipestream.integration.v1.RegisterSinkRequest;
@@ -42,13 +47,14 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-/** The core process serves the catalog and the ledger on one port, and its stores survive a restart. */
+/** The core process serves the catalog, the entity facade and the ledger on one port; its stores survive a restart. */
 class IntegrationHostTest {
 
     private static final FileDescriptorSet TYPES = FileDescriptorSet.newBuilder()
@@ -59,6 +65,7 @@ class IntegrationHostTest {
     Path dir;
 
     private final List<AutoCloseable> open = new ArrayList<>();
+    private final List<ProbeRequest> probed = new CopyOnWriteArrayList<>();
     private final String key = randomKey();
     private Server source;
     private String endpoint;
@@ -74,6 +81,13 @@ class IntegrationHostTest {
                                 .setConnectorId("fake").setDisplayName("Fake").setVersion("1")
                                 .setSettingsType("google.protobuf.Duration")
                                 .setSecretsType("google.protobuf.Timestamp").setTypes(TYPES)).build());
+                        observer.onCompleted();
+                    }
+
+                    @Override
+                    public void probe(ProbeRequest request, StreamObserver<ProbeResponse> observer) {
+                        probed.add(request);
+                        observer.onNext(ProbeResponse.newBuilder().setOk(true).setIdentity("fake-bot").build());
                         observer.onCompleted();
                     }
                 })
@@ -140,6 +154,21 @@ class IntegrationHostTest {
         assertThat(stored.getStoredSecretsList()).isNotEmpty();
         assertThat(LedgerServiceGrpc.newBlockingStub(channel).listAssets(ListAssetsRequest.newBuilder()
                 .setConnectionId("conn-1").build()).getAssetsList()).isEmpty();
+    }
+
+    @Test
+    void entityServiceProbesASavedConnectionWithTheSecretsTheCatalogHolds() throws Exception {
+        ManagedChannel channel = channel(host("", ""));
+        registerAndConnect(channel);
+
+        assertThat(EntityServiceGrpc.newBlockingStub(channel).probeConnection(ProbeConnectionRequest.newBuilder()
+                .setConnectionId("conn-1").build()).getResult().getIdentity()).isEqualTo("fake-bot");
+
+        assertThat(probed).singleElement().satisfies(request -> assertThat(request.getConnection().getSecrets()
+                .unpack(Timestamp.class).getSeconds()).isEqualTo(42));
+        assertThat(CatalogServiceGrpc.newBlockingStub(channel).getConnection(GetConnectionRequest.newBuilder()
+                .setConnectionId("conn-1").build()).getConnection().getStatus())
+                .isEqualTo(ConnectionStatus.CONNECTION_STATUS_READY);
     }
 
     @Test
