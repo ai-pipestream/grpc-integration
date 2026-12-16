@@ -7,5 +7,10 @@
  * per-URI archive. They are siblings, not nested. See
  * https://github.com/GoogleCloudPlatform/knowledge-catalog/blob/main/okf/SPEC.md
  * and ISO 28500 / WARC 1.1.
+ *
+ * <p>{@link ai.pipestream.okf.OkfRules} maps connector entities to
+ * {@code ai.pipestream.okf.v1.OkfEntry} values with CEL rules read by
+ * {@link ai.pipestream.okf.OkfRuleFiles}; {@link ai.pipestream.okf.OkfEntries}
+ * turns an entry into the {@link ai.pipestream.okf.CatalogEntry} the writer saves.
  */
 package ai.pipestream.okf;

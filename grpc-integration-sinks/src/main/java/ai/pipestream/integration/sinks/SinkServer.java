@@ -1,5 +1,7 @@
 package ai.pipestream.integration.sinks;
 
+import ai.pipestream.okf.OkfRuleFiles;
+import ai.pipestream.okf.OkfRules;
 import ai.pipestream.server.FlowControlInterceptor;
 import io.grpc.Server;
 import io.grpc.ServerInterceptors;
@@ -8,15 +10,9 @@ import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.protobuf.services.HealthStatusManager;
 import io.grpc.protobuf.services.ProtoReflectionServiceV1;
 import java.io.IOException;
-import java.net.URL;
-import java.net.URLClassLoader;
-import java.nio.file.DirectoryStream;
-import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.sql.SQLException;
-import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -26,10 +22,10 @@ import java.util.concurrent.TimeUnit;
 /**
  * Serves one sink, chosen by {@value #ENV_SINK_ID} ({@code filesystem},
  * {@code s3}, {@code kafka} or {@code okf}), on {@value #ENV_GRPC_PORT}
- * (default {@value #DEFAULT_GRPC_PORT}). The OKF sink keeps its changes in
+ * (default {@value #DEFAULT_GRPC_PORT}). The OKF sink keeps its entries in
  * the SQLite database {@value #ENV_STATE_JDBC_URL} names, or in memory when
- * it is unset, and finds the connectors' {@code OkfEntityMapper}s on its
- * classpath and in the jars of {@value #ENV_PLUGIN_DIR}. The core reaches
+ * it is unset, and maps entities with the connectors' OKF rule files in
+ * {@value #ENV_PLUGIN_DIR}. The core reaches
  * the sink once it is registered with
  * {@code CatalogService.RegisterSink}.
  */
@@ -39,7 +35,7 @@ public final class SinkServer implements AutoCloseable {
     public static final String ENV_SINK_ID = "SINK_ID";
     /** The OKF sink's {@code jdbc:sqlite:} URL; unset = in memory. */
     public static final String ENV_STATE_JDBC_URL = "SINK_STATE_JDBC_URL";
-    /** A directory of jars the OKF sink loads connector mappers from; unset = the classpath only. */
+    /** The directory of connector OKF rule files the OKF sink requires. */
     public static final String ENV_PLUGIN_DIR = "SINK_PLUGIN_DIR";
     /** The gRPC listen port. */
     public static final String ENV_GRPC_PORT = "SINK_GRPC_PORT";
@@ -91,36 +87,37 @@ public final class SinkServer implements AutoCloseable {
             case FilesystemTargets.SINK_ID -> new OutputSink(new FilesystemTargets());
             case S3Targets.SINK_ID -> new OutputSink(new S3Targets());
             case KafkaSink.SINK_ID -> new KafkaSink();
-            case OkfSink.SINK_ID -> OkfSink.start(okfChanges(env.getOrDefault(ENV_STATE_JDBC_URL, "").strip()),
-                    plugins(env.getOrDefault(ENV_PLUGIN_DIR, "").strip()));
+            case OkfSink.SINK_ID -> {
+                List<OkfRules> rules = okfRules(env.getOrDefault(ENV_PLUGIN_DIR, "").strip());
+                yield OkfSink.start(okfEntries(env.getOrDefault(ENV_STATE_JDBC_URL, "").strip()), rules);
+            }
             default -> throw new IllegalArgumentException(ENV_SINK_ID + " must be filesystem, s3, kafka or okf, not \""
                     + sinkId + "\"");
         };
     }
 
-    private static ClassLoader plugins(String directory) {
-        ClassLoader own = SinkServer.class.getClassLoader();
+    private static List<OkfRules> okfRules(String directory) {
         if (directory.isEmpty()) {
-            return own;
+            throw new IllegalArgumentException(ENV_PLUGIN_DIR + " is required for the okf sink");
         }
-        List<URL> jars = new ArrayList<>();
-        try (DirectoryStream<Path> found = Files.newDirectoryStream(Path.of(directory), "*.jar")) {
-            for (Path jar : found) {
-                jars.add(jar.toUri().toURL());
-            }
+        List<OkfRules> rules;
+        try {
+            rules = OkfRuleFiles.load(Path.of(directory));
         } catch (IOException | InvalidPathException e) {
             throw new IllegalArgumentException(ENV_PLUGIN_DIR + " cannot be read: " + e.getMessage(), e);
         }
-        jars.sort(Comparator.comparing(URL::toString));
-        return new URLClassLoader("sink-plugins", jars.toArray(URL[]::new), own);
+        if (rules.isEmpty()) {
+            throw new IllegalArgumentException(ENV_PLUGIN_DIR + " holds no *" + OkfRuleFiles.MAPPING_SUFFIX + " file");
+        }
+        return rules;
     }
 
-    private static OkfChanges okfChanges(String jdbcUrl) {
+    private static OkfEntryStore okfEntries(String jdbcUrl) {
         if (jdbcUrl.isEmpty()) {
-            return new MemoryOkfChanges();
+            return new MemoryOkfEntryStore();
         }
         try {
-            return SqliteOkfChanges.open(jdbcUrl);
+            return SqliteOkfEntryStore.open(jdbcUrl);
         } catch (SQLException e) {
             throw new IllegalArgumentException(ENV_STATE_JDBC_URL + " cannot be opened: " + e.getMessage(), e);
         }

@@ -2,6 +2,7 @@ package ai.pipestream.okf;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -223,7 +224,7 @@ public final class OkfConcept {
         this.computation = builder.computation;
         this.executor = builder.executor;
         this.attester = builder.attester;
-        this.extra = Map.copyOf(builder.extra);
+        this.extra = Collections.unmodifiableMap(new LinkedHashMap<>(builder.extra));
         this.body = builder.body == null ? "" : builder.body;
     }
 

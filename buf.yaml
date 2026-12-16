@@ -5,6 +5,7 @@ modules:
   - path: grpc-sync-api/src/main/proto
   - path: grpc-integration-api/src/main/proto
   - path: grpc-integration-sinks/src/main/proto
+  - path: grpc-okf/src/main/proto
 # google/rpc/status.proto for grpc-integration-api.
 deps:
   - buf.build/googleapis/googleapis

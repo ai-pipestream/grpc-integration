@@ -11,7 +11,7 @@ import ai.pipestream.integration.v1.DeliverResponse;
 import ai.pipestream.integration.v1.DescribeSinkRequest;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.SinkServiceGrpc;
-import ai.pipestream.okf.OkfEntityMapper;
+import ai.pipestream.okf.OkfRuleException;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
@@ -22,8 +22,6 @@ import java.nio.file.Path;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.jar.JarEntry;
-import java.util.jar.JarOutputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -37,7 +35,7 @@ class SinkServerTest {
     void eachSinkIdServesThatSink() throws Exception {
         for (String sinkId : new String[] {"filesystem", "s3", "kafka", "okf"}) {
             try (SinkServer server = SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, sinkId,
-                    SinkServer.ENV_GRPC_PORT, "0"))) {
+                    SinkServer.ENV_GRPC_PORT, "0", SinkServer.ENV_PLUGIN_DIR, plugins().toString()))) {
                 ManagedChannel channel = NettyChannelBuilder.forAddress("localhost", server.port()).usePlaintext()
                         .build();
                 try {
@@ -51,21 +49,41 @@ class SinkServerTest {
         }
     }
 
-    @Test
-    void theOkfSinkLoadsMappersFromThePluginDirectory(@TempDir Path plugins) throws Exception {
-        try (JarOutputStream jar = new JarOutputStream(Files.newOutputStream(plugins.resolve("plugin.jar")))) {
-            jar.putNextEntry(new JarEntry("META-INF/services/" + OkfEntityMapper.class.getName()));
-            jar.write(PluginMapper.class.getName().getBytes(StandardCharsets.UTF_8));
-            jar.closeEntry();
-        }
-
-        assertThat(deliverPluginEntity(Map.of(SinkServer.ENV_SINK_ID, "okf", SinkServer.ENV_GRPC_PORT, "0",
-                SinkServer.ENV_PLUGIN_DIR, plugins.toString())).hasAck()).isTrue();
-        assertThat(deliverPluginEntity(Map.of(SinkServer.ENV_SINK_ID, "okf", SinkServer.ENV_GRPC_PORT, "0"))
-                .getError().getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION.value());
+    private Path plugins() throws Exception {
+        Path plugins = Files.createDirectories(root.resolve("plugins"));
+        OkfTestRules.write(plugins);
+        return plugins;
     }
 
-    private DeliverResponse deliverPluginEntity(Map<String, String> env) throws Exception {
+    @Test
+    void theOkfSinkMapsWithTheRulesOfThePluginDirectory() throws Exception {
+        Map<String, String> env = Map.of(SinkServer.ENV_SINK_ID, "okf", SinkServer.ENV_GRPC_PORT, "0",
+                SinkServer.ENV_PLUGIN_DIR, plugins().toString());
+
+        assertThat(deliver(env, "fake").hasAck()).isTrue();
+        assertThat(deliver(env, "other").getError().getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION.value());
+    }
+
+    @Test
+    void theOkfSinkNeedsRuleFilesThatCompile(@TempDir Path empty) throws Exception {
+        assertThatThrownBy(() -> SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, "okf")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("SINK_PLUGIN_DIR is required");
+        assertThatThrownBy(() -> SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, "okf",
+                SinkServer.ENV_PLUGIN_DIR, empty.toString())))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("no *.okf.txtpb file");
+        Path plugins = plugins();
+        Files.writeString(plugins.resolve("fake.okf.txtpb"), OkfTestRules.FAKE.replace("entity.ref.kind",
+                "entity.ref.nope"), StandardCharsets.UTF_8);
+        assertThatThrownBy(() -> SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, "okf",
+                SinkServer.ENV_PLUGIN_DIR, plugins.toString())))
+                .isInstanceOf(OkfRuleException.class).hasMessageContaining("does not compile");
+        Files.delete(plugins.resolve("fake.okf.binpb"));
+        assertThatThrownBy(() -> SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, "okf",
+                SinkServer.ENV_PLUGIN_DIR, plugins.toString())))
+                .isInstanceOf(OkfRuleException.class).hasMessageContaining("fake.okf.binpb");
+    }
+
+    private DeliverResponse deliver(Map<String, String> env, String connectorId) throws Exception {
         try (SinkServer server = SinkServer.start(env)) {
             ManagedChannel channel = NettyChannelBuilder.forAddress("localhost", server.port()).usePlaintext()
                     .build();
@@ -90,7 +108,7 @@ class SinkServerTest {
                 stream.onNext(SinkTestSupport.request("d1", OkfSinkSettings.newBuilder().setFilesystem(
                         FilesystemSinkSettings.newBuilder().setDirectory(root.toString())).build(),
                         SinkTestSupport.change(ChangeOperation.CHANGE_OPERATION_UPSERT, EntityRef.newBuilder()
-                                .setConnectorId("plugin").setConnectionId("c").setKind("item").setNativeId("i1")
+                                .setConnectorId(connectorId).setConnectionId("c").setKind("page").setNativeId("p1")
                                 .build(), 1)));
                 stream.onCompleted();
                 return answer.get(10, TimeUnit.SECONDS);
