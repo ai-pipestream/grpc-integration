@@ -1,0 +1,329 @@
+package ai.pipestream.integration.entity;
+
+import ai.pipestream.integration.catalog.Catalog;
+import ai.pipestream.integration.v1.Asset;
+import ai.pipestream.integration.v1.Change;
+import ai.pipestream.integration.v1.ChangeOperation;
+import ai.pipestream.integration.v1.ConnectorRegistration;
+import ai.pipestream.integration.v1.DeleteAssetRequest;
+import ai.pipestream.integration.v1.DeleteAssetResponse;
+import ai.pipestream.integration.v1.Entity;
+import ai.pipestream.integration.v1.EntityError;
+import ai.pipestream.integration.v1.EntityKind;
+import ai.pipestream.integration.v1.EntityRef;
+import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
+import ai.pipestream.integration.v1.RecordAssetRequest;
+import ai.pipestream.integration.v1.RecordAssetResponse;
+import ai.pipestream.integration.v1.RecordWriteReceiptRequest;
+import ai.pipestream.integration.v1.WriteReceipt;
+import com.google.protobuf.Any;
+import com.google.protobuf.Descriptors.Descriptor;
+import com.google.protobuf.InvalidProtocolBufferException;
+import com.google.rpc.Code;
+import com.google.rpc.ErrorInfo;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import io.grpc.protobuf.StatusProto;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Optional;
+import java.util.function.Function;
+
+/**
+ * Records on the ledger the changes a connector emits: it checks each entity
+ * against the connector's kinds, sets the fields the core owns (fingerprint,
+ * revision_id when the source has none, schema_fingerprint,
+ * options_fingerprint), writes or deletes the row, and answers each change as
+ * recorded, with self_write, access_only and row_version set.
+ */
+final class EntityRecorder {
+
+    /** Reason the ledger gives for a revision recorded with another fingerprint. */
+    private static final String REVISION_CONFLICT = "REVISION_CONFLICT";
+
+    /**
+     * What changes are recorded under.
+     *
+     * @param registration the connector that emitted them
+     * @param connectionId the saved connection they were read through
+     * @param runId the run recorded on the rows
+     * @param options the request options they were produced under; the
+     *     default instance when the request carried none
+     */
+    record Source(ConnectorRegistration registration, String connectionId, String runId, Any options) {
+    }
+
+    /** An entity the core refuses to record, with the error to report for it. */
+    static final class RefusedEntity extends RuntimeException {
+
+        private static final long serialVersionUID = 1L;
+
+        /** The error to report. */
+        private final transient EntityError error;
+
+        RefusedEntity(EntityError error) {
+            super(error.getStatus().getMessage());
+            this.error = error;
+        }
+
+        /**
+         * The error to report for the entity.
+         *
+         * @return the ref and the status
+         */
+        EntityError error() {
+            return error;
+        }
+    }
+
+    private final Catalog catalog;
+    private final LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledger;
+
+    /**
+     * Creates a recorder.
+     *
+     * @param catalog the catalog the connectors' descriptor sets come from
+     * @param ledger the ledger the rows are written to
+     */
+    EntityRecorder(Catalog catalog, LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledger) {
+        this.catalog = catalog;
+        this.ledger = ledger;
+    }
+
+    /**
+     * Records one change.
+     *
+     * @param source what it is recorded under
+     * @param change the change as the connector emitted it
+     * @return the change as recorded; for a delete, also one change per row
+     *     the delete cascaded to
+     * @throws RefusedEntity when the entity breaks a rule of its kind, or
+     *     its revision was recorded with another fingerprint
+     * @throws StatusRuntimeException when the ledger fails
+     */
+    List<Change> record(Source source, Change change) {
+        EntityKind kind = checked(source, change);
+        return change.getOperation() == ChangeOperation.CHANGE_OPERATION_DELETE
+                ? delete(source, change)
+                : List.of(upsert(source, kind, change));
+    }
+
+    /**
+     * Stores the receipt of a write the connector accepted on the row of the
+     * entity written, so the write's echo is recognised. A receipt with no
+     * revision (a delete) has no echo and is not stored.
+     *
+     * @param source what the write ran under
+     * @param receipt the connector's receipt
+     * @throws StatusRuntimeException INTERNAL when the receipt names no
+     *     entity of the connection; the ledger's status when it fails
+     */
+    void receipt(Source source, WriteReceipt receipt) {
+        EntityRef entity = receipt.getEntity();
+        if (!receipt.hasEntity() || entity.getNativeId().isEmpty()
+                || !entity.getConnectorId().equals(source.registration().getConnector().getConnectorId())
+                || !entity.getConnectionId().equals(source.connectionId())) {
+            throw Status.INTERNAL.withDescription("connector " + source.registration().getConnector()
+                    .getConnectorId() + " answered a receipt that names no entity of connection "
+                    + source.connectionId() + ": " + entity).asRuntimeException();
+        }
+        if (!receipt.getRevisionId().isEmpty()) {
+            ledger.recordWriteReceipt(RecordWriteReceiptRequest.newBuilder().setReceipt(receipt).build());
+        }
+    }
+
+    private Change upsert(Source source, EntityKind kind, Change change) {
+        Entity entity = completed(source, kind, change.getEntity());
+        RecordAssetResponse recorded;
+        try {
+            recorded = ledger.recordAsset(RecordAssetRequest.newBuilder()
+                    .setAsset(asset(entity, source.runId(), change.getCursor())).build());
+        } catch (StatusRuntimeException e) {
+            throw conflict(entity.getRef(), e).orElseThrow(() -> e);
+        }
+        boolean written = recorded.getWritten();
+        boolean accessOnly = recorded.getAccessWritten() && !written;
+        return change.toBuilder()
+                .setEntity(entity)
+                .setSelfWrite(written && recorded.getAsset().getSelfWrite())
+                .setAccessOnly(accessOnly)
+                .setRowVersion(written || accessOnly ? recorded.getAsset().getRowVersion() : 0)
+                .build();
+    }
+
+    private List<Change> delete(Source source, Change change) {
+        DeleteAssetRequest.Builder request = DeleteAssetRequest.newBuilder()
+                .setRef(change.getEntity().getRef()).setRunId(source.runId()).setCursor(change.getCursor())
+                .setObservedAt(change.getOccurredAt());
+        Change base = change.toBuilder().setEntity(Entity.newBuilder().setRef(change.getEntity().getRef()))
+                .clearSelfWrite().clearAccessOnly().setRowVersion(0).build();
+        List<Change> marked = new ArrayList<>();
+        Iterator<DeleteAssetResponse> rows = ledger.deleteAsset(request.build());
+        while (rows.hasNext()) {
+            DeleteAssetResponse row = rows.next();
+            Asset asset = row.getAsset();
+            marked.add(base.toBuilder()
+                    .setChangeId(row.getCascaded() ? base.getChangeId() + "/" + asset.getAssetId()
+                            : base.getChangeId())
+                    .setEntity(Entity.newBuilder().setRef(asset.getRef()))
+                    .setRowVersion(asset.getRowVersion())
+                    .build());
+        }
+        return marked.isEmpty() ? List.of(base) : marked;
+    }
+
+    /** Sets the fields the core owns on a checked envelope. */
+    private Entity completed(Source source, EntityKind kind, Entity emitted) {
+        ConnectorRegistration registration = source.registration();
+        Function<String, Descriptor> types = name -> catalog
+                .messageType(registration.getSchemaFingerprint(), name).orElse(null);
+        Entity.Builder entity = emitted.toBuilder();
+        if (entity.getSchemaFingerprint().isEmpty()) {
+            entity.setSchemaFingerprint(registration.getSchemaFingerprint());
+        }
+        entity.clearOptionsFingerprint();
+        try {
+            if (entity.getPartial() && !source.options().equals(Any.getDefaultInstance())) {
+                entity.setOptionsFingerprint(Fingerprints.options(source.options(), types));
+            }
+            if (entity.getFingerprint().isEmpty()) {
+                entity.setFingerprint(Fingerprints.entity(emitted, types));
+            }
+        } catch (IllegalArgumentException e) {
+            throw refused(emitted.getRef(), "kind " + kind.getKind() + ": " + e.getMessage());
+        }
+        if (entity.getRevisionId().isEmpty()) {
+            entity.setRevisionId(entity.getFingerprint());
+        }
+        return entity.build();
+    }
+
+    /** The ledger row of a completed envelope. */
+    private static Asset asset(Entity entity, String runId, String cursor) {
+        Asset.Builder asset = Asset.newBuilder()
+                .setRef(entity.getRef())
+                .setRevisionId(entity.getRevisionId())
+                .setPreviousRevisionId(entity.getPreviousRevisionId())
+                .setFingerprint(entity.getFingerprint())
+                .setSchemaFingerprint(entity.getSchemaFingerprint())
+                .addAllParents(entity.getParentsList())
+                .setTitle(entity.getTitle())
+                .setSourceUri(entity.getSourceUri())
+                .setRunId(runId)
+                .setCursor(cursor)
+                .setPartial(entity.getPartial())
+                .setOptionsFingerprint(entity.getOptionsFingerprint())
+                .setContentRevisionId(entity.getContentRevisionId())
+                .putAllAttributes(entity.getAttributesMap());
+        if (entity.hasContent()) {
+            asset.setContent(entity.getContent());
+        }
+        if (entity.hasModifiedAt()) {
+            asset.setModifiedAt(entity.getModifiedAt());
+        }
+        if (entity.hasObservedAt()) {
+            asset.setObservedAt(entity.getObservedAt());
+        }
+        if (entity.hasScope()) {
+            asset.setScope(entity.getScope());
+        }
+        if (entity.hasAccess()) {
+            asset.setAccess(entity.getAccess());
+        }
+        if (entity.hasSourceOfRecord()) {
+            asset.setSourceOfRecord(entity.getSourceOfRecord());
+        }
+        return asset.build();
+    }
+
+    /**
+     * Checks a connector's change against the rules of its kind.
+     *
+     * @return the kind of the entity
+     */
+    private static EntityKind checked(Source source, Change change) {
+        EntityRef ref = change.getEntity().getRef();
+        String connectorId = source.registration().getConnector().getConnectorId();
+        if (!change.getEntity().hasRef() || ref.getNativeId().isEmpty()) {
+            throw refused(ref, "the entity has no ref with a native_id");
+        }
+        if (!ref.getConnectorId().equals(connectorId) || !ref.getConnectionId().equals(source.connectionId())) {
+            throw refused(ref, "the ref names connector " + ref.getConnectorId() + " and connection "
+                    + ref.getConnectionId() + ", not " + connectorId + " and " + source.connectionId());
+        }
+        EntityKind kind = source.registration().getConnector().getKindsList().stream()
+                .filter(declared -> declared.getKind().equals(ref.getKind())).findFirst()
+                .orElseThrow(() -> refused(ref, "connector " + connectorId + " declares no kind " + ref.getKind()));
+        if (change.getOperation() != ChangeOperation.CHANGE_OPERATION_UPSERT
+                && change.getOperation() != ChangeOperation.CHANGE_OPERATION_DELETE) {
+            throw refused(ref, "the change has no operation");
+        }
+        if (!change.hasOccurredAt()) {
+            throw refused(ref, "the change has no occurred_at");
+        }
+        if (change.getOperation() == ChangeOperation.CHANGE_OPERATION_UPSERT) {
+            checkEnvelope(source, kind, change.getEntity());
+        }
+        return kind;
+    }
+
+    private static void checkEnvelope(Source source, EntityKind kind, Entity entity) {
+        EntityRef ref = entity.getRef();
+        if (!entity.hasObservedAt()) {
+            throw refused(ref, "the entity has no observed_at");
+        }
+        if (!entity.hasPayload()) {
+            throw refused(ref, "the entity has no payload");
+        }
+        String payloadType = Fingerprints.typeName(entity.getPayload().getTypeUrl());
+        if (!payloadType.equals(kind.getPayloadType())) {
+            throw refused(ref, "the payload is " + payloadType + ", but kind " + kind.getKind() + " carries "
+                    + kind.getPayloadType());
+        }
+        if (entity.hasLineage()) {
+            throw refused(ref, "a connector's entity carries no lineage");
+        }
+        if (kind.getScoped() != entity.hasScope()) {
+            throw refused(ref, kind.getScoped() ? "kind " + kind.getKind() + " is scoped, and the entity has no scope"
+                    : "kind " + kind.getKind() + " is not scoped, and the entity has a scope");
+        }
+        EntityRef scope = entity.getScope();
+        if (entity.hasScope() && (!scope.getConnectorId().equals(ref.getConnectorId())
+                || !scope.getConnectionId().equals(source.connectionId()) || scope.getNativeId().isEmpty())) {
+            throw refused(ref, "the scope must name an entity of the same connection");
+        }
+    }
+
+    private static RefusedEntity refused(EntityRef ref, String message) {
+        return new RefusedEntity(EntityError.newBuilder().setRef(ref)
+                .setStatus(com.google.rpc.Status.newBuilder().setCode(Code.INVALID_ARGUMENT_VALUE)
+                        .setMessage(message))
+                .build());
+    }
+
+    /** The ledger's REVISION_CONFLICT as a refused entity; empty for any other failure. */
+    private static Optional<RefusedEntity> conflict(EntityRef ref, StatusRuntimeException failure) {
+        if (failure.getStatus().getCode() != Status.Code.FAILED_PRECONDITION) {
+            return Optional.empty();
+        }
+        com.google.rpc.Status status = StatusProto.fromThrowable(failure);
+        if (status == null) {
+            return Optional.empty();
+        }
+        for (Any detail : status.getDetailsList()) {
+            if (detail.is(ErrorInfo.class) && reason(detail).equals(REVISION_CONFLICT)) {
+                return Optional.of(new RefusedEntity(EntityError.newBuilder().setRef(ref).setStatus(status).build()));
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static String reason(Any detail) {
+        try {
+            return detail.unpack(ErrorInfo.class).getReason();
+        } catch (InvalidProtocolBufferException e) {
+            return "";
+        }
+    }
+}

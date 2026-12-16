@@ -31,8 +31,8 @@ import java.util.concurrent.TimeUnit;
  * One running core process: the ledger and the catalog, served as
  * {@code CatalogService}, {@code EntityService}, {@code LedgerService} and
  * {@code LedgerWriteService} on one port with health and reflection. The
- * catalog reaches the ledger through {@code LedgerWriteService} on an
- * in-process channel.
+ * catalog and {@code EntityService} reach the ledger on an in-process
+ * channel.
  */
 public final class IntegrationHost implements AutoCloseable {
 
@@ -65,6 +65,7 @@ public final class IntegrationHost implements AutoCloseable {
             ExecutorService ledgerCalls = Executors.newVirtualThreadPerTaskExecutor();
             opened.push(ledgerCalls::shutdownNow);
             Server ledgerServer = InProcessServerBuilder.forName(name).executor(ledgerCalls)
+                    .addService(new LedgerGrpcService(ledger))
                     .addService(new LedgerWriteGrpcService(ledger)).build().start();
             opened.push(() -> stop(ledgerServer));
             ManagedChannel ledgerChannel = InProcessChannelBuilder.forName(name).build();
@@ -75,7 +76,7 @@ public final class IntegrationHost implements AutoCloseable {
             }
             Catalog built = catalog.build();
             opened.push(built);
-            EntityGrpcService entities = new EntityGrpcService(built);
+            EntityGrpcService entities = new EntityGrpcService(built, ledgerChannel);
             opened.push(entities);
             ExecutorService calls = Executors.newVirtualThreadPerTaskExecutor();
             opened.push(calls::shutdownNow);

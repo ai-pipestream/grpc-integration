@@ -60,11 +60,13 @@ ledger services over a ledger kept in memory or in SQLite, and
 `grpc-integration-catalog` implements its `CatalogService` with secrets
 sealed at rest. `grpc-integration-entity` serves the part of
 `EntityService` built so far (`ListActions`, `ProbeConnection`,
-`DiscoverEntities`, `FetchEntity`, with PRE hooks). `grpc-integration-host`
-is the core process that serves all of them on one port (the catalog
-stores no transform until a `TransformCompiler` exists). Both connectors
-serve `ConnectorService`; the rest of `EntityService` (runs, writes, custom
-actions, POST hooks, sinks, Map and Project) is still to build, tracked in
+`DiscoverEntities`, `FetchEntity`, `WriteEntity`, `InvokeEntityAction`,
+with PRE hooks; write receipts are stored on the ledger and the changes a
+custom action answers are recorded there). `grpc-integration-host` is the
+core process that serves all of them on one port (the catalog stores no
+transform until a `TransformCompiler` exists). Both connectors serve
+`ConnectorService`; the rest of `EntityService` (runs, POST hooks, sinks,
+Map and Project) is still to build, tracked in
 grpc-confluence issues #11 to #21. Connector payloads travel in it as
 `google.protobuf.Any` of types registered through the schema registry; the
 no-`Any` rule below is for the vendor contracts.

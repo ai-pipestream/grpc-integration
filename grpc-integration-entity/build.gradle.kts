@@ -8,6 +8,7 @@ dependencies {
     api(project(":grpc-integration-api"))
     api(project(":grpc-integration-catalog"))
 
+    testImplementation(project(":grpc-integration-ledger"))
     testImplementation(libs.grpc.inprocess)
     testImplementation(libs.junit.jupiter)
     testImplementation(libs.assertj)

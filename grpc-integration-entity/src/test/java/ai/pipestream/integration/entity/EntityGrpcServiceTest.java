@@ -3,9 +3,7 @@ package ai.pipestream.integration.entity;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import ai.pipestream.integration.catalog.AesGcmSeal;
 import ai.pipestream.integration.catalog.Catalog;
-import ai.pipestream.integration.catalog.LedgerPositions;
 import ai.pipestream.integration.v1.Action;
 import ai.pipestream.integration.v1.ActionDescriptor;
 import ai.pipestream.integration.v1.ActionScope;
@@ -14,7 +12,6 @@ import ai.pipestream.integration.v1.Connection;
 import ai.pipestream.integration.v1.ConnectionStatus;
 import ai.pipestream.integration.v1.ConnectorDescriptor;
 import ai.pipestream.integration.v1.ConnectorServiceGrpc;
-import ai.pipestream.integration.v1.CreateConnectionRequest;
 import ai.pipestream.integration.v1.DescribeRequest;
 import ai.pipestream.integration.v1.DescribeResponse;
 import ai.pipestream.integration.v1.DiscoverEntitiesRequest;
@@ -48,7 +45,6 @@ import ai.pipestream.integration.v1.ListActionsRequest;
 import ai.pipestream.integration.v1.ProbeConnectionRequest;
 import ai.pipestream.integration.v1.ProbeRequest;
 import ai.pipestream.integration.v1.ProbeResponse;
-import ai.pipestream.integration.v1.RegisterConnectorRequest;
 import ai.pipestream.integration.v1.RegisterHookRequest;
 import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
@@ -56,26 +52,20 @@ import com.google.protobuf.DescriptorProtos.FileDescriptorSet;
 import com.google.protobuf.Duration;
 import com.google.protobuf.Timestamp;
 import com.google.rpc.ErrorInfo;
-import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
 import io.grpc.Server;
-import io.grpc.ServerInterceptors;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
-import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.MetadataUtils;
 import io.grpc.stub.StreamObserver;
-import java.security.SecureRandom;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -89,63 +79,29 @@ class EntityGrpcServiceTest {
     private static final Timestamp SECRET = Timestamp.newBuilder().setSeconds(4242).build();
 
     private final String suffix = InProcessServerBuilder.generateName();
-    private final String connectorName = "connector-" + suffix;
     private final String hooksName = "hooks-" + suffix;
     private final List<Object> connectorCalls = new CopyOnWriteArrayList<>();
     private final List<InvokeRequest> hookCalls = new CopyOnWriteArrayList<>();
-    private final AtomicLong positions = new AtomicLong();
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
     private volatile ProbeResponse probeAnswer = ProbeResponse.newBuilder().setOk(true).setIdentity("bot").build();
-    private Server connector;
     private Server hookServer;
-    private Server server;
-    private ManagedChannel channel;
+    private CoreFixture core;
     private Catalog catalog;
-    private EntityGrpcService service;
     private EntityServiceGrpc.EntityServiceBlockingStub stub;
 
     @BeforeEach
     void start() throws Exception {
-        connector = InProcessServerBuilder.forName(connectorName).executor(executor)
-                .addService(new FakeConnector()).build().start();
         hookServer = InProcessServerBuilder.forName(hooksName).executor(executor)
                 .addService(new FakeHooks()).build().start();
-        byte[] key = new byte[32];
-        new SecureRandom().nextBytes(key);
-        catalog = Catalog.builder().seal(AesGcmSeal.fromBase64(Base64.getEncoder().encodeToString(key)))
-                .ledger(new LedgerPositions() {
-                    @Override
-                    public long take() {
-                        return positions.incrementAndGet();
-                    }
-
-                    @Override
-                    public void refreshAccess(String connectionId) {
-                    }
-                })
-                .endpoints(target -> InProcessChannelBuilder.forName(target).build()).build();
-        catalog.registerConnector(RegisterConnectorRequest.newBuilder().setEndpoint(connectorName).build());
-        catalog.createConnection(CreateConnectionRequest.newBuilder().setConnection(Connection.newBuilder()
-                .setConnectionId("conn-1").setConnectorId("fake").setDisplayName("One")
-                .setSettings(Any.pack(Duration.newBuilder().setSeconds(30).build()))
-                .setSecrets(Any.pack(SECRET))).build());
-        service = new EntityGrpcService(catalog, target -> InProcessChannelBuilder.forName(target).build(),
-                java.time.Duration.ofMillis(300));
-        String name = InProcessServerBuilder.generateName();
-        server = InProcessServerBuilder.forName(name).executor(executor)
-                .addService(ServerInterceptors.intercept(service, new HookChain())).build().start();
-        channel = InProcessChannelBuilder.forName(name).build();
-        stub = EntityServiceGrpc.newBlockingStub(channel);
+        core = new CoreFixture(new FakeConnector(), SECRET, java.time.Duration.ofMillis(300));
+        catalog = core.catalog;
+        stub = core.stub;
     }
 
     @AfterEach
     void stop() {
-        channel.shutdownNow();
-        server.shutdownNow();
-        service.close();
-        catalog.close();
+        core.close();
         hookServer.shutdownNow();
-        connector.shutdownNow();
         executor.shutdownNow();
     }
 

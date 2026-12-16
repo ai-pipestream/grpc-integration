@@ -87,6 +87,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -393,6 +394,19 @@ public final class Catalog implements AutoCloseable {
             }
             return GetSchemaResponse.newBuilder().setTypes(set).build();
         });
+    }
+
+    /**
+     * Looks up a message type in a retained descriptor set.
+     *
+     * @param schemaFingerprint the set's fingerprint, such as a
+     *     registration's schema_fingerprint
+     * @param fullName the type's full name
+     * @return the type, or empty when the set holds no message of that name
+     * @throws IllegalStateException when no set of that fingerprint is retained
+     */
+    public Optional<Descriptor> messageType(String schemaFingerprint, String fullName) {
+        return atomic(() -> Optional.ofNullable(types(schemaFingerprint).message(fullName)));
     }
 
     // ------------------------------------------------------------------
