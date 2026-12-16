@@ -13,6 +13,8 @@ final class ActiveRun {
     final Context.CancellableContext context = Context.ROOT.withCancellation();
     /** Set by CancelRun before the context is cancelled. */
     volatile boolean cancelled;
+    /** Set before the run's terminal frame is logged; an ended run no longer holds its scope. */
+    volatile boolean ended;
     /** The task running the run. */
     volatile Future<?> future;
 
