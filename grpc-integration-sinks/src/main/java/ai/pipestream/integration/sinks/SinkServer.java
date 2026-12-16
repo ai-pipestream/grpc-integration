@@ -3,6 +3,7 @@ package ai.pipestream.integration.sinks;
 import ai.pipestream.okf.OkfRuleFiles;
 import ai.pipestream.okf.OkfRules;
 import ai.pipestream.server.FlowControlInterceptor;
+import io.grpc.ManagedChannelBuilder;
 import io.grpc.Server;
 import io.grpc.ServerInterceptors;
 import io.grpc.health.v1.HealthCheckResponse;
@@ -25,9 +26,10 @@ import java.util.concurrent.TimeUnit;
  * (default {@value #DEFAULT_GRPC_PORT}). The OKF sink keeps its entries in
  * the SQLite database {@value #ENV_STATE_JDBC_URL} names, or in memory when
  * it is unset, and maps entities with the connectors' OKF rule files in
- * {@value #ENV_PLUGIN_DIR}. The core reaches
- * the sink once it is registered with
- * {@code CatalogService.RegisterSink}.
+ * {@value #ENV_PLUGIN_DIR}; rules that read content read it from the core
+ * at {@value #ENV_INTEGRATION_TARGET} (default
+ * {@value #DEFAULT_INTEGRATION_TARGET}). The core reaches the sink once it
+ * is registered with {@code CatalogService.RegisterSink}.
  */
 public final class SinkServer implements AutoCloseable {
 
@@ -37,6 +39,10 @@ public final class SinkServer implements AutoCloseable {
     public static final String ENV_STATE_JDBC_URL = "SINK_STATE_JDBC_URL";
     /** The directory of connector OKF rule files the OKF sink requires. */
     public static final String ENV_PLUGIN_DIR = "SINK_PLUGIN_DIR";
+    /** The core's gRPC {@code host:port}, for OKF rules that read content. */
+    public static final String ENV_INTEGRATION_TARGET = "INTEGRATION_GRPC_TARGET";
+    /** The core target when {@value #ENV_INTEGRATION_TARGET} is unset. */
+    public static final String DEFAULT_INTEGRATION_TARGET = "localhost:9098";
     /** The gRPC listen port. */
     public static final String ENV_GRPC_PORT = "SINK_GRPC_PORT";
     /** The port when {@value #ENV_GRPC_PORT} is unset. */
@@ -89,7 +95,8 @@ public final class SinkServer implements AutoCloseable {
             case KafkaSink.SINK_ID -> new KafkaSink();
             case OkfSink.SINK_ID -> {
                 List<OkfRules> rules = okfRules(env.getOrDefault(ENV_PLUGIN_DIR, "").strip());
-                yield OkfSink.start(okfEntries(env.getOrDefault(ENV_STATE_JDBC_URL, "").strip()), rules);
+                yield OkfSink.start(okfEntries(env.getOrDefault(ENV_STATE_JDBC_URL, "").strip()), rules,
+                        content(rules, env));
             }
             default -> throw new IllegalArgumentException(ENV_SINK_ID + " must be filesystem, s3, kafka or okf, not \""
                     + sinkId + "\"");
@@ -110,6 +117,18 @@ public final class SinkServer implements AutoCloseable {
             throw new IllegalArgumentException(ENV_PLUGIN_DIR + " holds no *" + OkfRuleFiles.MAPPING_SUFFIX + " file");
         }
         return rules;
+    }
+
+    /** Reads content from the core when any rules read it. */
+    private static EntityContent content(List<OkfRules> rules, Map<String, String> env) {
+        boolean reads = rules.stream().anyMatch(connector -> connector.kinds().stream()
+                .anyMatch(connector::readsContent));
+        if (!reads) {
+            return EntityContent.NONE;
+        }
+        String target = env.getOrDefault(ENV_INTEGRATION_TARGET, "").strip();
+        return EntityContent.through(ManagedChannelBuilder
+                .forTarget(target.isEmpty() ? DEFAULT_INTEGRATION_TARGET : target).usePlaintext().build());
     }
 
     private static OkfEntryStore okfEntries(String jdbcUrl) {

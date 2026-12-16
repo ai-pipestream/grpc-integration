@@ -145,6 +145,36 @@ class OkfRulesTest {
     }
 
     @Test
+    void bindsContentForKindsThatReadIt() throws Exception {
+        OkfMapping mapping = mapping("""
+                connector_id: "test"
+                kinds {
+                  kind: "page"
+                  payload_type: "ai.pipestream.okf.test.v1.TestPage"
+                  reads_content: true
+                  rules { target: "path" selector: "'p.md'" }
+                  rules { filter: "size(content) > 0" target: "resource_body" selector: "content" }
+                  rules { target: "concept.description" selector: "okf.sha256Hex(content)" }
+                }
+                fallback_kinds: "attachment"
+                fallback { target: "path" selector: "'a.md'" }
+                """);
+        OkfRules rules = OkfRules.compile(mapping, types());
+        Entity page = entity("page", "1", Any.pack(TestPage.getDefaultInstance()));
+
+        OkfEntry read = rules.entry(page, ByteString.copyFromUtf8("bytes"), NOW).orElseThrow();
+        OkfEntry unread = rules.entry(page, NOW).orElseThrow();
+
+        assertThat(rules.readsContent("page")).isTrue();
+        assertThat(rules.readsContent("attachment")).isFalse();
+        assertThat(rules.readsContent("space")).isFalse();
+        assertThat(read.getResourceBody().toStringUtf8()).isEqualTo("bytes");
+        assertThat(unread.hasResourceBody()).isFalse();
+        assertThat(unread.getConcept().getDescription())
+                .isEqualTo("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    }
+
+    @Test
     void refusesAPayloadOfAnotherType() {
         Entity entity = entity("page", "1", Any.pack(TestLabel.getDefaultInstance()));
 
