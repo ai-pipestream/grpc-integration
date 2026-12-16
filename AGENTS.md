@@ -62,14 +62,14 @@ sealed at rest. `grpc-integration-entity` serves the part of
 `EntityService` built so far (`ListActions`, `ProbeConnection`,
 `DiscoverEntities`, `FetchEntity`, `WriteEntity`, `InvokeEntityAction`,
 and Extract and watch runs through `StartExtract`, `StartWatch`, `GetRun`,
-`ListRuns`, `WatchRun` and `CancelRun`, with PRE hooks and POST hooks;
+`ListRuns`, `WatchRun` and `CancelRun`, with PRE hooks and POST hooks,
+whose outputs the next revision no longer emits are deleted;
 write receipts are stored on the ledger,
 and the changes a custom action answers or a run reads are recorded
 there, and delivered to the sinks bound in the catalog). `grpc-integration-host` is the core process that serves all of
 them on one port (the catalog stores no transform until a
 `TransformCompiler` exists). Both connectors serve `ConnectorService`; the
-rest of `EntityService` (the supersede rule of POST hooks, Map and
-Project) is
+rest of `EntityService` (Map and Project) is
 still to build, tracked in
 grpc-confluence issues #11 to #21. Connector payloads travel in it as
 `google.protobuf.Any` of types registered through the schema registry; the

@@ -87,6 +87,27 @@ class LedgerDeleteTest {
         record(asset(OTHER_DRIVE, "1").setScope(OTHER_SITE));
     }
 
+    @Test
+    void rowsAreListedByTheEntityTheyDeriveFromAndByTheirProducer() {
+        recordTree();
+        EntityRef summary = ref("summary", "i1#s");
+        record(derived(summary, "s1", ITEM, "1").setLineage(LedgerFixtures.derived(summary, "s1", ITEM, "1")
+                .getLineage().toBuilder().setProducerId("summarize")));
+        EntityRef otherText = ref("text", "d1#0");
+        record(derived(otherText, "t1", DRIVE, "1"));
+
+        assertThat(ledger.list(ListAssetsRequest.newBuilder().setDerivedFrom(ITEM).build()).assets())
+                .extracting(Asset::getRef).containsExactly(summary, TEXT);
+        assertThat(ledger.list(ListAssetsRequest.newBuilder().setDerivedFrom(ITEM).setProducerId("parse").build())
+                .assets()).extracting(Asset::getRef).containsExactly(TEXT);
+        assertThat(ledger.list(ListAssetsRequest.newBuilder().setProducerId("parse").build()).assets())
+                .extracting(Asset::getRef).containsExactly(otherText, TEXT);
+        StatusRuntimeException partial = catchThrowableOfType(StatusRuntimeException.class,
+                () -> ledger.list(ListAssetsRequest.newBuilder()
+                        .setDerivedFrom(ITEM.toBuilder().clearNativeId()).build()));
+        assertThat(partial.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+
     // ---- DeleteAsset -----------------------------------------------------------
 
     @Test

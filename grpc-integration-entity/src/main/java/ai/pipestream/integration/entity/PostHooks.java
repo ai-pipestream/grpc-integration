@@ -11,6 +11,7 @@ import ai.pipestream.integration.v1.EntityAccess;
 import ai.pipestream.integration.v1.EntityKind;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.EntityRevision;
+import ai.pipestream.integration.v1.GetAssetRequest;
 import ai.pipestream.integration.v1.HookFailurePolicy;
 import ai.pipestream.integration.v1.HookOutcome;
 import ai.pipestream.integration.v1.HookPhase;
@@ -20,8 +21,11 @@ import ai.pipestream.integration.v1.HookRun;
 import ai.pipestream.integration.v1.HookServiceGrpc;
 import ai.pipestream.integration.v1.InvokeRequest;
 import ai.pipestream.integration.v1.InvokeResponse;
+import ai.pipestream.integration.v1.LedgerServiceGrpc;
 import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
 import ai.pipestream.integration.v1.Lineage;
+import ai.pipestream.integration.v1.ListAssetsRequest;
+import ai.pipestream.integration.v1.ListAssetsResponse;
 import ai.pipestream.integration.v1.ProducerKind;
 import ai.pipestream.integration.v1.RecordHookRunRequest;
 import ai.pipestream.integration.v1.SourceGuard;
@@ -35,9 +39,11 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -79,6 +85,7 @@ final class PostHooks {
     private final Catalog catalog;
     private final EntityRecorder recorder;
     private final LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite;
+    private final LedgerServiceGrpc.LedgerServiceBlockingStub ledger;
     private final Function<String, ManagedChannel> channels;
     private final Duration defaultTimeout;
 
@@ -88,15 +95,18 @@ final class PostHooks {
      * @param catalog where the hooks are registered and their types kept
      * @param recorder records the derived changes
      * @param ledgerWrite records the completed runs
+     * @param ledger reads the source row and lists the outputs to supersede
      * @param channels gives the channel to a hook's endpoint
      * @param defaultTimeout the deadline of a hook that names none
      */
     PostHooks(Catalog catalog, EntityRecorder recorder,
             LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite,
+            LedgerServiceGrpc.LedgerServiceBlockingStub ledger,
             Function<String, ManagedChannel> channels, Duration defaultTimeout) {
         this.catalog = catalog;
         this.recorder = recorder;
         this.ledgerWrite = ledgerWrite;
+        this.ledger = ledger;
         this.channels = channels;
         this.defaultTimeout = defaultTimeout;
     }
@@ -200,6 +210,7 @@ final class PostHooks {
         private final SourceGuard guard;
         private final Consumer<Change> derived;
         private final String nonce = UUID.randomUUID().toString();
+        private final Set<String> emittedIds = new HashSet<>();
         private int emitted;
         private boolean stale;
 
@@ -244,20 +255,61 @@ final class PostHooks {
                         + complete.getEntity().getRef().getNativeId() + ": " + e.getMessage());
             }
             emitted++;
+            emittedIds.add(recorded.row().getAssetId());
             stale |= recorded.staleSource();
             derived.accept(recorded.change());
         }
 
-        /** Records the completed run on the source row, unless the source moved on. */
+        /**
+         * Supersedes the hook's earlier outputs and records the completed run
+         * on the source row, unless the source moved on.
+         */
         private void completed() {
-            if (stale) {
+            if (stale || !sourceCurrent()) {
                 return;
             }
+            supersede();
             ledgerWrite.recordHookRun(RecordHookRunRequest.newBuilder().setRef(subject.getRef())
                     .setHookRun(HookRun.newBuilder().setHookId(hook.getHookId()).setHookVersion(hook.getVersion())
                             .setRevisionId(guard.getRevisionId())
                             .setContentRevisionId(subject.getContentRevisionId()).setCompletedAt(now()))
                     .setDeletedPosition(guard.getDeletedPosition()).build());
+        }
+
+        /** True while the source row is live at the revision the hook ran on. */
+        private boolean sourceCurrent() {
+            Asset row = ledger.getAsset(GetAssetRequest.newBuilder().setRef(subject.getRef()).build()).getAsset();
+            return !row.hasDeletedAt() && row.getRevisionId().equals(guard.getRevisionId());
+        }
+
+        /** Tombstones the live outputs of the hook derived from the source entity that this run did not emit. */
+        private void supersede() {
+            String token = "";
+            do {
+                ListAssetsResponse page = ledger.listAssets(ListAssetsRequest.newBuilder()
+                        .setConnectionId(subject.getRef().getConnectionId()).setDerivedFrom(subject.getRef())
+                        .setProducerId(hook.getHookId()).setPageToken(token).build());
+                for (Asset row : page.getAssetsList()) {
+                    if (!row.hasDeletedAt() && !emittedIds.contains(row.getAssetId())) {
+                        tombstone(row);
+                    }
+                }
+                token = page.getNextPageToken();
+            } while (!token.isEmpty());
+        }
+
+        private void tombstone(Asset row) {
+            Timestamp at = now();
+            Change tombstone = Change.newBuilder().setChangeId(source.runId() + "/supersede/" + row.getAssetId())
+                    .setOperation(ChangeOperation.CHANGE_OPERATION_DELETE).setSource(ChangeSource.CHANGE_SOURCE_DERIVED)
+                    .setOccurredAt(at).setEntity(Entity.newBuilder().setRef(row.getRef())
+                            .setLineage(Lineage.newBuilder().addDerivedFrom(EntityRevision.newBuilder()
+                                            .setRef(subject.getRef()).setRevisionId(subject.getRevisionId()))
+                                    .setProducedBy(trigger.action()).setProducerKind(ProducerKind.PRODUCER_KIND_HOOK)
+                                    .setProducerId(hook.getHookId()).setProducerVersion(hook.getVersion())
+                                    .setProducedAt(at).setDepth(row.getLineage().getDepth())))
+                    .build();
+            recorder.supersede(source.runId(), tombstone).forEach(marked -> derived.accept(marked.change()));
         }
 
         /** Checks a derived change and fills what the core sets on it. */
