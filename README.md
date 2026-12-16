@@ -28,8 +28,9 @@ Group `ai.pipestream.integration`, version `0.1.0-SNAPSHOT`.
 |---|---|---|
 | `grpc-sync-api` | | Ledger and connection catalog proto contract (`ai.pipestream.sync.v1`). |
 | `grpc-integration-api` | | Connector platform proto contract (`ai.pipestream.integration.v1`): entity envelope, connector, hook, sink, ledger, catalog and the per-entity facade. The ledger part is served by `grpc-integration-ledger` and the catalog part by `grpc-integration-catalog`; the rest is contract only. |
-| `grpc-integration-ledger` | | The contract's two ledger services (`LedgerService`, `LedgerWriteService`) as a library the core process will host. The ledger is kept in memory or in SQLite (`Ledger.open("jdbc:sqlite:<file>")`); in SQLite it survives a restart. |
-| `grpc-integration-catalog` | | The contract's `CatalogService` as a library the core process will host: connector, hook and sink registrations read from `Describe`, sink bindings, transforms, connections and the retained schema fingerprints, kept in memory or in SQLite (`Catalog.builder().jdbc("jdbc:sqlite:<file>")`). Secrets are stored sealed (`AesGcmSeal`, AES-256-GCM under a key the host supplies). `PutTransform` needs a `TransformCompiler`, and none is in this repository yet. |
+| `grpc-integration-ledger` | | The contract's two ledger services (`LedgerService`, `LedgerWriteService`) as a library that `grpc-integration-host` serves. The ledger is kept in memory or in SQLite (`Ledger.open("jdbc:sqlite:<file>")`); in SQLite it survives a restart. |
+| `grpc-integration-catalog` | | The contract's `CatalogService` as a library that `grpc-integration-host` serves: connector, hook and sink registrations read from `Describe`, sink bindings, transforms, connections and the retained schema fingerprints, kept in memory or in SQLite (`Catalog.builder().jdbc("jdbc:sqlite:<file>")`). Secrets are stored sealed (`AesGcmSeal`, AES-256-GCM under a key the host supplies). `PutTransform` needs a `TransformCompiler`, and none is in this repository yet. |
+| `grpc-integration-host` | 9098 | The core process: `CatalogService`, `LedgerService` and `LedgerWriteService` on one port, with health and reflection. |
 | `grpc-sync-service` | 9097 | Asset ledger plus `ConnectionService`. Memory or SQLite. |
 | `grpc-okf` | | Writer for Open Knowledge Format v0.2 bundles and a sibling WARC 1.1 archive. Sources plug in through `OkfCatalogSource`. Test fixtures carry a WARC parser. |
 | `grpc-output-spi` | | Output seam. Pick a store (filesystem, S3) and formats (OKF, protobuf, JSON, plus source formats). |
@@ -128,6 +129,25 @@ not downloaded) has its markdown and its link and no `resource` record: a
 resource body is never made up for bytes that were not read.
 The zip is **not** stored inside the WARC. Protobuf is the same binary
 Kafka Connect publishes; JSON is a file export, not the gRPC wire.
+
+## Core process
+
+`grpc-integration-host` serves the catalog and the ledger of
+`ai.pipestream.integration.v1` on one port. The catalog reaches the
+ledger through `LedgerWriteService` inside the process.
+
+```
+INTEGRATION_GRPC_PORT=9098                                  # default 9098
+INTEGRATION_LEDGER_JDBC_URL=jdbc:sqlite:/data/ledger.db     # unset: in memory
+INTEGRATION_CATALOG_JDBC_URL=jdbc:sqlite:/data/catalog.db   # unset: in memory
+INTEGRATION_SECRET_KEY=<32 random bytes, base64>            # required
+./gradlew :grpc-integration-host:run
+```
+
+The catalog seals the secrets of connections and sink bindings with
+`INTEGRATION_SECRET_KEY` (AES-256-GCM); it never returns them. The process
+does not start without the key, or with a port that is not a whole number
+from 0 to 65535.
 
 ## Sync table and connections
 
@@ -267,6 +287,7 @@ Java 25 toolchain. `./gradlew build` runs the unit suite and javadoc
 ## Docker
 
 ```
+docker build -t grpc-integration -f Dockerfile.integration .
 docker build -t grpc-sync -f Dockerfile.sync .
 docker build -t grpc-mcp -f Dockerfile.mcp .
 ```

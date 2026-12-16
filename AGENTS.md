@@ -58,9 +58,10 @@ Project) is signed off as revision 5 and its protos are in this repo's
 `grpc-integration-api` module. `grpc-integration-ledger` implements its two
 ledger services over a ledger kept in memory or in SQLite, and
 `grpc-integration-catalog` implements its `CatalogService` with secrets
-sealed at rest (both are libraries; no process hosts them yet, and the
-catalog stores no transform until a `TransformCompiler` exists). The other
-core services and each connector's `ConnectorService` are still to build,
+sealed at rest. `grpc-integration-host` is the core process that serves
+both on one port (the catalog stores no transform until a
+`TransformCompiler` exists). Both connectors serve `ConnectorService`; the
+other core services (`EntityService`, hooks, sinks) are still to build,
 tracked in grpc-confluence issues #11 to #21. Connector payloads travel in it as
 `google.protobuf.Any` of types registered through the schema registry; the
 no-`Any` rule below is for the vendor contracts.

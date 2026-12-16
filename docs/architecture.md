@@ -65,6 +65,7 @@ Gradle composite build.
 
 | Process | Port | Threading | Streaming |
 |---|---|---|---|
+| `grpc-integration-host` | 9098 | Netty + virtual-thread executor | `CatalogService`, `LedgerService`, `LedgerWriteService` |
 | `grpc-sync-service` | 9097 | Netty + virtual-thread executor | `SyncTableService` + `ConnectionService` |
 | `grpc-mcp` | 8090 | Netty HTTP + virtual-thread handlers | Streamable HTTP; tools consume gRPC streams and return a bounded JSON summary |
 
