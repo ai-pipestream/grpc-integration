@@ -213,7 +213,7 @@ final class EntityRecorder {
         }
         boolean written = recorded.getWritten();
         boolean accessOnly = recorded.getAccessWritten() && !written;
-        keep(change.getEntity(), recorded.getAsset(), written, accessOnly);
+        keep(change.getEntity(), recorded, accessOnly);
         return new Recorded(change.toBuilder()
                 .setSelfWrite(written && recorded.getAsset().getSelfWrite())
                 .setAccessOnly(accessOnly)
@@ -221,12 +221,26 @@ final class EntityRecorder {
                 .build(), recorded.getAsset(), recorded.getLate(), recorded.getStaleSource());
     }
 
-    /** Keeps the envelope of a written row, with the access the row holds, in the payload store. */
-    private void keep(Entity observed, Asset row, boolean written, boolean accessOnly) {
-        if (!written && !accessOnly) {
+    /**
+     * Keeps the envelope of a written row, with the access the row holds, in
+     * the payload store; a full envelope of the row's current revision that
+     * was not a write is kept when the store holds none of that revision.
+     */
+    private void keep(Entity observed, RecordAssetResponse recorded, boolean accessOnly) {
+        Asset row = recorded.getAsset();
+        Optional<Entity> current = payloads.get(row.getAssetId());
+        Entity stored;
+        if (recorded.getWritten()) {
+            stored = observed;
+        } else if (accessOnly) {
+            stored = current.orElse(observed);
+        } else if (!recorded.getLate() && !recorded.getStaleSource() && !observed.getPartial()
+                && observed.getRevisionId().equals(row.getRevisionId()) && current
+                        .filter(envelope -> envelope.getRevisionId().equals(row.getRevisionId())).isEmpty()) {
+            stored = observed;
+        } else {
             return;
         }
-        Entity stored = written ? observed : payloads.get(row.getAssetId()).orElse(observed);
         Entity.Builder envelope = stored.toBuilder();
         if (row.hasAccess()) {
             envelope.setAccess(row.getAccess());

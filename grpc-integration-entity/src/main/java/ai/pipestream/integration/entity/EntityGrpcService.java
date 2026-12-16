@@ -71,6 +71,8 @@ import java.util.function.Function;
  * recorded connector change of a run or a custom action. {@code ListActions} lists the
  * actions whose rpc this service serves: probe, discover, extract, fetch,
  * write, watch and custom actions. The other rpcs answer UNIMPLEMENTED.
+ * Once started, the recorded rows are delivered to the sinks bound in the
+ * catalog.
  */
 public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImplBase implements AutoCloseable {
 
@@ -98,6 +100,7 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     private final WriteEntities writes;
     private final RunLog runLog;
     private final Runs runs;
+    private final SinkDeliveries deliveries;
 
     /**
      * Creates the service on plaintext channels and {@link #DEFAULT_HOOK_TIMEOUT}.
@@ -134,8 +137,12 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         this.customActions = new CustomActions(connectors, hooks, postHooks, recorder);
         this.writes = new WriteEntities(connectors, hooks, recorder, LedgerServiceGrpc.newBlockingStub(ledger));
         this.runLog = new RunLog(runs);
+        AccessRefresh accessRefresh = new AccessRefresh(catalog, LedgerWriteServiceGrpc.newBlockingStub(ledger));
         this.runs = new Runs(connectors, hooks, postHooks, recorder, LedgerWriteServiceGrpc.newBlockingStub(ledger),
-                LedgerServiceGrpc.newBlockingStub(ledger), LedgerServiceGrpc.newStub(ledger), runLog);
+                LedgerServiceGrpc.newBlockingStub(ledger), LedgerServiceGrpc.newStub(ledger), runLog, accessRefresh);
+        this.deliveries = new SinkDeliveries(catalog, connectors, recorder, postHooks, payloads,
+                LedgerServiceGrpc.newBlockingStub(ledger), LedgerServiceGrpc.newStub(ledger),
+                LedgerWriteServiceGrpc.newBlockingStub(ledger), accessRefresh, SinkDeliveries.DEFAULT_POLL);
     }
 
     /** Runs again the pass of every run the store holds as RUNNING: runs a stopped process left behind. */
@@ -143,9 +150,27 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         runs.resumeInterrupted();
     }
 
-    /** Stops the passes in progress, leaving their runs RUNNING, and shuts down the channels. */
+    /**
+     * Starts delivering the recorded rows to the bound sinks, after refreshing
+     * the access of the connections that bindings with resolve_access deliver.
+     */
+    public void startDeliveries() {
+        deliveries.start();
+    }
+
+    /**
+     * The sink deliverer, for tests that run a round themselves.
+     *
+     * @return the deliverer
+     */
+    SinkDeliveries deliveries() {
+        return deliveries;
+    }
+
+    /** Stops the deliveries and the passes in progress, leaving their runs RUNNING, and shuts down the channels. */
     @Override
     public void close() {
+        deliveries.close();
         runs.close();
         connectors.close();
     }

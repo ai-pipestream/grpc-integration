@@ -22,13 +22,10 @@ import ai.pipestream.integration.v1.WatchRequest;
 import ai.pipestream.integration.v1.WatchResponse;
 import ai.pipestream.integration.v1.WatchRunResponse;
 import com.google.protobuf.Any;
-import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Timestamp;
-import com.google.rpc.RetryInfo;
 import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
-import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.ClientCallStreamObserver;
 import io.grpc.stub.ClientResponseObserver;
 import io.grpc.stub.StreamObserver;
@@ -36,7 +33,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
@@ -54,9 +50,6 @@ import java.util.concurrent.TimeUnit;
  * is left out of a checkpoint merge. Every other failure ends the feed.
  */
 final class WatchFeed {
-
-    private static final Duration FIRST_BACKOFF = Duration.ofSeconds(1);
-    private static final Duration MAX_BACKOFF = Duration.ofMinutes(1);
 
     /** What the run thread reads from an open stream. */
     private sealed interface Item {
@@ -113,7 +106,7 @@ final class WatchFeed {
      * @param firstOpen true when the run was just started, so skip_initial_pass applies
      */
     void run(ActiveRun run, boolean firstOpen) {
-        Duration backoff = FIRST_BACKOFF;
+        Duration backoff = Retries.FIRST_BACKOFF;
         boolean skipInitialPass = firstOpen && run.snapshot().getWatchRequest().getSkipInitialPass();
         while (true) {
             long passes = run.snapshot().getPasses();
@@ -121,15 +114,14 @@ final class WatchFeed {
                 stream(run, skipInitialPass);
             } catch (StatusRuntimeException e) {
                 Status.Code code = e.getStatus().getCode();
-                if (run.context.isCancelled()
-                        || (code != Status.Code.UNAVAILABLE && code != Status.Code.RESOURCE_EXHAUSTED)) {
+                if (run.context.isCancelled() || !Retries.retryable(code)) {
                     throw e;
                 }
                 if (run.snapshot().getPasses() > passes) {
-                    backoff = FIRST_BACKOFF;
+                    backoff = Retries.FIRST_BACKOFF;
                 }
-                pause(run.context, retryDelay(e).orElse(backoff));
-                backoff = backoff.multipliedBy(2).compareTo(MAX_BACKOFF) > 0 ? MAX_BACKOFF : backoff.multipliedBy(2);
+                pause(run.context, Retries.delay(e).orElse(backoff));
+                backoff = Retries.next(backoff);
             }
             skipInitialPass = false;
         }
@@ -358,28 +350,6 @@ final class WatchFeed {
     /** Identifies a scope by kind and native id. */
     private static String key(EntityRef ref) {
         return ref.getKind() + "\u0000" + ref.getNativeId();
-    }
-
-    /** The delay a RetryInfo detail of the failure asks for. */
-    private static Optional<Duration> retryDelay(StatusRuntimeException failure) {
-        com.google.rpc.Status status = StatusProto.fromThrowable(failure);
-        if (status == null) {
-            return Optional.empty();
-        }
-        for (Any detail : status.getDetailsList()) {
-            if (detail.is(RetryInfo.class)) {
-                try {
-                    RetryInfo retry = detail.unpack(RetryInfo.class);
-                    if (retry.hasRetryDelay()) {
-                        return Optional.of(Duration.ofSeconds(retry.getRetryDelay().getSeconds(),
-                                retry.getRetryDelay().getNanos()));
-                    }
-                } catch (InvalidProtocolBufferException e) {
-                    return Optional.empty();
-                }
-            }
-        }
-        return Optional.empty();
     }
 
     /** Waits for a delay; ends early with CANCELLED when the run is cancelled. */
