@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package ai.pipestream.okf.test.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option java_multiple_files = true;
+option java_package = "ai.pipestream.okf.test.v1";
+
+// A page payload the OKF rule tests map.
+message TestPage {
+  // Page id.
+  string id = 1;
+  // Page title.
+  string title = 2;
+  // Page state.
+  TestState state = 3;
+  // Page body.
+  bytes body = 4;
+  // Last change.
+  google.protobuf.Timestamp updated = 5;
+  // Labels on the page.
+  repeated TestLabel labels = 6;
+  // A score.
+  double score = 7;
+}
+
+// A label on a test page.
+message TestLabel {
+  // Label name.
+  string name = 1;
+  // Who added it.
+  string owner = 2;
+}
+
+// State of a test page.
+enum TestState {
+  // Not set.
+  TEST_STATE_UNSPECIFIED = 0;
+  // Current.
+  TEST_STATE_CURRENT = 1;
+  // Archived.
+  TEST_STATE_ARCHIVED = 2;
+}

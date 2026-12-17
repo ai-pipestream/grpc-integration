@@ -33,7 +33,7 @@ Group `ai.pipestream.integration`, version `0.1.0-SNAPSHOT`.
 | `grpc-integration-entity` | | The contract's `EntityService` as a library: it resolves a saved connection from the catalog (secrets included, for the connector alone), runs the PRE hooks registered around the action and calls the connector. Serves `ListActions`, `ProbeConnection`, `DiscoverEntities`, `FetchEntity`, `WriteEntity`, `InvokeEntityAction` and runs (`StartExtract`, `StartWatch`, `GetRun`, `ListRuns`, `WatchRun`, `CancelRun`); the other rpcs answer UNIMPLEMENTED until they are built. A pass begins on the ledger, records every change, marks the rows of entity errors seen, reconciles the scopes listed in full when asked or reswept (and, on a watch run with `full_pass_interval`, after a full pass), and merges its cursors into the checkpoint. A watch run keeps the connector's `WatchChanges` open, acks every frame once recorded, records each pass under its own id (`<run>-pass-<n>`) and opens the stream again from the checkpoint after UNAVAILABLE or RESOURCE_EXHAUSTED and when a scope it covers is deleted. Runs and their logs are kept in memory or in SQLite (`INTEGRATION_RUN_JDBC_URL`); a run left RUNNING by a stopped process starts again when the next one starts. It records what a connector emits on the ledger: it checks each entity against its kind, sets the fingerprint (and the revision when the source has none), stores write receipts and marks the echo of a write as `self_write`. The current envelope of every row it writes, payload included, is kept in the payload store (`INTEGRATION_PAYLOAD_JDBC_URL`, memory or SQLite), and a new revision or a delete of an access control refreshes the access of the rows it guards (`RefreshAccess`). POST hooks registered on EXTRACT run on every recorded connector change of a run or a custom action (not on self_write or access_only changes, and once per revision and hook version, per content revision when content_keyed); their outputs are recorded with lineage under a guard on the source, the hook's earlier outputs from that entity which the run did not emit again are deleted (found through `ListAssets` `derived_from` and `producer_id`), and the completed run is kept in `Asset.hook_runs`. A failed hook fails the run or the action unless its failure policy is CONTINUE. An action called with a hook's chain token (`x-integration-hook-chain`) is refused with `HOOK_REENTRANT`. Once started, it delivers the recorded rows to the sinks bound in the catalog (`SinkService.Deliver`, one delivery in flight per binding): the rows due for each binding (`UndeliveredFilter`), a derived row only once its sources are no longer due, with the binding's settings and secrets, the last acknowledged accession as `base`, the sources' accessions and, for a binding with `resolve_access`, the guarding access-control entities. Each outcome is recorded (`RecordDelivery`); UNAVAILABLE and RESOURCE_EXHAUSTED pause the binding with backoff, any other status fails the delivery for good. A row whose envelope is not in the payload store is fetched again through the connector and recorded (NOT_FOUND as a delete). The stale access of a connection a `resolve_access` binding delivers is refreshed when a run starts and when the process starts. |
 | `grpc-integration-host` | 9098 | The core process: `CatalogService`, `EntityService`, `LedgerService` and `LedgerWriteService` on one port, with health and reflection. |
 | `grpc-sync-service` | 9097 | Asset ledger plus `ConnectionService`. Memory or SQLite. |
-| `grpc-integration-sinks` | 9099 | The platform's own sinks, one per process (`SINK_ID` = `filesystem`, `s3`, `kafka` or `okf`; `SINK_GRPC_PORT`), registered with `CatalogService.RegisterSink`. Each delivery is written as an `ai.pipestream.integration.sinks.v1.SinkRecord` (the change, and the guarding access controls for a `resolve_access` binding). The filesystem and S3 sinks keep the latest record of each entity at `{prefix}/{connector}/{connection}/{kind}/{native_id}.pb` (a delete replaces it with the delete) through the output SPI; the Kafka sink sends one record per delivery keyed by the asset id, through an idempotent producer with `acks=all`. Settings and secrets are typed per binding (`FilesystemSinkSettings`, `S3SinkSettings` and `S3SinkSecrets`, `KafkaSinkSettings` and `KafkaSinkSecrets`). The OKF sink keeps the latest change of each entity (in memory, or in SQLite at `SINK_STATE_JDBC_URL`) and writes one OKF v0.2 bundle per connection (`okf/` tree, `bundle.zip`, `bundle.warc.gz`) at `{prefix}/{connector}/{connection}` in a directory or bucket once the connection's deliveries are quiet (`OkfSinkSettings.quiet`, 30 s) or have waited `max_delay` (10 min); entries come from the `OkfEntityMapper` each connector registers, found on the classpath and in the jars of `SINK_PLUGIN_DIR`, and a deleted entity stays as a deprecated concept. Write failures that may pass answer `UNAVAILABLE`, so the core sends them again; the rest fail the delivery for good. |
+| `grpc-integration-sinks` | 9099 | The platform's own sinks, one per process (`SINK_ID` = `filesystem`, `s3`, `kafka` or `okf`; `SINK_GRPC_PORT`), registered with `CatalogService.RegisterSink`. Each delivery is written as an `ai.pipestream.integration.sinks.v1.SinkRecord` (the change, and the guarding access controls for a `resolve_access` binding). The filesystem and S3 sinks keep the latest record of each entity at `{prefix}/{connector}/{connection}/{kind}/{native_id}.pb` (a delete replaces it with the delete) through the output SPI; the Kafka sink sends one record per delivery keyed by the asset id, through an idempotent producer with `acks=all`. Settings and secrets are typed per binding (`FilesystemSinkSettings`, `S3SinkSettings` and `S3SinkSecrets`, `KafkaSinkSettings` and `KafkaSinkSecrets`). The OKF sink maps each delivered entity to an `ai.pipestream.okf.v1.OkfEntry` with its connector's CEL rules and keeps the latest entry of each entity (in memory, or in SQLite at `SINK_STATE_JDBC_URL`) and writes one OKF v0.2 bundle per connection (`okf/` tree, `bundle.zip`, `bundle.warc.gz`) at `{prefix}/{connector}/{connection}` in a directory or bucket once the connection's deliveries are quiet (`OkfSinkSettings.quiet`, 30 s) or have waited `max_delay` (10 min); the rules are the connectors' rule files in `SINK_PLUGIN_DIR` (required; see OKF rule files below), a delivery the rules cannot map answers `INVALID_ARGUMENT`, a connector with no rule file answers `FAILED_PRECONDITION`, and a deleted entity stays as a deprecated concept. Write failures that may pass answer `UNAVAILABLE`, so the core sends them again; the rest fail the delivery for good. |
 | `grpc-okf` | | Writer for Open Knowledge Format v0.2 bundles and a sibling WARC 1.1 archive. Sources plug in through `OkfCatalogSource`. Test fixtures carry a WARC parser. |
 | `grpc-output-spi` | | Output seam. Pick a store (filesystem, S3) and formats (OKF, protobuf, JSON, plus source formats). |
 | `grpc-output-filesystem` | | Writes artifacts to a local directory. |
@@ -50,11 +50,49 @@ All of them are `java.util.ServiceLoader` registrations under
 | Interface | Module | What a connector registers |
 |---|---|---|
 | `ai.pipestream.okf.OkfCatalogSource` | `grpc-okf` | How its crawl maps to an OKF catalog. |
-| `ai.pipestream.okf.OkfEntityMapper` | `grpc-okf` | How its entities (`integration.v1.Entity` with its payload types) map to OKF catalog entries, for the OKF sink. |
 | `ai.pipestream.output.OutputFormat` | `grpc-output-spi` | Extra output formats (for example `microsoft-connector`). |
 | `ai.pipestream.output.OutputStore` | `grpc-output-spi` | Extra stores (filesystem and S3 ship here). |
 | `ai.pipestream.mcp.McpToolProvider` | `grpc-mcp` | Its MCP tools, built over a channel the server dials to the provider's target. |
 | `org.apache.kafka.connect.source.SourceConnector` | `grpc-connect` | Its connector, a subclass of `ChangeSourceConnector` whose task extends `ChangeSourceTask`. This is Kafka Connect's own plugin discovery. |
+
+## OKF rule files
+
+A connector maps its entities to OKF with CEL rules, not code. Its rule
+files go in the OKF sink's `SINK_PLUGIN_DIR`, two per connector:
+
+- `<connector_id>.okf.txtpb`: an `ai.pipestream.okf.v1.OkfMapping` in
+  protobuf text format. Each `OkfRule` sets the `OkfEntry` field its
+  `target` names (a dot path) to the value of its CEL `selector`, when its
+  optional CEL `filter` holds. `kinds` lists the rules per entity kind and
+  its payload type; `fallback_kinds` share the `fallback` rules, which see
+  no payload; `common` rules run after both. Kinds listed nowhere are not
+  written.
+- `<connector_id>.okf.binpb`: a `google.protobuf.FileDescriptorSet` of the
+  payload types and their imports (`buf build --type <payload_type> -o
+  <file>`). Imports the core already has, such as `integration.v1` and the
+  well-known types, resolve to the core's own descriptors.
+
+Rules see `entity` (the `integration.v1.Entity`), `payload` (the payload as
+its declared type), `actor` (the mapping's actor), `now` (when the delivery
+was kept) and `entry` (the entry built so far), the `cel.bind` macro, the
+CEL strings extension (`trim()`, `join()`, `replace()`, ...), the CEL lists
+extension (`flatten()`, `distinct()`, ...), and
+the functions `okf.segment(string)` (a safe path segment),
+`okf.sha256Hex(bytes)`, `okf.titleCase(string)` (`list_item` becomes
+`List Item`), `okf.enumName(message, field)`, `okf.iso(timestamp)` and
+`okf.double(double)`. `ai.pipestream.okf.OkfRuleFiles` loads and compiles
+the files, so a connector build can check its rules the same way the sink
+does.
+
+## protomolt
+
+`grpc-okf` runs CEL through protomolt's `protomolt-mapper-cel`
+(`ai.pipestream:protomolt-mapper-cel`, version `protomolt` in
+`gradle/libs.versions.toml`). Gradle looks for it in the local Maven
+repository first, so `./gradlew publishToMavenLocal` in a protomolt
+checkout is what a local build uses, and then in Maven Central's public
+snapshot repository (`https://central.sonatype.com/repository/maven-snapshots/`),
+so anyone can build this without credentials.
 
 ## Using it from a connector repo
 

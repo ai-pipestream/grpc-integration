@@ -90,11 +90,11 @@ message KafkaSinkSecrets {
   map<string, string> properties = 1;
 }
 
-// Settings of the OKF sink (sink_id "okf"). It keeps the latest change of
-// each delivered entity and writes one OKF v0.2 bundle per connection (the
-// concept tree under okf/, bundle.zip and bundle.warc.gz) at
-// {prefix}/{connector_id}/{connection_id} in its store. The entries come
-// from the OkfEntityMapper of the entity's connector; a deleted entity
+// Settings of the OKF sink (sink_id "okf"). It maps each delivered entity
+// with the OKF rules of its connector, keeps the latest entry of each
+// entity and writes one OKF v0.2 bundle per connection (the concept tree
+// under okf/, bundle.zip and bundle.warc.gz) at
+// {prefix}/{connector_id}/{connection_id} in its store. A deleted entity
 // stays in the bundle as a deprecated concept. A bundle is written once
 // deliveries for its connection have been quiet for `quiet`, or have kept
 // coming for `max_delay`.

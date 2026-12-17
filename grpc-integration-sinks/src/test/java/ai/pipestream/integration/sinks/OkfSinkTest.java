@@ -13,10 +13,6 @@ import ai.pipestream.integration.v1.ChangeOperation;
 import ai.pipestream.integration.v1.DeliverResponse;
 import ai.pipestream.integration.v1.Entity;
 import ai.pipestream.integration.v1.EntityRef;
-import ai.pipestream.okf.CatalogEntry;
-import ai.pipestream.okf.OkfActor;
-import ai.pipestream.okf.OkfConcept;
-import ai.pipestream.okf.OkfEntityMapper;
 import io.grpc.Status;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -27,14 +23,13 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
-import java.util.Optional;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-/** The OKF sink over SinkService, with a mapper for the fake connector. */
+/** The OKF sink over SinkService, with rules for the fake connector. */
 class OkfSinkTest {
 
     /** A clock tests move by hand. */
@@ -61,45 +56,6 @@ class OkfSinkTest {
         }
     }
 
-    /** Maps a page of the fake connector to one concept; other kinds stay out. */
-    private static final class PageMapper implements OkfEntityMapper {
-        @Override
-        public String connectorId() {
-            return "fake";
-        }
-
-        @Override
-        public Optional<CatalogEntry> entry(Entity entity) {
-            if (!entity.getRef().getKind().equals("page")) {
-                return Optional.empty();
-            }
-            String id = entity.getRef().getNativeId();
-            return Optional.of(CatalogEntry.notFetched("pages/" + id + ".md",
-                    OkfConcept.of("page").title("Page " + id).build(), "https://example.invalid/" + id,
-                    "text/html", "page"));
-        }
-
-        @Override
-        public String title() {
-            return "Fake crawl";
-        }
-
-        @Override
-        public String description() {
-            return "Pages of the fake connector.";
-        }
-
-        @Override
-        public String actor() {
-            return OkfActor.process("okf-sink-test");
-        }
-
-        @Override
-        public String software() {
-            return "okf-sink-test";
-        }
-    }
-
     @TempDir
     Path root;
 
@@ -110,7 +66,7 @@ class OkfSinkTest {
 
     @BeforeEach
     void start() throws Exception {
-        okf = new OkfSink(new MemoryOkfChanges(), List.of(new PageMapper()), clock);
+        okf = new OkfSink(new MemoryOkfEntryStore(), List.of(OkfTestRules.fake()), clock);
         sink = new SinkTestSupport(okf);
         settings = OkfSinkSettings.newBuilder().setFilesystem(FilesystemSinkSettings.newBuilder()
                 .setDirectory(root.toString()).setPrefix("bundles")).setQuiet(seconds(30)).setMaxDelay(seconds(300))
@@ -155,8 +111,9 @@ class OkfSinkTest {
 
         assertThat(bundle().resolve("bundle.zip")).isNotEmptyFile();
         assertThat(bundle().resolve("bundle.warc.gz")).isNotEmptyFile();
-        assertThat(concept("P1")).contains("Page P1");
+        assertThat(concept("P1")).contains("Page P1").contains("Seen at 1970-01-01T00:00:01Z");
         assertThat(concept("P2")).contains("Page P2");
+        assertThat(Files.readString(bundle().resolve("okf/index.md"), StandardCharsets.UTF_8)).contains("Fake crawl");
     }
 
     @Test
@@ -191,7 +148,7 @@ class OkfSinkTest {
     }
 
     @Test
-    void aConnectorWithoutAMapperOrABindingWithoutAStoreFailsForGood() throws Exception {
+    void aConnectorWithoutRulesOrABindingWithoutAStoreFailsForGood() throws Exception {
         EntityRef other = EntityRef.newBuilder().setConnectorId("other").setConnectionId("c").setKind("page")
                 .setNativeId("X").build();
 
@@ -204,5 +161,22 @@ class OkfSinkTest {
                 .containsExactlyInAnyOrder(
                         tuple("d1", Status.Code.FAILED_PRECONDITION.value()),
                         tuple("d2", Status.Code.INVALID_ARGUMENT.value()));
+    }
+
+    @Test
+    void anEntryTheWriterWouldRefuseIsRefusedAtDelivery() throws Exception {
+        List<DeliverResponse> answers = sink.deliver(
+                request("d1", settings, change(ChangeOperation.CHANGE_OPERATION_UPSERT, ref("untyped", "U1"), 1)),
+                request("d2", settings, change(ChangeOperation.CHANGE_OPERATION_UPSERT, ref("page", "P1"), 2)));
+
+        assertThat(answers).extracting(DeliverResponse::getDeliveryId, answer -> answer.getError().getCode())
+                .containsExactlyInAnyOrder(
+                        tuple("d1", Status.Code.INVALID_ARGUMENT.value()),
+                        tuple("d2", Status.Code.OK.value()));
+        assertThat(answers).filteredOn(answer -> answer.getDeliveryId().equals("d1")).singleElement()
+                .satisfies(answer -> assertThat(answer.getError().getMessage()).contains("untyped U1"));
+        clock.advance(Duration.ofSeconds(30));
+        okf.writeDue();
+        assertThat(concept("P1")).contains("Page P1");
     }
 }

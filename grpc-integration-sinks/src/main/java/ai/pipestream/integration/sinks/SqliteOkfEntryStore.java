@@ -1,7 +1,7 @@
 package ai.pipestream.integration.sinks;
 
-import ai.pipestream.integration.v1.Change;
 import ai.pipestream.integration.v1.EntityRef;
+import ai.pipestream.okf.v1.OkfEntry;
 import com.google.protobuf.InvalidProtocolBufferException;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -12,13 +12,14 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
-/** {@link OkfChanges} in a SQLite database. */
-final class SqliteOkfChanges implements OkfChanges {
+/** {@link OkfEntryStore} in a SQLite database. */
+final class SqliteOkfEntryStore implements OkfEntryStore {
 
     private final Connection db;
 
-    private SqliteOkfChanges(Connection db) {
+    private SqliteOkfEntryStore(Connection db) {
         this.db = db;
     }
 
@@ -29,7 +30,7 @@ final class SqliteOkfChanges implements OkfChanges {
      * @return the open store
      * @throws SQLException when the database cannot be opened
      */
-    static SqliteOkfChanges open(String jdbcUrl) throws SQLException {
+    static SqliteOkfEntryStore open(String jdbcUrl) throws SQLException {
         Objects.requireNonNull(jdbcUrl, "jdbcUrl");
         Connection db = DriverManager.getConnection(jdbcUrl);
         try {
@@ -38,21 +39,21 @@ final class SqliteOkfChanges implements OkfChanges {
                 statement.execute("PRAGMA synchronous=FULL");
                 statement.execute("PRAGMA busy_timeout=5000");
                 statement.execute("""
-                        CREATE TABLE IF NOT EXISTS okf_changes (
+                        CREATE TABLE IF NOT EXISTS okf_entries (
                           binding_id TEXT NOT NULL,
                           asset_id TEXT NOT NULL,
                           connector_id TEXT NOT NULL,
                           connection_id TEXT NOT NULL,
-                          change BLOB NOT NULL,
+                          entry BLOB NOT NULL,
                           PRIMARY KEY (binding_id, asset_id)
                         )
                         """);
                 statement.execute("""
-                        CREATE INDEX IF NOT EXISTS okf_changes_by_connection
-                          ON okf_changes (binding_id, connector_id, connection_id, asset_id)
+                        CREATE INDEX IF NOT EXISTS okf_entries_by_connection
+                          ON okf_entries (binding_id, connector_id, connection_id, asset_id)
                         """);
             }
-            return new SqliteOkfChanges(db);
+            return new SqliteOkfEntryStore(db);
         } catch (SQLException e) {
             db.close();
             throw e;
@@ -60,44 +61,42 @@ final class SqliteOkfChanges implements OkfChanges {
     }
 
     @Override
-    public synchronized void put(String bindingId, Change change) {
-        EntityRef ref = change.getEntity().getRef();
-        String assetId = SinkRecords.assetId(ref);
-        Change kept = OkfChanges.kept(previous(bindingId, assetId), change);
+    public synchronized void put(String bindingId, EntityRef ref, OkfEntry entry) {
         try (PreparedStatement statement = db.prepareStatement("""
-                INSERT INTO okf_changes (binding_id, asset_id, connector_id, connection_id, change)
+                INSERT INTO okf_entries (binding_id, asset_id, connector_id, connection_id, entry)
                 VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT (binding_id, asset_id) DO UPDATE SET change = excluded.change
+                ON CONFLICT (binding_id, asset_id) DO UPDATE SET entry = excluded.entry
                 """)) {
             statement.setString(1, bindingId);
-            statement.setString(2, assetId);
+            statement.setString(2, SinkRecords.assetId(ref));
             statement.setString(3, ref.getConnectorId());
             statement.setString(4, ref.getConnectionId());
-            statement.setBytes(5, kept.toByteArray());
+            statement.setBytes(5, entry.toByteArray());
             statement.executeUpdate();
         } catch (SQLException e) {
-            throw failed("keep a change", e);
-        }
-    }
-
-    private Change previous(String bindingId, String assetId) {
-        try (PreparedStatement statement = db.prepareStatement(
-                "SELECT change FROM okf_changes WHERE binding_id = ? AND asset_id = ?")) {
-            statement.setString(1, bindingId);
-            statement.setString(2, assetId);
-            try (ResultSet result = statement.executeQuery()) {
-                return result.next() ? Change.parseFrom(result.getBytes(1)) : null;
-            }
-        } catch (SQLException | InvalidProtocolBufferException e) {
-            throw failed("read a change", e);
+            throw failed("keep an entry", e);
         }
     }
 
     @Override
-    public synchronized List<Change> connection(String bindingId, String connectorId, String connectionId) {
-        List<Change> found = new ArrayList<>();
+    public synchronized Optional<OkfEntry> get(String bindingId, EntityRef ref) {
+        try (PreparedStatement statement = db.prepareStatement(
+                "SELECT entry FROM okf_entries WHERE binding_id = ? AND asset_id = ?")) {
+            statement.setString(1, bindingId);
+            statement.setString(2, SinkRecords.assetId(ref));
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? Optional.of(OkfEntry.parseFrom(result.getBytes(1))) : Optional.empty();
+            }
+        } catch (SQLException | InvalidProtocolBufferException e) {
+            throw failed("read an entry", e);
+        }
+    }
+
+    @Override
+    public synchronized List<OkfEntry> connection(String bindingId, String connectorId, String connectionId) {
+        List<OkfEntry> found = new ArrayList<>();
         try (PreparedStatement statement = db.prepareStatement("""
-                SELECT change FROM okf_changes
+                SELECT entry FROM okf_entries
                 WHERE binding_id = ? AND connector_id = ? AND connection_id = ? ORDER BY asset_id
                 """)) {
             statement.setString(1, bindingId);
@@ -105,11 +104,11 @@ final class SqliteOkfChanges implements OkfChanges {
             statement.setString(3, connectionId);
             try (ResultSet result = statement.executeQuery()) {
                 while (result.next()) {
-                    found.add(Change.parseFrom(result.getBytes(1)));
+                    found.add(OkfEntry.parseFrom(result.getBytes(1)));
                 }
             }
         } catch (SQLException | InvalidProtocolBufferException e) {
-            throw failed("read a connection's changes", e);
+            throw failed("read a connection's entries", e);
         }
         return found;
     }

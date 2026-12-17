@@ -1,0 +1,54 @@
+syntax = "proto3";
+
+package ai.pipestream.okf.v1;
+
+option java_multiple_files = true;
+option java_package = "ai.pipestream.okf.v1";
+
+// How one connector's entities become OKF entries.
+message OkfMapping {
+  // Connector (Entity.ref.connector_id).
+  string connector_id = 1;
+  // Actor name, bound as `actor` in every rule.
+  string actor = 2;
+  // Bundle title, description and software.
+  OkfBundleInfo bundle = 3;
+  // Rules per entity kind.
+  repeated OkfKindMapping kinds = 4;
+  // Kinds the fallback rules write; their payload is not unpacked.
+  repeated string fallback_kinds = 5;
+  // Rules for the fallback kinds.
+  repeated OkfRule fallback = 6;
+  // Rules applied to every entry after its kind's rules.
+  repeated OkfRule common = 7;
+}
+
+// Bundle-level fields.
+message OkfBundleInfo {
+  // Bundle title.
+  string title = 1;
+  // Bundle description.
+  string description = 2;
+  // Producing software.
+  string software = 3;
+}
+
+// Rules for one entity kind.
+message OkfKindMapping {
+  // Entity kind (Entity.ref.kind).
+  string kind = 1;
+  // Full name of the payload message.
+  string payload_type = 2;
+  // Rules, in order.
+  repeated OkfRule rules = 3;
+}
+
+// Sets one field of the entry from a CEL expression.
+message OkfRule {
+  // Boolean CEL expression; the rule is skipped when it is false. Empty applies always.
+  string filter = 1;
+  // CEL value expression.
+  string selector = 2;
+  // Field path in OkfEntry, such as "concept.title".
+  string target = 3;
+}

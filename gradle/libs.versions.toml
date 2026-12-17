@@ -1,6 +1,7 @@
 [versions]
 grpc = "1.86.0"
 protobuf = "4.36.2"
+protomolt = "0.1.0-SNAPSHOT"
 jackson = "2.23.0"
 log4j = "2.26.1"
 junit = "5.14.5"
@@ -14,6 +15,7 @@ reactor = "2026.0.0"
 awssdk = "2.60.4"
 
 [libraries]
+protomolt-mapper-cel = { module = "ai.pipestream:protomolt-mapper-cel", version.ref = "protomolt" }
 grpc-bom = { module = "io.grpc:grpc-bom", version.ref = "grpc" }
 grpc-netty-shaded = { module = "io.grpc:grpc-netty-shaded", version.ref = "grpc" }
 grpc-protobuf = { module = "io.grpc:grpc-protobuf", version.ref = "grpc" }

@@ -1,0 +1,184 @@
+syntax = "proto3";
+
+package ai.pipestream.okf.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option java_multiple_files = true;
+option java_package = "ai.pipestream.okf.v1";
+
+// One file of a knowledge bundle: a concept and the resource it describes.
+message OkfEntry {
+  // Bundle-relative path of the concept file, ending in ".md".
+  string path = 1;
+  // The concept.
+  OkfConcept concept = 2;
+  // URI of the resource, written as WARC-Target-URI.
+  string target_uri = 3;
+  // Media type of the resource.
+  string media_type = 4;
+  // The resource's bytes as read; absent when they were not read.
+  optional bytes resource_body = 5;
+  // Kind that groups entries in indexes and collection pages.
+  string kind = 6;
+}
+
+// An OKF v0.2 concept.
+message OkfConcept {
+  // Concept type, such as "Page".
+  string type = 1;
+  // Title.
+  string title = 2;
+  // One-line description.
+  string description = 3;
+  // URI of the resource the concept describes.
+  string resource = 4;
+  // Tags.
+  repeated string tags = 5;
+  // Where the content came from.
+  repeated OkfSource sources = 6;
+  // Period the usage counts cover.
+  OkfUsageWindow usage_window = 7;
+  // How the content was produced.
+  OkfGenerated generated = 8;
+  // Verifications of the content.
+  repeated OkfVerified verified = 9;
+  // Lifecycle status.
+  OkfStatus status = 10;
+  // Time after which the concept is stale.
+  google.protobuf.Timestamp stale_after = 11;
+  // Runtime of a skill concept.
+  string runtime = 12;
+  // Parameters of a skill concept.
+  repeated OkfParameter parameters = 13;
+  // Computation of a skill concept.
+  string computation = 14;
+  // Executor of a skill concept.
+  OkfExecutor executor = 15;
+  // Attester of a skill concept.
+  OkfAttester attester = 16;
+  // Extra frontmatter keys, in order; a key with an empty value is not written.
+  repeated OkfAttribute attributes = 17;
+  // The concept body.
+  OkfBody body = 18;
+}
+
+// Lifecycle status of a concept.
+enum OkfStatus {
+  // No status.
+  OKF_STATUS_UNSPECIFIED = 0;
+  // draft.
+  OKF_STATUS_DRAFT = 1;
+  // stable.
+  OKF_STATUS_STABLE = 2;
+  // deprecated.
+  OKF_STATUS_DEPRECATED = 3;
+}
+
+// One source of a concept.
+message OkfSource {
+  // Source id.
+  string id = 1;
+  // Source resource URI.
+  string resource = 2;
+  // Source title.
+  string title = 3;
+  // Source author.
+  string author = 4;
+  // Times the source was used; absent when not counted.
+  optional int64 usage_count = 5;
+  // When the source last changed.
+  google.protobuf.Timestamp last_modified = 6;
+  // Period the usage count covers.
+  OkfUsageWindow usage_window = 7;
+}
+
+// A period.
+message OkfUsageWindow {
+  // Start.
+  google.protobuf.Timestamp from = 1;
+  // End.
+  google.protobuf.Timestamp to = 2;
+}
+
+// Who produced the content and when.
+message OkfGenerated {
+  // Producer.
+  string by = 1;
+  // Time produced.
+  google.protobuf.Timestamp at = 2;
+}
+
+// Who verified the content and when.
+message OkfVerified {
+  // Verifier.
+  string by = 1;
+  // Time verified.
+  google.protobuf.Timestamp at = 2;
+}
+
+// A skill parameter.
+message OkfParameter {
+  // Name.
+  string name = 1;
+  // Type.
+  string type = 2;
+  // Whether the parameter is required.
+  bool required = 3;
+}
+
+// A skill executor.
+message OkfExecutor {
+  // Executor resource URI.
+  string resource = 1;
+  // Receipt fields.
+  repeated string receipt = 2;
+}
+
+// A skill attester.
+message OkfAttester {
+  // Attester resource URI.
+  string resource = 1;
+}
+
+// An extra frontmatter key.
+message OkfAttribute {
+  // Key.
+  string key = 1;
+  // Value.
+  string value = 2;
+}
+
+// A concept body: text, facts, tables.
+message OkfBody {
+  // Text, verbatim.
+  string text = 1;
+  // Label and value pairs.
+  repeated OkfFact facts = 2;
+  // Tables.
+  repeated OkfTable tables = 3;
+}
+
+// A label and its value, verbatim.
+message OkfFact {
+  // Label.
+  string label = 1;
+  // Value.
+  string value = 2;
+}
+
+// A table.
+message OkfTable {
+  // Heading; none when empty.
+  string heading = 1;
+  // Column headers.
+  repeated string columns = 2;
+  // Rows, one cell per column.
+  repeated OkfRow rows = 3;
+}
+
+// A table row.
+message OkfRow {
+  // Cells.
+  repeated string cells = 1;
+}
