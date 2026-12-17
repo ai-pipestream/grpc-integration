@@ -8,7 +8,14 @@ ARG GRADLE_MAX_WORKERS=2
 ENV JAVA_TOOL_OPTIONS="-XX:ActiveProcessorCount=2"
 WORKDIR /src
 COPY . .
-RUN --mount=type=cache,target=/root/.gradle ./gradlew --no-daemon --max-workers=${GRADLE_MAX_WORKERS} build :grpc-mcp:installDist && \
+# On the Forgejo runners, container-smoke.yml passes the runner image's Gradle
+# policy (init.d/forgejo-maven.gradle) as the gradle-init secret, so Maven
+# Central and the plugin portal resolve through the Reposilite cache
+# (maven.rokkon.com) as they do outside Docker. Without it, the build
+# resolves from Central directly.
+RUN --mount=type=cache,target=/root/.gradle \
+    --mount=type=secret,id=gradle-init,target=/root/.gradle/init.d/forgejo-maven.gradle \
+    ./gradlew --no-daemon --max-workers=${GRADLE_MAX_WORKERS} build :grpc-mcp:installDist && \
     test -n "$(find . -path '*/build/test-results/test/TEST-*.xml' -print -quit)" && \
     find . -path '*/build/test-results/test/TEST-*.xml' -exec awk -F '"' \
     '/<testsuite / { for (i=1; i<NF; i++) { if ($i ~ / tests=$/) tests+=$(i+1); if ($i ~ / failures=$/) failures+=$(i+1); if ($i ~ / errors=$/) errors+=$(i+1); if ($i ~ / skipped=$/) skipped+=$(i+1) } } END { printf "CONTAINER_TEST_TOTAL tests=%d failures=%d errors=%d skipped=%d\n", tests, failures, errors, skipped; if (tests == 0 || failures != 0 || errors != 0) exit 1 }' {} +

@@ -32,7 +32,9 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Records on the ledger the changes a connector emits: it checks each entity
@@ -94,6 +96,23 @@ final class EntityRecorder {
         }
     }
 
+    /** How many locks the entities are spread over. */
+    private static final int STRIPES = 64;
+
+    /**
+     * Held from the ledger write of a row until its envelope is kept, so a
+     * reader of the payload store never sees a row the ledger answers with
+     * the envelope of its revision still to come. Shared by every recorder
+     * of the process, as recorders of one ledger share its payload store.
+     */
+    private static final ReentrantLock[] STRIPE_LOCKS = new ReentrantLock[STRIPES];
+
+    static {
+        for (int i = 0; i < STRIPES; i++) {
+            STRIPE_LOCKS[i] = new ReentrantLock();
+        }
+    }
+
     private final Catalog catalog;
     private final LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledger;
     private final PayloadStore payloads;
@@ -110,6 +129,30 @@ final class EntityRecorder {
         this.catalog = catalog;
         this.ledger = ledger;
         this.payloads = payloads;
+    }
+
+    /**
+     * Reads what depends on an entity's envelope once no write of its row is
+     * half done: a write in progress is waited for, and none starts until the
+     * read returns.
+     *
+     * @param ref the entity
+     * @param read reads the payload store, and what goes with it
+     * @param <T> what the read returns
+     * @return what the read returned
+     */
+    <T> T settled(EntityRef ref, Supplier<T> read) {
+        ReentrantLock lock = stripe(ref);
+        lock.lock();
+        try {
+            return read.get();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private static ReentrantLock stripe(EntityRef ref) {
+        return STRIPE_LOCKS[Math.floorMod(ref.hashCode(), STRIPES)];
     }
 
     /**
@@ -206,14 +249,21 @@ final class EntityRecorder {
 
     private Recorded write(Change change, RecordAssetRequest request) {
         RecordAssetResponse recorded;
+        boolean accessOnly;
+        ReentrantLock lock = stripe(change.getEntity().getRef());
+        lock.lock();
         try {
-            recorded = ledger.recordAsset(request);
-        } catch (StatusRuntimeException e) {
-            throw conflict(change.getEntity().getRef(), e).orElseThrow(() -> e);
+            try {
+                recorded = ledger.recordAsset(request);
+            } catch (StatusRuntimeException e) {
+                throw conflict(change.getEntity().getRef(), e).orElseThrow(() -> e);
+            }
+            accessOnly = recorded.getAccessWritten() && !recorded.getWritten();
+            keep(change.getEntity(), recorded, accessOnly);
+        } finally {
+            lock.unlock();
         }
         boolean written = recorded.getWritten();
-        boolean accessOnly = recorded.getAccessWritten() && !written;
-        keep(change.getEntity(), recorded, accessOnly);
         return new Recorded(change.toBuilder()
                 .setSelfWrite(written && recorded.getAsset().getSelfWrite())
                 .setAccessOnly(accessOnly)
