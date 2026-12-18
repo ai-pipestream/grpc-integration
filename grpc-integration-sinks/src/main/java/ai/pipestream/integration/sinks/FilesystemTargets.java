@@ -10,7 +10,6 @@ import java.io.IOException;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
-import java.util.Map;
 
 /** The filesystem sink's store: a directory on the sink's host. */
 final class FilesystemTargets implements OutputTargets {
@@ -36,8 +35,7 @@ final class FilesystemTargets implements OutputTargets {
         }
         FilesystemOutputStore store;
         try {
-            store = new FilesystemOutputStore(Path.of(config.getDirectory()));
-            store.open(Map.of());
+            store = FilesystemOutputStore.open(Path.of(config.getDirectory()));
         } catch (InvalidPathException e) {
             throw SinkFailure.invalid("settings.directory is not a path: " + e.getMessage());
         } catch (IOException e) {

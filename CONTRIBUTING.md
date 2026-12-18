@@ -8,7 +8,7 @@ comments that pass lint, tests that do not need the internet.
 
 ```
 ./gradlew build          # unit tests + javadoc (-Xdoclint:all -Xwerror)
-buf lint                 # STANDARD + COMMENTS on grpc-sync-api and grpc-integration-api
+buf lint                 # STANDARD + COMMENTS on every module in buf.yaml
 ```
 
 `buf` is not a Gradle plugin here (codegen stays protoc). Install from
@@ -24,17 +24,15 @@ needed.
 ## Rules that already bit us
 
 - **Source-neutral.** No module here depends on a source API or imports a
-  source proto. Source-specific keys, OKF catalog mapping, output
-  formats, MCP tools, and Kafka Connect sources live in the connector
-  repos and register through `OkfCatalogSource`, `OutputFormat`,
-  `McpToolProvider`, or Kafka Connect's `SourceConnector` ServiceLoader
-  entries.
+  source proto. Connectors serve `ConnectorService` over gRPC; their OKF
+  mappings are CEL rule files and their MCP tools register through the
+  `McpToolProvider` ServiceLoader entry.
 - **No JSON bridge** on the typed gRPC path. Domain messages stay
   protobuf. `McpJson` is for the MCP edge only.
-- **Do not invent shared modules.** The connection catalog and ledger
-  live behind `ConnectionService` / `SyncTableService` gRPC; callers do
-  not open the store. The output SPI plus filesystem / S3 ServiceLoader
-  jars is the destination seam; do not fold a store into a connector.
+- **Do not invent shared modules.** The catalog and ledger live behind
+  `CatalogService` / `LedgerService` gRPC; callers do not open the store.
+  Destinations are sinks behind `SinkService`; do not fold a store into a
+  connector.
 - **No backward compatibility.** Nothing has been released. Change or
   remove fields, rpcs and settings outright: no deprecated fields,
   reserved numbers, aliases, fallbacks or legacy modes.

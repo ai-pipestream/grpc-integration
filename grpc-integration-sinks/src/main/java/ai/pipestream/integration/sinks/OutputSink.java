@@ -3,7 +3,7 @@ package ai.pipestream.integration.sinks;
 import ai.pipestream.integration.v1.DeliverRequest;
 import ai.pipestream.integration.v1.DeliveryAck;
 import ai.pipestream.integration.v1.SinkDescriptor;
-import ai.pipestream.output.ProtobufOutputFormat;
+import ai.pipestream.output.OutputObject;
 import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -11,14 +11,15 @@ import java.util.concurrent.Executors;
 
 /**
  * Keeps the latest {@code SinkRecord} of each delivered entity in an output
- * store, as {@code .pb} through the protobuf output format, at
- * {@link SinkRecords#key}. The ack's receipt is the object key.
+ * store, as protobuf bytes at {@link SinkRecords#key} plus {@code .pb}. The ack's receipt is the object key.
  */
 final class OutputSink implements DeliverySink {
 
     private final OutputTargets targets;
     private final BindingCache<OutputTarget> open;
-    private final ProtobufOutputFormat format = new ProtobufOutputFormat();
+    /** Media type of a written record. */
+    static final String MEDIA_TYPE = "application/x-protobuf";
+
     private final ExecutorService writes = Executors.newVirtualThreadPerTaskExecutor();
 
     /**
@@ -54,13 +55,13 @@ final class OutputSink implements DeliverySink {
             throw SinkFailure.invalid("the delivery carries no entity");
         }
         OutputTarget target = open.get(request.getBindingId(), request.getSettings(), request.getSecrets());
-        String key = SinkRecords.key(target.prefix(), request.getChange().getEntity().getRef());
+        String key = SinkRecords.key(target.prefix(), request.getChange().getEntity().getRef()) + ".pb";
         try {
-            format.emit(target.store(), SinkRecords.of(request), key);
+            target.store().put(OutputObject.of(key, SinkRecords.of(request).toByteArray(), MEDIA_TYPE));
         } catch (IOException | RuntimeException e) {
             throw new SinkFailure(targets.status(e));
         }
-        return DeliveryAck.newBuilder().setReceipt(key + ".pb").build();
+        return DeliveryAck.newBuilder().setReceipt(key).build();
     }
 
     @Override

@@ -22,8 +22,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - mode: sync
-            dockerfile: Dockerfile.sync
           - mode: integration
             dockerfile: Dockerfile.integration
           - mode: sinks

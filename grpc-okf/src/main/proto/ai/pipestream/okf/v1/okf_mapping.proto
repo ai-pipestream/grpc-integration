@@ -41,6 +41,10 @@ message OkfKindMapping {
   string payload_type = 2;
   // Rules, in order.
   repeated OkfRule rules = 3;
+  // True: the sink reads the entity's content bytes (inline, or through
+  // EntityService.ReadContent) and the rules see them as `content`. False:
+  // `content` is empty.
+  bool reads_content = 4;
 }
 
 // Sets one field of the entry from a CEL expression.

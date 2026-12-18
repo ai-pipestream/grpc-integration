@@ -9,9 +9,8 @@ import java.util.List;
  * Contributes source-specific MCP tools to the combined {@link McpServerMain}
  * endpoint. Implementations live in the connector repos (for example
  * {@code grpc-confluence-mcp}) and register through
- * {@code META-INF/services/ai.pipestream.mcp.McpToolProvider}, the same
- * {@link java.util.ServiceLoader} pattern as {@code OkfCatalogSource} and
- * {@code OutputFormat}. A deployment picks its tools by putting provider
+ * {@code META-INF/services/ai.pipestream.mcp.McpToolProvider}
+ * ({@link java.util.ServiceLoader}). A deployment picks its tools by putting provider
  * jars on the classpath; the server itself imports no source API.
  *
  * <p>The server dials one plaintext channel per provider, to

@@ -18,6 +18,7 @@ import ai.pipestream.okf.v1.OkfEntry;
 import ai.pipestream.okf.v1.OkfStatus;
 import ai.pipestream.output.ObjectKeys;
 import com.google.protobuf.Any;
+import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Timestamp;
 import io.grpc.Status;
@@ -42,7 +43,8 @@ import java.util.concurrent.TimeUnit;
  * delivery is acked once its entry is kept; the bundle is written when the
  * connection's deliveries have been quiet, or have kept coming too long
  * (OkfSinkSettings). A deleted entity stays in the bundle as a deprecated
- * concept. The receipt is where the bundle is written.
+ * concept. The receipt is where the bundle is written. For kinds whose
+ * rules read content, the entity's bytes are read before it is mapped.
  */
 final class OkfSink implements DeliverySink {
 
@@ -79,6 +81,7 @@ final class OkfSink implements DeliverySink {
 
     private final OkfEntryStore entries;
     private final Map<String, OkfRules> rules;
+    private final EntityContent content;
     private final Clock clock;
     private final BindingCache<OutputTarget> targets = new BindingCache<>(OkfSink::open);
     private final Map<Bundle, Pending> pending = new HashMap<>();
@@ -91,10 +94,11 @@ final class OkfSink implements DeliverySink {
      *
      * @param entries where the latest entries are kept
      * @param rules the rules, one per connector
+     * @param content reads the bytes of entities whose rules read content
      * @return the sink
      */
-    static OkfSink start(OkfEntryStore entries, List<OkfRules> rules) {
-        OkfSink sink = new OkfSink(entries, rules, Clock.systemUTC());
+    static OkfSink start(OkfEntryStore entries, List<OkfRules> rules, EntityContent content) {
+        OkfSink sink = new OkfSink(entries, rules, content, Clock.systemUTC());
         sink.writes.scheduleWithFixedDelay(sink::writeDue, 1, 1, TimeUnit.SECONDS);
         return sink;
     }
@@ -104,10 +108,12 @@ final class OkfSink implements DeliverySink {
      *
      * @param entries where the latest entries are kept
      * @param rules the rules, one per connector
+     * @param content reads the bytes of entities whose rules read content
      * @param clock the time deliveries and bundles are judged by
      */
-    OkfSink(OkfEntryStore entries, List<OkfRules> rules, Clock clock) {
+    OkfSink(OkfEntryStore entries, List<OkfRules> rules, EntityContent content, Clock clock) {
         this.entries = entries;
+        this.content = content;
         this.clock = clock;
         Map<String, OkfRules> byConnector = new HashMap<>();
         for (OkfRules connector : rules) {
@@ -217,7 +223,8 @@ final class OkfSink implements DeliverySink {
         boolean delete = change.getOperation() == ChangeOperation.CHANGE_OPERATION_DELETE;
         Optional<OkfEntry> entry;
         if (entity.hasPayload()) {
-            entry = mapped(connector, entity, now);
+            entry = mapped(connector, entity, connector.readsContent(entity.getRef().getKind())
+                    ? content.read(entity) : ByteString.EMPTY, now);
         } else if (delete) {
             entry = entries.get(bindingId, entity.getRef());
         } else {
@@ -230,9 +237,10 @@ final class OkfSink implements DeliverySink {
                 .setStatus(OkfStatus.OKF_STATUS_DEPRECATED)).build());
     }
 
-    private static Optional<OkfEntry> mapped(OkfRules connector, Entity entity, Instant now) throws SinkFailure {
+    private static Optional<OkfEntry> mapped(OkfRules connector, Entity entity, ByteString bytes, Instant now)
+            throws SinkFailure {
         try {
-            Optional<OkfEntry> entry = connector.entry(entity, Timestamp.newBuilder()
+            Optional<OkfEntry> entry = connector.entry(entity, bytes, Timestamp.newBuilder()
                     .setSeconds(now.getEpochSecond()).setNanos(now.getNano()).build());
             entry.ifPresent(OkfEntries::catalogEntry);
             return entry;
@@ -286,5 +294,6 @@ final class OkfSink implements DeliverySink {
         deliveries.shutdownNow();
         targets.close();
         entries.close();
+        content.close();
     }
 }

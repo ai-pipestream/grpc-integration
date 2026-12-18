@@ -1,68 +1,36 @@
 package ai.pipestream.output.filesystem;
 
-import ai.pipestream.output.OutputEnv;
 import ai.pipestream.output.OutputObject;
 import ai.pipestream.output.OutputStore;
-
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Map;
 import java.util.Objects;
 
-/**
- * Writes artifacts under a local directory. ServiceLoader id
- * {@code filesystem}.
- */
+/** Writes objects under a local directory. */
 public final class FilesystemOutputStore implements OutputStore {
 
-    /** Store id. */
-    public static final String ID = "filesystem";
+    private final Path root;
 
-    private Path root;
-
-    /**
-     * Creates an unopened store (ServiceLoader).
-     */
-    public FilesystemOutputStore() {
+    private FilesystemOutputStore(Path root) {
+        this.root = root;
     }
 
     /**
-     * Creates a store already bound to {@code root} (tests).
+     * Opens a store over a directory, creating it when missing.
      *
-     * @param root destination directory
+     * @param root the directory
+     * @return the store
+     * @throws IOException when the directory cannot be created
      */
-    public FilesystemOutputStore(Path root) {
-        this.root = Objects.requireNonNull(root, "root");
-    }
-
-    @Override
-    public String id() {
-        return ID;
-    }
-
-    @Override
-    public boolean available(Map<String, String> env) {
-        return OutputEnv.directory(env) != null || root != null;
-    }
-
-    @Override
-    public void open(Map<String, String> env) throws IOException {
-        if (root == null) {
-            String dir = OutputEnv.directory(env);
-            if (dir == null) {
-                throw new IOException("filesystem store needs OUTPUT_DIR");
-            }
-            root = Path.of(dir);
-        }
+    public static FilesystemOutputStore open(Path root) throws IOException {
+        Objects.requireNonNull(root, "root");
         Files.createDirectories(root);
+        return new FilesystemOutputStore(root);
     }
 
     @Override
     public void put(OutputObject object) throws IOException {
-        if (root == null) {
-            throw new IOException("filesystem store is not open");
-        }
         Path target = root.resolve(object.key()).normalize();
         if (!target.startsWith(root.normalize())) {
             throw new IOException("refusing to write outside store root: " + object.key());
@@ -74,9 +42,9 @@ public final class FilesystemOutputStore implements OutputStore {
     }
 
     /**
-     * Bound root, or {@code null} before {@link #open}.
+     * The directory written to.
      *
-     * @return root
+     * @return the root
      */
     public Path root() {
         return root;

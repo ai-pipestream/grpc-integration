@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-# Combined MCP server. The core image carries the sync-table, connection,
-# and app tools; connector tools are McpToolProvider jars dropped into
+# Combined MCP server. The core image carries the catalog, entity and
+# ledger tools; connector tools are McpToolProvider jars dropped into
 # /opt/mcp/ext (for example from grpc-confluence-mcp or grpc-microsoft-mcp,
 # with their runtime dependencies), either in a derived image or a mount.
 FROM eclipse-temurin:25-jdk AS build
@@ -15,7 +15,7 @@ COPY . .
 # resolves from Central directly.
 RUN --mount=type=cache,target=/root/.gradle \
     --mount=type=secret,id=gradle-init,target=/root/.gradle/init.d/forgejo-maven.gradle \
-    ./gradlew --no-daemon --max-workers=${GRADLE_MAX_WORKERS} build :grpc-sync-service:installDist :grpc-mcp:installDist && \
+    ./gradlew --no-daemon --max-workers=${GRADLE_MAX_WORKERS} build :grpc-mcp:installDist && \
     test -n "$(find . -path '*/build/test-results/test/TEST-*.xml' -print -quit)" && \
     find . -path '*/build/test-results/test/TEST-*.xml' -exec awk -F '"' \
     '/<testsuite / { for (i=1; i<NF; i++) { if ($i ~ / tests=$/) tests+=$(i+1); if ($i ~ / failures=$/) failures+=$(i+1); if ($i ~ / errors=$/) errors+=$(i+1); if ($i ~ / skipped=$/) skipped+=$(i+1) } } END { printf "CONTAINER_TEST_TOTAL tests=%d failures=%d errors=%d skipped=%d\n", tests, failures, errors, skipped; if (tests == 0 || failures != 0 || errors != 0) exit 1 }' {} +

@@ -21,7 +21,9 @@ public interface WatchSource {
         /** The poll interval passed. */
         TIMER,
         /** The full pass interval passed. */
-        FULL_INTERVAL
+        FULL_INTERVAL,
+        /** An upstream event asked for a pass before the poll interval passed. */
+        REQUESTED
     }
 
     /**
@@ -36,6 +38,20 @@ public interface WatchSource {
      */
     PassCompleted pass(List<ScopeCursor> since, Trigger trigger, Consumer<ExtractEvent> send, BooleanSupplier ended)
             throws Exception;
+
+    /**
+     * Takes a request for a pass that an upstream event made since the last
+     * call; the stream asks at least once a second and runs the pass at once.
+     *
+     * @return true when a pass was requested
+     */
+    default boolean takePassRequest() {
+        return false;
+    }
+
+    /** Releases what the source holds; called once when the stream ends. */
+    default void close() {
+    }
 
     /**
      * The upstream events of the connection between passes.

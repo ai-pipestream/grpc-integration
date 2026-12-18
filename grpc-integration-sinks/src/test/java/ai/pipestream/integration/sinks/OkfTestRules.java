@@ -32,6 +32,18 @@ final class OkfTestRules {
               rules { target: "media_type" selector: "'text/html'" }
             }
             kinds {
+              kind: "file"
+              payload_type: "google.protobuf.Timestamp"
+              reads_content: true
+              rules { target: "path" selector: "'files/' + okf.segment(entity.ref.native_id) + '.md'" }
+              rules { target: "kind" selector: "entity.ref.kind" }
+              rules { target: "concept.type" selector: "'file'" }
+              rules { target: "concept.title" selector: "'File ' + entity.ref.native_id" }
+              rules { target: "target_uri" selector: "'https://example.invalid/' + entity.ref.native_id" }
+              rules { target: "media_type" selector: "'text/plain'" }
+              rules { filter: "size(content) > 0" target: "resource_body" selector: "content" }
+            }
+            kinds {
               kind: "untyped"
               payload_type: "google.protobuf.Timestamp"
               rules { target: "path" selector: "'untyped/' + entity.ref.native_id + '.md'" }

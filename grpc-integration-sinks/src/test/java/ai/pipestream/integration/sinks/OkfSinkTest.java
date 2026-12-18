@@ -13,6 +13,7 @@ import ai.pipestream.integration.v1.ChangeOperation;
 import ai.pipestream.integration.v1.DeliverResponse;
 import ai.pipestream.integration.v1.Entity;
 import ai.pipestream.integration.v1.EntityRef;
+import com.google.protobuf.ByteString;
 import io.grpc.Status;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -23,6 +24,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -60,13 +62,23 @@ class OkfSinkTest {
     Path root;
 
     private final MovingClock clock = new MovingClock();
+    private final MemoryOkfEntryStore entries = new MemoryOkfEntryStore();
+    private final List<String> reads = new CopyOnWriteArrayList<>();
     private OkfSink okf;
     private SinkTestSupport sink;
     private OkfSinkSettings settings;
 
     @BeforeEach
     void start() throws Exception {
-        okf = new OkfSink(new MemoryOkfEntryStore(), List.of(OkfTestRules.fake()), clock);
+        EntityContent content = entity -> {
+            String id = entity.getRef().getNativeId();
+            reads.add(id);
+            if (id.equals("broken")) {
+                throw new SinkFailure(Status.UNAVAILABLE.withDescription("core down"));
+            }
+            return ByteString.copyFromUtf8("bytes of " + id);
+        };
+        okf = new OkfSink(entries, List.of(OkfTestRules.fake()), content, clock);
         sink = new SinkTestSupport(okf);
         settings = OkfSinkSettings.newBuilder().setFilesystem(FilesystemSinkSettings.newBuilder()
                 .setDirectory(root.toString()).setPrefix("bundles")).setQuiet(seconds(30)).setMaxDelay(seconds(300))
@@ -145,6 +157,25 @@ class OkfSinkTest {
         okf.writeDue();
 
         assertThat(bundle().resolve("bundle.zip")).isNotEmptyFile();
+    }
+
+    @Test
+    void kindsWhoseRulesReadContentAreMappedWithTheirBytes() throws Exception {
+        List<DeliverResponse> answers = sink.deliver(
+                request("d1", settings, change(ChangeOperation.CHANGE_OPERATION_UPSERT, ref("file", "F1"), 1)),
+                request("d2", settings, change(ChangeOperation.CHANGE_OPERATION_UPSERT, ref("page", "P1"), 2)),
+                request("d3", settings, change(ChangeOperation.CHANGE_OPERATION_UPSERT, ref("file", "broken"), 3)));
+
+        assertThat(answers).extracting(DeliverResponse::getDeliveryId, answer -> answer.getError().getCode(),
+                answer -> answer.getError().getMessage())
+                .containsExactlyInAnyOrder(
+                        tuple("d1", Status.Code.OK.value(), ""),
+                        tuple("d2", Status.Code.OK.value(), ""),
+                        tuple("d3", Status.Code.UNAVAILABLE.value(), "core down"));
+        assertThat(reads).containsExactlyInAnyOrder("F1", "broken");
+        assertThat(entries.get("b1", ref("file", "F1")).orElseThrow().getResourceBody().toStringUtf8())
+                .isEqualTo("bytes of F1");
+        assertThat(entries.get("b1", ref("page", "P1")).orElseThrow().hasResourceBody()).isFalse();
     }
 
     @Test

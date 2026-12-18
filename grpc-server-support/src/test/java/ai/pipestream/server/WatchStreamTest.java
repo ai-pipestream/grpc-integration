@@ -21,6 +21,8 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
@@ -62,6 +64,8 @@ class WatchStreamTest {
     private static final class Passes implements WatchSource {
         final List<List<ScopeCursor>> since = new CopyOnWriteArrayList<>();
         final List<Trigger> triggers = new CopyOnWriteArrayList<>();
+        final AtomicBoolean requested = new AtomicBoolean();
+        final AtomicInteger closed = new AtomicInteger();
         Events events;
 
         @Override
@@ -77,6 +81,16 @@ class WatchStreamTest {
         @Override
         public Events events() {
             return events;
+        }
+
+        @Override
+        public boolean takePassRequest() {
+            return requested.getAndSet(false);
+        }
+
+        @Override
+        public void close() {
+            closed.incrementAndGet();
         }
     }
 
@@ -124,6 +138,25 @@ class WatchStreamTest {
         for (int i = 0; i < sequences.size(); i++) {
             assertThat(sequences.get(i)).isEqualTo(i + 1L);
         }
+    }
+
+    @Test
+    void aRequestedPassRunsAtOnceFromTheCursorsOfThePassBeforeAndTheSourceClosesAtTheEnd() throws Exception {
+        Frames frames = new Frames();
+        Passes source = new Passes();
+        WatchStream stream = stream(frames, source);
+
+        stream.onNext(open(polling(3_600_000)));
+        await(() -> frames.passes().size() == 1);
+        source.requested.set(true);
+        await(() -> frames.passes().size() == 2);
+        stream.onCompleted();
+
+        assertThat(frames.ended.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(frames.error).isNull();
+        assertThat(source.triggers).containsExactly(WatchSource.Trigger.START, WatchSource.Trigger.REQUESTED);
+        assertThat(source.since.get(1)).extracting(ScopeCursor::getCursor).containsExactly("c1");
+        assertThat(source.closed).hasValue(1);
     }
 
     @Test

@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import ai.pipestream.integration.sinks.v1.S3SinkSecrets;
 import ai.pipestream.integration.sinks.v1.S3SinkSettings;
+import ai.pipestream.output.s3.S3OutputStore;
 import com.google.protobuf.Any;
 import io.grpc.Status;
 import org.junit.jupiter.api.Test;
@@ -23,7 +24,7 @@ class S3TargetsTest {
         try (OutputTarget target = targets.open(Any.pack(settings), Any.pack(S3SinkSecrets.newBuilder()
                 .setAccessKeyId("id").setSecretAccessKey("key").build()))) {
             assertThat(target.prefix()).isEqualTo("p");
-            assertThat(target.store().id()).isEqualTo("s3");
+            assertThat(target.store()).isInstanceOf(S3OutputStore.class);
         }
     }
 

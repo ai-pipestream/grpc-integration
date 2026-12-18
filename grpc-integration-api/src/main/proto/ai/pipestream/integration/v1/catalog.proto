@@ -19,10 +19,9 @@ option java_package = "ai.pipestream.integration.v1";
 // CATALOG - what the core knows about: connectors, hooks, sinks, transforms
 // and connections.
 //
-// Replaces ai.pipestream.sync.v1.ConnectionService. ConnectionKind (enum) and
-// the per-source fields on Connection are gone: a connection names its
-// connector by string id and carries the connector's typed settings and a
-// separate write-only typed secrets message. Secrets are never returned.
+// A connection names its connector by string id and carries the
+// connector's typed settings and a separate write-only typed secrets
+// message. Secrets are never returned.
 //
 // Schema fingerprints: on RegisterConnector the core fingerprints the
 // descriptor set and checks a refresh for compatibility against the stored

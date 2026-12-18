@@ -13,6 +13,7 @@ import ai.protomolt.proto.mapper.ProtoFieldMapper;
 import ai.protomolt.proto.mapper.ProtoFieldMapperImpl;
 import ai.protomolt.proto.mapper.cel.CelMappingRule;
 import ai.protomolt.proto.mapper.cel.CelProtoMapper;
+import com.google.protobuf.ByteString;
 import com.google.protobuf.Descriptors.Descriptor;
 import com.google.protobuf.DynamicMessage;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -35,8 +36,11 @@ public final class OkfRules {
 
     /** The variable each rule reads the entry built so far from. */
     static final String ENTRY = "entry";
+    /** The variable holding the entity's content bytes, for kinds that read them. */
+    static final String CONTENT = "content";
 
-    private record Kind(CelEvaluator evaluator, List<CelMappingRule> rules, Descriptor payload) {
+    private record Kind(CelEvaluator evaluator, List<CelMappingRule> rules, Descriptor payload,
+            boolean readsContent) {
     }
 
     private final OkfMapping mapping;
@@ -66,10 +70,11 @@ public final class OkfRules {
         Map<String, Kind> kinds = new HashMap<>();
         for (OkfKindMapping kind : mapping.getKindsList()) {
             Descriptor payload = types.message(kind.getPayloadType());
-            put(kinds, kind.getKind(), kind(payload, kind.getRulesList(), mapping.getCommonList()));
+            put(kinds, kind.getKind(), kind(payload, kind.getRulesList(), mapping.getCommonList(),
+                    kind.getReadsContent()));
         }
         if (!mapping.getFallbackKindsList().isEmpty()) {
-            Kind fallback = kind(null, mapping.getFallbackList(), mapping.getCommonList());
+            Kind fallback = kind(null, mapping.getFallbackList(), mapping.getCommonList(), false);
             for (String kind : mapping.getFallbackKindsList()) {
                 put(kinds, kind, fallback);
             }
@@ -83,12 +88,14 @@ public final class OkfRules {
         }
     }
 
-    private static Kind kind(Descriptor payload, List<OkfRule> rules, List<OkfRule> common) {
+    private static Kind kind(Descriptor payload, List<OkfRule> rules, List<OkfRule> common,
+            boolean readsContent) {
         CelEnvironmentFactory environment = CelEnvironmentFactory.builder()
                 .addMessageVar("entity", Entity.getDescriptor())
                 .addMessageVar(ENTRY, OkfEntry.getDescriptor())
                 .addVar("actor", SimpleType.STRING)
                 .addVar("now", SimpleType.TIMESTAMP)
+                .addVar(CONTENT, SimpleType.BYTES)
                 .addFunctions(OkfFunctions.declarations(), OkfFunctions.bindings());
         OkfEntry.getDescriptor().getFile().getMessageTypes().forEach(environment::addMessageType);
         if (payload != null) {
@@ -103,7 +110,7 @@ public final class OkfRules {
         for (OkfRule rule : concat(rules, common)) {
             compiled.add(compiled(evaluator, rule));
         }
-        return new Kind(evaluator, compiled, payload);
+        return new Kind(evaluator, compiled, payload, readsContent);
     }
 
     private static List<OkfRule> concat(List<OkfRule> first, List<OkfRule> second) {
@@ -157,7 +164,18 @@ public final class OkfRules {
     }
 
     /**
-     * Maps an entity.
+     * Whether the rules of a kind read the entity's content bytes.
+     *
+     * @param kind the entity kind
+     * @return true when the kind's mapping sets {@code reads_content}
+     */
+    public boolean readsContent(String kind) {
+        Kind rules = kinds.get(kind);
+        return rules != null && rules.readsContent();
+    }
+
+    /**
+     * Maps an entity without its content bytes.
      *
      * @param entity the entity
      * @param now the time a missing timestamp stands for
@@ -165,6 +183,19 @@ public final class OkfRules {
      * @throws OkfRuleException when the payload does not parse or a rule fails
      */
     public Optional<OkfEntry> entry(Entity entity, Timestamp now) {
+        return entry(entity, ByteString.EMPTY, now);
+    }
+
+    /**
+     * Maps an entity.
+     *
+     * @param entity the entity
+     * @param content the entity's content bytes; empty when they were not read
+     * @param now the time a missing timestamp stands for
+     * @return the entry, or empty when the rules write no entry for the entity's kind
+     * @throws OkfRuleException when the payload does not parse or a rule fails
+     */
+    public Optional<OkfEntry> entry(Entity entity, ByteString content, Timestamp now) {
         Kind kind = kinds.get(entity.getRef().getKind());
         if (kind == null) {
             return Optional.empty();
@@ -173,6 +204,7 @@ public final class OkfRules {
         bindings.put("entity", entity);
         bindings.put("actor", mapping.getActor());
         bindings.put("now", now);
+        bindings.put(CONTENT, content);
         if (kind.payload() != null) {
             bindings.put("payload", payload(entity, kind.payload()));
         }

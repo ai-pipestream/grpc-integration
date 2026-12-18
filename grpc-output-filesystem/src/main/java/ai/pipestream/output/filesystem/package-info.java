@@ -1,5 +1,5 @@
 /**
- * Filesystem {@link ai.pipestream.output.OutputStore}. This is the default
- * store when {@code OUTPUT_STORE} is unset. Root is {@code OUTPUT_DIR}.
+ * Filesystem {@link ai.pipestream.output.OutputStore}: objects land under a
+ * root directory at their keys.
  */
 package ai.pipestream.output.filesystem;
