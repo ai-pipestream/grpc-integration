@@ -5,6 +5,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
+import opennlp.tools.util.StringUtil;
 
 /**
  * YAML frontmatter emitter for OKF concept documents. Keys are written in
@@ -173,6 +174,23 @@ public final class OkfYaml {
 
     private static boolean looksLikeNumberOrBool(String value) {
         return "true".equals(value) || "false".equals(value) || "null".equals(value)
-                || value.matches("-?\\d+(\\.\\d+)?");
+                || isDecimalNumber(value);
+    }
+
+    /** Whether the whole value is an optional minus, ASCII digits and an optional fraction. */
+    private static boolean isDecimalNumber(String value) {
+        int start = value.startsWith("-") ? 1 : 0;
+        int integerEnd = StringUtil.endOfAsciiDigits(value, start);
+        if (integerEnd == start) {
+            return false;
+        }
+        if (integerEnd == value.length()) {
+            return true;
+        }
+        if (value.charAt(integerEnd) != '.') {
+            return false;
+        }
+        int fractionEnd = StringUtil.endOfAsciiDigits(value, integerEnd + 1);
+        return fractionEnd > integerEnd + 1 && fractionEnd == value.length();
     }
 }
