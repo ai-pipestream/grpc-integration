@@ -11,6 +11,7 @@ import com.google.protobuf.DescriptorProtos.OneofDescriptorProto;
 import com.google.protobuf.TimestampProto;
 import org.junit.jupiter.api.Test;
 
+import java.util.HexFormat;
 import java.util.List;
 import java.util.function.Consumer;
 
@@ -51,7 +52,8 @@ class SchemasTest {
         String forward = Schemas.fingerprint(set(confluenceFile(), colours()));
         String backward = Schemas.fingerprint(set(colours(), confluenceFile()));
 
-        assertThat(forward).isEqualTo(backward).hasSize(64).matches("[0-9a-f]+");
+        assertThat(forward).isEqualTo(backward).hasSize(64);
+        assertThat(HexFormat.of().formatHex(HexFormat.of().parseHex(forward))).isEqualTo(forward);
         assertThat(Schemas.fingerprint(confluenceTypes())).isNotEqualTo(forward);
         assertThat(Schemas.fingerprint(set(confluenceFile().setPackage("fixtures.other"))))
                 .isNotEqualTo(Schemas.fingerprint(confluenceTypes()));

@@ -9,6 +9,7 @@ dependencies {
     implementation(libs.jackson.databind)
     implementation(libs.jackson.dataformat.yaml)
     implementation(libs.protomolt.mapper.cel)
+    implementation(libs.opennlp.api)
     api(libs.protobuf.java)
     api(project(":grpc-integration-api"))
 

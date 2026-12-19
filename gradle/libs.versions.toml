@@ -13,6 +13,7 @@ mcp = "2.2.1"
 # replaces it.
 reactor = "2026.0.0"
 awssdk = "2.60.4"
+opennlp = "3.0.1"
 
 [libraries]
 protomolt-mapper-cel = { module = "ai.pipestream:protomolt-mapper-cel", version.ref = "protomolt" }
@@ -40,6 +41,7 @@ mcp-json-jackson2 = { module = "io.modelcontextprotocol.sdk:mcp-json-jackson2", 
 slf4j-jdk14 = { module = "org.slf4j:slf4j-jdk14", version = "2.0.20" }
 protobuf-java-util = { module = "com.google.protobuf:protobuf-java-util", version.ref = "protobuf" }
 awssdk-s3 = { module = "software.amazon.awssdk:s3", version.ref = "awssdk" }
+opennlp-api = { module = "org.apache.opennlp:opennlp-api", version.ref = "opennlp" }
 sqlite-jdbc = { module = "org.xerial:sqlite-jdbc", version = "3.55.0.0" }
 
 [plugins]

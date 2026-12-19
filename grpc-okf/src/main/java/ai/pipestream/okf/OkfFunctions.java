@@ -17,6 +17,7 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
+import opennlp.tools.util.StringUtil;
 
 /** The {@code okf.*} CEL functions OKF rules can call. */
 public final class OkfFunctions {
@@ -99,7 +100,7 @@ public final class OkfFunctions {
             return "Entity";
         }
         StringBuilder out = new StringBuilder();
-        for (String part : kind.split("_", -1)) {
+        for (String part : StringUtil.split(kind, '_', -1)) {
             if (part.isEmpty()) {
                 continue;
             }
