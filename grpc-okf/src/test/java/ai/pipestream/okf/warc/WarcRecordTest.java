@@ -3,7 +3,9 @@ package ai.pipestream.okf.warc;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
+import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -33,7 +35,11 @@ class WarcRecordTest {
 
     @Test
     void recordIdIsBracketedUuid() {
-        assertThat(WarcRecord.newRecordId()).matches("<urn:uuid:[0-9a-fA-F\\-]{36}>");
+        String id = WarcRecord.newRecordId();
+        assertThat(id).startsWith("<urn:uuid:").endsWith(">");
+        String uuid = id.substring("<urn:uuid:".length(), id.length() - 1);
+        assertThat(uuid).hasSize(36);
+        assertThat(UUID.fromString(uuid).toString()).isEqualTo(uuid.toLowerCase(Locale.ROOT));
     }
 
     @Test
