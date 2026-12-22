@@ -12,15 +12,17 @@ import ai.pipestream.integration.v1.DescribeSinkRequest;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.SinkServiceGrpc;
 import ai.pipestream.okf.OkfRuleException;
+import ai.pipestream.server.GrpcTransport;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
-import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.grpc.stub.StreamObserver;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -36,8 +38,7 @@ class SinkServerTest {
         for (String sinkId : new String[] {"filesystem", "s3", "kafka", "okf"}) {
             try (SinkServer server = SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, sinkId,
                     SinkServer.ENV_GRPC_PORT, "0", SinkServer.ENV_PLUGIN_DIR, plugins().toString()))) {
-                ManagedChannel channel = NettyChannelBuilder.forAddress("localhost", server.port()).usePlaintext()
-                        .build();
+                ManagedChannel channel = channel(server);
                 try {
                     assertThat(SinkServiceGrpc.newBlockingStub(channel)
                             .describeSink(DescribeSinkRequest.getDefaultInstance()).getSink().getSinkId())
@@ -47,6 +48,10 @@ class SinkServerTest {
                 }
             }
         }
+    }
+
+    private static ManagedChannel channel(SinkServer server) {
+        return GrpcTransport.from(Map.of()).channel("localhost:" + server.port()).build();
     }
 
     private Path plugins() throws Exception {
@@ -83,10 +88,25 @@ class SinkServerTest {
                 .isInstanceOf(OkfRuleException.class).hasMessageContaining("fake.okf.binpb");
     }
 
+    @Test
+    void aDeliveryOverTheMessageLimitOfTheProcessIsRefused() throws Exception {
+        Map<String, String> env = new HashMap<>(Map.of(SinkServer.ENV_SINK_ID, "okf", SinkServer.ENV_GRPC_PORT, "0",
+                SinkServer.ENV_PLUGIN_DIR, plugins().toString(), GrpcTransport.ENV_MAX_MESSAGE_BYTES, "10000"));
+        assertThat(deliver(env, "fake").hasAck()).isTrue();
+
+        env.put(GrpcTransport.ENV_MAX_MESSAGE_BYTES, "100");
+
+        assertThatThrownBy(() -> deliver(env, "fake")).isInstanceOf(ExecutionException.class).cause()
+                .satisfies(refused -> assertThat(GrpcTransport.messageTooLarge(Status.fromThrowable(refused)))
+                        .isTrue());
+        assertThatThrownBy(() -> SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, "s3",
+                GrpcTransport.ENV_MAX_MESSAGE_BYTES, "4MiB"))).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("GRPC_MAX_MESSAGE_BYTES");
+    }
+
     private DeliverResponse deliver(Map<String, String> env, String connectorId) throws Exception {
         try (SinkServer server = SinkServer.start(env)) {
-            ManagedChannel channel = NettyChannelBuilder.forAddress("localhost", server.port()).usePlaintext()
-                    .build();
+            ManagedChannel channel = channel(server);
             try {
                 CompletableFuture<DeliverResponse> answer = new CompletableFuture<>();
                 StreamObserver<DeliverRequest> stream = SinkServiceGrpc.newStub(channel).deliver(

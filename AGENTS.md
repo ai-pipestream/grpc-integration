@@ -193,6 +193,10 @@ if it works.
   the vendor system and come from configuration (for example
   `CONFLUENCE_MAX_ATTACHMENT_BYTES`, where 0 means unknown). The only cap
   agreed so far is Redis's 512 MB maximum.
+- The gRPC message size is one setting per process, `GRPC_MAX_MESSAGE_BYTES`
+  (unset = the largest message gRPC carries). Every server and channel is
+  built through `ai.pipestream.server.GrpcTransport`; one built any other
+  way has gRPC's 4 MiB default and is a finding.
 
 **Errors and data integrity**
 - No silent failure. A refused or failed vendor call, ledger write or

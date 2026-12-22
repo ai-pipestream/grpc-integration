@@ -194,7 +194,7 @@ class CatalogTransformTest extends CatalogTestBase {
     @Test
     void aCatalogWithoutACompilerStoresNoTransform() throws Exception {
         try (Catalog bare = Catalog.builder().seal(AesGcmSeal.fromBase64(KEY))
-                .ledger(LedgerPositions.over(ledgerChannel)).build()) {
+                .ledger(LedgerPositions.over(ledgerChannel)).endpoints(this::channel).build()) {
             assertThat(code(() -> bare.putTransform(PutTransformRequest.newBuilder()
                     .setTransform(mapping("t", "source.body")).build()))).isEqualTo(Status.Code.UNIMPLEMENTED);
             assertThat(bare.listTransforms(ListTransformsRequest.getDefaultInstance()).getTransformsList())

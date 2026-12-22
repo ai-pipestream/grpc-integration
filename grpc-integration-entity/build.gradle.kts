@@ -7,6 +7,7 @@ description = "The contract's EntityService: the per-entity facade over the cata
 dependencies {
     api(project(":grpc-integration-api"))
     api(project(":grpc-integration-catalog"))
+    implementation(project(":grpc-server-support"))
     implementation(libs.sqlite.jdbc)
 
     testImplementation(project(":grpc-integration-ledger"))

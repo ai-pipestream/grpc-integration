@@ -66,7 +66,8 @@ option java_package = "ai.pipestream.integration.v1";
 //   sink maps the records into its own security model with a stored
 //   Mapping and denies access where AclCompleteness is not COMPLETE.
 // - The core retries UNAVAILABLE and RESOURCE_EXHAUSTED with backoff
-//   (honouring RetryInfo). Any other status is recorded for the binding
+//   (honouring RetryInfo). Any other status, and gRPC's refusal of a
+//   delivery larger than the sink accepts, is recorded for the binding
 //   (SinkDelivery.failed_row_version, Asset.status FAILED) and the row is
 //   not sent to that binding again until it is due at a larger position.
 // - Content bytes are never inlined on delivery; a sink that needs them calls

@@ -67,6 +67,11 @@ COMMENTS (every service, rpc, message, field, oneof, enum, and enum value
 commented). Codegen is `protoc` via the Gradle protobuf plugin, not
 `buf generate`.
 
+Every server and channel is built by `GrpcTransport`
+(`grpc-server-support`), with the process's `GRPC_MAX_MESSAGE_BYTES` as the
+largest message it accepts. A channel sends that limit with every call, and a
+connector reports an entity over it as an entity error (`EntitySizeGuard`).
+
 ## Ledger and catalog
 
 The ledger keeps one row per asset, keyed by connector, connection, kind

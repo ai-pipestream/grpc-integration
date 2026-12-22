@@ -5,6 +5,7 @@ import ai.pipestream.integration.v1.EntityRevision;
 import ai.pipestream.integration.v1.EntityServiceGrpc;
 import ai.pipestream.integration.v1.ReadContentRequest;
 import ai.pipestream.integration.v1.ReadContentResponse;
+import ai.pipestream.server.GrpcTransport;
 import com.google.protobuf.ByteString;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
@@ -34,7 +35,10 @@ interface EntityContent extends AutoCloseable {
 
     /**
      * Reads inline bytes from the entity and referenced bytes through
-     * {@code EntityService.ReadContent} at the delivered revision.
+     * {@code EntityService.ReadContent} at the delivered revision. A refused
+     * read fails with the core's status; a frame larger than the sink accepts
+     * fails with FAILED_PRECONDITION, so the core does not send the delivery
+     * again.
      *
      * @param core a channel to the core; closing the reader shuts it down
      * @return the reader
@@ -63,7 +67,8 @@ interface EntityContent extends AutoCloseable {
                 }
                 return bytes;
             } catch (StatusRuntimeException e) {
-                Status status = e.getStatus();
+                Status status = GrpcTransport.messageTooLarge(e.getStatus())
+                        ? Status.FAILED_PRECONDITION.withDescription(e.getStatus().getDescription()) : e.getStatus();
                 throw new SinkFailure(status.withDescription("reading the content of " + entity.getRef().getKind()
                         + " " + entity.getRef().getNativeId() + " failed: " + status.getDescription()));
             }

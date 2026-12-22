@@ -141,7 +141,7 @@ class SqliteCatalogRestartTest extends CatalogTestBase {
 
         try (Catalog reopened = Catalog.builder().jdbc(url())
                 .seal(AesGcmSeal.fromBase64(Base64.getEncoder().encodeToString(other)))
-                .ledger(LedgerPositions.over(ledgerChannel)).build()) {
+                .ledger(LedgerPositions.over(ledgerChannel)).endpoints(this::channel).build()) {
             assertThat(reopened.getConnection(GetConnectionRequest.newBuilder().setConnectionId("c1").build())
                     .getConnection().getStoredSecretsList()).containsExactly("token");
             assertThatThrownBy(() -> reopened.context("c1")).isInstanceOf(IllegalStateException.class);
@@ -151,10 +151,13 @@ class SqliteCatalogRestartTest extends CatalogTestBase {
     }
 
     @Test
-    void aCatalogNeedsASealAndALedger() {
+    void aCatalogNeedsASealALedgerAndEndpoints() {
         assertThatThrownBy(() -> Catalog.builder().ledger(LedgerPositions.over(ledgerChannel)).build())
                 .isInstanceOf(NullPointerException.class).hasMessageContaining("secret seal");
         assertThatThrownBy(() -> Catalog.builder().seal(AesGcmSeal.fromBase64(KEY)).build())
                 .isInstanceOf(NullPointerException.class).hasMessageContaining("ledger");
+        assertThatThrownBy(() -> Catalog.builder().seal(AesGcmSeal.fromBase64(KEY))
+                .ledger(LedgerPositions.over(ledgerChannel)).build())
+                .isInstanceOf(NullPointerException.class).hasMessageContaining("endpoints");
     }
 }

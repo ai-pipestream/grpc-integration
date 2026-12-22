@@ -1,5 +1,6 @@
 package ai.pipestream.integration.entity;
 
+import ai.pipestream.server.GrpcTransport;
 import com.google.protobuf.Any;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.rpc.RetryInfo;
@@ -9,7 +10,11 @@ import io.grpc.protobuf.StatusProto;
 import java.time.Duration;
 import java.util.Optional;
 
-/** The core's retry rule for calls it makes: UNAVAILABLE and RESOURCE_EXHAUSTED are retried with backoff. */
+/**
+ * The core's retry rule for calls it makes: UNAVAILABLE and
+ * RESOURCE_EXHAUSTED are retried with backoff, except a message over its
+ * receiver's limit, which fails the same way every time.
+ */
 final class Retries {
 
     /** The first wait. */
@@ -24,11 +29,12 @@ final class Retries {
     /**
      * True when a status is retried.
      *
-     * @param code the status code
-     * @return whether it is UNAVAILABLE or RESOURCE_EXHAUSTED
+     * @param status the status
+     * @return whether it is UNAVAILABLE, or RESOURCE_EXHAUSTED for another reason than a message that is too large
      */
-    static boolean retryable(Status.Code code) {
-        return code == Status.Code.UNAVAILABLE || code == Status.Code.RESOURCE_EXHAUSTED;
+    static boolean retryable(Status status) {
+        return status.getCode() == Status.Code.UNAVAILABLE || status.getCode() == Status.Code.RESOURCE_EXHAUSTED
+                && !GrpcTransport.messageTooLarge(status);
     }
 
     /**

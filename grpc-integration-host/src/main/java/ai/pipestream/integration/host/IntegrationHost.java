@@ -12,13 +12,13 @@ import ai.pipestream.integration.ledger.Ledger;
 import ai.pipestream.integration.ledger.LedgerGrpcService;
 import ai.pipestream.integration.ledger.LedgerWriteGrpcService;
 import ai.pipestream.server.FlowControlInterceptor;
+import ai.pipestream.server.GrpcTransport;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
 import io.grpc.ServerInterceptors;
 import io.grpc.health.v1.HealthCheckResponse;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
-import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.protobuf.services.HealthStatusManager;
 import io.grpc.protobuf.services.ProtoReflectionServiceV1;
 import java.io.IOException;
@@ -28,13 +28,16 @@ import java.util.Deque;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 /**
  * One running core process: the ledger and the catalog, served as
  * {@code CatalogService}, {@code EntityService}, {@code LedgerService} and
  * {@code LedgerWriteService} on one port with health and reflection. The
  * catalog and {@code EntityService} reach the ledger on an in-process
- * channel.
+ * channel. The server and the channels to connectors, hooks and sinks are
+ * built by the {@link GrpcTransport} of the settings, whose message limit is
+ * the largest entity the core can record.
  */
 public final class IntegrationHost implements AutoCloseable {
 
@@ -51,7 +54,7 @@ public final class IntegrationHost implements AutoCloseable {
     /**
      * Opens the stores and starts serving.
      *
-     * @param settings the port, the store URLs and the secret key
+     * @param settings the port, the store URLs, the secret key and the transport
      * @return the running host
      * @throws IOException when the port cannot be bound
      * @throws SQLException when a store cannot be opened
@@ -59,6 +62,8 @@ public final class IntegrationHost implements AutoCloseable {
      */
     public static IntegrationHost start(HostSettings settings) throws IOException, SQLException {
         AesGcmSeal seal = AesGcmSeal.fromBase64(settings.secretKey());
+        GrpcTransport transport = settings.transport();
+        Function<String, ManagedChannel> endpoints = target -> transport.channel(target).build();
         Deque<AutoCloseable> opened = new ArrayDeque<>();
         try {
             Ledger ledger = settings.ledgerJdbcUrl().isEmpty() ? new Ledger() : Ledger.open(settings.ledgerJdbcUrl());
@@ -72,7 +77,8 @@ public final class IntegrationHost implements AutoCloseable {
             opened.push(() -> stop(ledgerServer));
             ManagedChannel ledgerChannel = InProcessChannelBuilder.forName(name).build();
             opened.push(() -> ledgerChannel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS));
-            Catalog.Builder catalog = Catalog.builder().seal(seal).ledger(LedgerPositions.over(ledgerChannel));
+            Catalog.Builder catalog = Catalog.builder().seal(seal).ledger(LedgerPositions.over(ledgerChannel))
+                    .endpoints(endpoints);
             if (!settings.catalogJdbcUrl().isEmpty()) {
                 catalog.jdbc(settings.catalogJdbcUrl());
             }
@@ -82,13 +88,14 @@ public final class IntegrationHost implements AutoCloseable {
             opened.push(runs);
             PayloadStore payloads = PayloadStore.open(settings.payloadJdbcUrl());
             opened.push(payloads);
-            EntityGrpcService entities = new EntityGrpcService(built, ledgerChannel, runs, payloads);
+            EntityGrpcService entities = new EntityGrpcService(built, ledgerChannel, runs, payloads, endpoints,
+                    EntityGrpcService.DEFAULT_HOOK_TIMEOUT);
             opened.push(entities);
             ExecutorService calls = Executors.newVirtualThreadPerTaskExecutor();
             opened.push(calls::shutdownNow);
             HealthStatusManager health = new HealthStatusManager();
             FlowControlInterceptor flow = new FlowControlInterceptor();
-            Server server = NettyServerBuilder.forPort(settings.port()).executor(calls)
+            Server server = transport.server(settings.port()).executor(calls)
                     .addService(ServerInterceptors.intercept(new CatalogGrpcService(built), flow))
                     .addService(ServerInterceptors.intercept(entities, flow, new HookChain()))
                     .addService(ServerInterceptors.intercept(new LedgerGrpcService(ledger), flow))

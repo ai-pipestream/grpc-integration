@@ -12,12 +12,15 @@ import ai.pipestream.integration.v1.EntityServiceGrpc;
 import ai.pipestream.integration.v1.LedgerServiceGrpc;
 import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
 import ai.pipestream.integration.v1.RegisterConnectorRequest;
+import ai.pipestream.server.GrpcTransport;
 import com.google.protobuf.Any;
 import com.google.protobuf.Duration;
 import com.google.protobuf.Message;
+import com.google.protobuf.Timestamp;
 import io.grpc.BindableService;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
+import io.grpc.ServerBuilder;
 import io.grpc.ServerInterceptors;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
@@ -25,8 +28,10 @@ import java.io.IOException;
 import java.security.SecureRandom;
 import java.sql.SQLException;
 import java.util.Base64;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Function;
 
 /**
  * The core in process for a test: a ledger in memory, a catalog that takes
@@ -54,7 +59,7 @@ final class CoreFixture implements AutoCloseable {
     final PayloadStore payloads = new MemoryPayloadStore();
 
     /**
-     * Starts the core around a connector.
+     * Starts the core around a connector, which it reaches in process, as it does every hook and sink.
      *
      * @param connectorService the connector under test
      * @param secrets the secrets of the connection
@@ -62,8 +67,22 @@ final class CoreFixture implements AutoCloseable {
      */
     CoreFixture(BindableService connectorService, Message secrets, java.time.Duration hookTimeout)
             throws IOException, SQLException {
-        String suffix = InProcessServerBuilder.generateName();
-        String ledgerName = "ledger-" + suffix;
+        this(connectorService, secrets, hookTimeout, null);
+    }
+
+    /**
+     * Starts the core around a connector on a port, where gRPC enforces message sizes.
+     *
+     * @param connectorService the connector under test, which accepts messages of any size
+     * @param transport the core's transport, for its channels to connectors, hooks and sinks
+     */
+    CoreFixture(BindableService connectorService, GrpcTransport transport) throws IOException, SQLException {
+        this(connectorService, Timestamp.getDefaultInstance(), java.time.Duration.ofSeconds(5), transport);
+    }
+
+    private CoreFixture(BindableService connectorService, Message secrets, java.time.Duration hookTimeout,
+            GrpcTransport transport) throws IOException, SQLException {
+        String ledgerName = InProcessServerBuilder.generateName();
         store = new Ledger();
         ledgerServer = InProcessServerBuilder.forName(ledgerName).executor(executor)
                 .addService(new LedgerGrpcService(store)).addService(new LedgerWriteGrpcService(store))
@@ -71,21 +90,25 @@ final class CoreFixture implements AutoCloseable {
         ledgerChannel = InProcessChannelBuilder.forName(ledgerName).build();
         ledger = LedgerServiceGrpc.newBlockingStub(ledgerChannel);
         ledgerWrite = LedgerWriteServiceGrpc.newBlockingStub(ledgerChannel);
-        String connectorName = "connector-" + suffix;
-        connector = InProcessServerBuilder.forName(connectorName).executor(executor).addService(connectorService)
-                .build().start();
+        String connectorName = InProcessServerBuilder.generateName();
+        ServerBuilder<?> connectorBuilder = transport == null ? InProcessServerBuilder.forName(connectorName)
+                : GrpcTransport.from(Map.of()).server(0);
+        connector = connectorBuilder.executor(executor).addService(connectorService).build().start();
+        String endpoint = transport == null ? connectorName : "localhost:" + connector.getPort();
+        Function<String, ManagedChannel> endpoints = transport == null
+                ? target -> InProcessChannelBuilder.forName(target).build()
+                : target -> transport.channel(target).build();
         byte[] key = new byte[32];
         new SecureRandom().nextBytes(key);
         catalog = Catalog.builder().seal(AesGcmSeal.fromBase64(Base64.getEncoder().encodeToString(key)))
                 .ledger(LedgerPositions.over(ledgerChannel))
-                .endpoints(target -> InProcessChannelBuilder.forName(target).build()).build();
-        catalog.registerConnector(RegisterConnectorRequest.newBuilder().setEndpoint(connectorName).build());
+                .endpoints(endpoints).build();
+        catalog.registerConnector(RegisterConnectorRequest.newBuilder().setEndpoint(endpoint).build());
         catalog.createConnection(CreateConnectionRequest.newBuilder().setConnection(Connection.newBuilder()
                 .setConnectionId(CONNECTION).setConnectorId("fake").setDisplayName("One")
                 .setSettings(Any.pack(Duration.newBuilder().setSeconds(30).build()))
                 .setSecrets(Any.pack(secrets))).build());
-        service = new EntityGrpcService(catalog, ledgerChannel, runs, payloads,
-                target -> InProcessChannelBuilder.forName(target).build(), hookTimeout);
+        service = new EntityGrpcService(catalog, ledgerChannel, runs, payloads, endpoints, hookTimeout);
         String name = InProcessServerBuilder.generateName();
         server = InProcessServerBuilder.forName(name).executor(executor)
                 .addService(ServerInterceptors.intercept(service, new HookChain())).build().start();

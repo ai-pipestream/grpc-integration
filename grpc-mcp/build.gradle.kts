@@ -7,6 +7,7 @@ description = "Combined Streamable HTTP MCP server; connector tools plug in thro
 
 dependencies {
     implementation(project(":grpc-integration-api"))
+    implementation(project(":grpc-server-support"))
     implementation(libs.grpc.protobuf)
     implementation(libs.protobuf.java.util)
     // McpToolProvider hands out MCP SDK tool specs over a gRPC Channel.

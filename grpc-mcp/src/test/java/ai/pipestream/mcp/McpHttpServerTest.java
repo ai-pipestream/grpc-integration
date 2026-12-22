@@ -6,8 +6,8 @@ import ai.pipestream.integration.v1.Asset;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
 import ai.pipestream.integration.v1.RecordAssetRequest;
+import ai.pipestream.server.GrpcTransport;
 import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
 import io.modelcontextprotocol.client.McpClient;
 import io.modelcontextprotocol.client.McpSyncClient;
 import io.modelcontextprotocol.client.transport.HttpClientStreamableHttpTransport;
@@ -62,8 +62,10 @@ class McpHttpServerTest {
     void streamableHttpListsAndCallsTheContractTools() throws Exception {
         byte[] key = new byte[32];
         new SecureRandom().nextBytes(key);
-        host = IntegrationHost.start(new HostSettings(0, "", "", "", "", Base64.getEncoder().encodeToString(key)));
-        channel = ManagedChannelBuilder.forAddress("127.0.0.1", host.port()).usePlaintext().build();
+        GrpcTransport transport = GrpcTransport.from(Map.of());
+        host = IntegrationHost.start(new HostSettings(0, "", "", "", "", Base64.getEncoder().encodeToString(key),
+                transport));
+        channel = transport.channel("127.0.0.1:" + host.port()).build();
         EntityRef ref = EntityRef.newBuilder().setConnectorId("fake").setConnectionId("conn-1").setKind("page")
                 .setNativeId("P1").build();
         LedgerWriteServiceGrpc.newBlockingStub(channel).recordAsset(RecordAssetRequest.newBuilder()
@@ -72,11 +74,11 @@ class McpHttpServerTest {
                 .build());
 
         mcp = McpHttpServer.start(0, "test-mcp", ContractTools.of(channel));
-        HttpClientStreamableHttpTransport transport = HttpClientStreamableHttpTransport
+        HttpClientStreamableHttpTransport http = HttpClientStreamableHttpTransport
                 .builder("http://127.0.0.1:" + mcp.port())
                 .endpoint(McpHttpServer.ENDPOINT)
                 .build();
-        try (McpSyncClient client = McpClient.sync(transport)
+        try (McpSyncClient client = McpClient.sync(http)
                 .requestTimeout(Duration.ofSeconds(15))
                 .build()) {
             client.initialize();

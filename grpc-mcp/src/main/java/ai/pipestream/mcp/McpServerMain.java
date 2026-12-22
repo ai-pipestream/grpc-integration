@@ -1,5 +1,6 @@
 package ai.pipestream.mcp;
 
+import ai.pipestream.server.GrpcTransport;
 import io.grpc.ManagedChannel;
 import io.modelcontextprotocol.server.McpServerFeatures;
 
@@ -16,7 +17,9 @@ import java.util.concurrent.CountDownLatch;
  * ...), and exposes every tool on one {@code /mcp} endpoint.
  *
  * <p>{@code MCP_PORT} default 8090. {@code INTEGRATION_GRPC_TARGET} default
- * {@code localhost:9098}; each provider names its own target variable.</p>
+ * {@code localhost:9098}; each provider names its own target variable. A
+ * service's answer over {@value GrpcTransport#ENV_MAX_MESSAGE_BYTES} fails
+ * the tool call.</p>
  */
 public final class McpServerMain {
 
@@ -36,25 +39,27 @@ public final class McpServerMain {
      * the process is killed.
      *
      * @param args unused
+     * @throws IllegalArgumentException when {@value GrpcTransport#ENV_MAX_MESSAGE_BYTES} holds no usable limit
      * @throws Exception if the HTTP server fails to start
      */
     public static void main(String[] args) throws Exception {
+        GrpcTransport transport = GrpcTransport.from(System.getenv());
         List<ManagedChannel> channels = new ArrayList<>();
         List<McpServerFeatures.SyncToolSpecification> tools = new ArrayList<>();
         Map<String, String> targets = new LinkedHashMap<>();
         for (McpToolProvider provider : McpToolProviders.load()) {
             String target = GrpcTargets.target(provider.targetEnvironmentVariable(),
                     provider.defaultTarget());
-            ManagedChannel channel = GrpcTargets.channel(provider.targetEnvironmentVariable(),
-                    provider.defaultTarget());
+            ManagedChannel channel = transport.channel(target).build();
             channels.add(channel);
             tools.addAll(provider.tools(channel));
             targets.put(provider.name(), target);
             LOG.log(System.Logger.Level.INFO, "mcp tools from {0} -> {1}", provider.name(), target);
         }
-        ManagedChannel core = GrpcTargets.channel(GrpcTargets.ENV_INTEGRATION, GrpcTargets.DEFAULT_INTEGRATION);
+        String coreTarget = GrpcTargets.target(GrpcTargets.ENV_INTEGRATION, GrpcTargets.DEFAULT_INTEGRATION);
+        ManagedChannel core = transport.channel(coreTarget).build();
         channels.add(core);
-        targets.put("integration", GrpcTargets.target(GrpcTargets.ENV_INTEGRATION, GrpcTargets.DEFAULT_INTEGRATION));
+        targets.put("integration", coreTarget);
         tools.addAll(ContractTools.of(core));
         tools.addAll(AppMcpTools.of(targets));
 

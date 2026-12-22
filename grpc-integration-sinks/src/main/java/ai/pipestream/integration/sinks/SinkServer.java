@@ -3,11 +3,10 @@ package ai.pipestream.integration.sinks;
 import ai.pipestream.okf.OkfRuleFiles;
 import ai.pipestream.okf.OkfRules;
 import ai.pipestream.server.FlowControlInterceptor;
-import io.grpc.ManagedChannelBuilder;
+import ai.pipestream.server.GrpcTransport;
 import io.grpc.Server;
 import io.grpc.ServerInterceptors;
 import io.grpc.health.v1.HealthCheckResponse;
-import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.protobuf.services.HealthStatusManager;
 import io.grpc.protobuf.services.ProtoReflectionServiceV1;
 import java.io.IOException;
@@ -28,8 +27,10 @@ import java.util.concurrent.TimeUnit;
  * it is unset, and maps entities with the connectors' OKF rule files in
  * {@value #ENV_PLUGIN_DIR}; rules that read content read it from the core
  * at {@value #ENV_INTEGRATION_TARGET} (default
- * {@value #DEFAULT_INTEGRATION_TARGET}). The core reaches the sink once it
- * is registered with {@code CatalogService.RegisterSink}.
+ * {@value #DEFAULT_INTEGRATION_TARGET}). A delivery, or a frame of content,
+ * over {@value GrpcTransport#ENV_MAX_MESSAGE_BYTES} is refused. The core
+ * reaches the sink once it is registered with
+ * {@code CatalogService.RegisterSink}.
  */
 public final class SinkServer implements AutoCloseable {
 
@@ -69,10 +70,11 @@ public final class SinkServer implements AutoCloseable {
      * @throws IllegalArgumentException when a variable holds a value the process cannot use
      */
     public static SinkServer start(Map<String, String> env) throws IOException {
-        DeliverySink sink = sink(env.getOrDefault(ENV_SINK_ID, "").strip(), env);
+        GrpcTransport transport = GrpcTransport.from(env);
+        DeliverySink sink = sink(env.getOrDefault(ENV_SINK_ID, "").strip(), env, transport);
         ExecutorService calls = Executors.newVirtualThreadPerTaskExecutor();
         HealthStatusManager health = new HealthStatusManager();
-        Server server = NettyServerBuilder.forPort(port(env.get(ENV_GRPC_PORT))).executor(calls)
+        Server server = transport.server(port(env.get(ENV_GRPC_PORT))).executor(calls)
                 .addService(ServerInterceptors.intercept(new SinkGrpcService(sink), new FlowControlInterceptor()))
                 .addService(health.getHealthService())
                 .addService(ProtoReflectionServiceV1.newInstance())
@@ -88,7 +90,7 @@ public final class SinkServer implements AutoCloseable {
         return new SinkServer(sink, server, calls);
     }
 
-    private static DeliverySink sink(String sinkId, Map<String, String> env) {
+    private static DeliverySink sink(String sinkId, Map<String, String> env, GrpcTransport transport) {
         return switch (sinkId) {
             case FilesystemTargets.SINK_ID -> new OutputSink(new FilesystemTargets());
             case S3Targets.SINK_ID -> new OutputSink(new S3Targets());
@@ -96,7 +98,7 @@ public final class SinkServer implements AutoCloseable {
             case OkfSink.SINK_ID -> {
                 List<OkfRules> rules = okfRules(env.getOrDefault(ENV_PLUGIN_DIR, "").strip());
                 yield OkfSink.start(okfEntries(env.getOrDefault(ENV_STATE_JDBC_URL, "").strip()), rules,
-                        content(rules, env));
+                        content(rules, env, transport));
             }
             default -> throw new IllegalArgumentException(ENV_SINK_ID + " must be filesystem, s3, kafka or okf, not \""
                     + sinkId + "\"");
@@ -120,15 +122,15 @@ public final class SinkServer implements AutoCloseable {
     }
 
     /** Reads content from the core when any rules read it. */
-    private static EntityContent content(List<OkfRules> rules, Map<String, String> env) {
+    private static EntityContent content(List<OkfRules> rules, Map<String, String> env, GrpcTransport transport) {
         boolean reads = rules.stream().anyMatch(connector -> connector.kinds().stream()
                 .anyMatch(connector::readsContent));
         if (!reads) {
             return EntityContent.NONE;
         }
         String target = env.getOrDefault(ENV_INTEGRATION_TARGET, "").strip();
-        return EntityContent.through(ManagedChannelBuilder
-                .forTarget(target.isEmpty() ? DEFAULT_INTEGRATION_TARGET : target).usePlaintext().build());
+        return EntityContent.through(transport.channel(target.isEmpty() ? DEFAULT_INTEGRATION_TARGET : target)
+                .build());
     }
 
     private static OkfEntryStore okfEntries(String jdbcUrl) {

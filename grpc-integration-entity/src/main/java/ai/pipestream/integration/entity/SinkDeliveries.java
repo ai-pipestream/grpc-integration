@@ -25,6 +25,7 @@ import ai.pipestream.integration.v1.SinkServiceGrpc;
 import ai.pipestream.integration.v1.UndeliveredFilter;
 import ai.pipestream.integration.v1.WatchRequest;
 import ai.pipestream.integration.v1.WatchResponse;
+import ai.pipestream.server.GrpcTransport;
 import com.google.protobuf.Any;
 import com.google.protobuf.Timestamp;
 import io.grpc.Context;
@@ -57,12 +58,13 @@ import java.util.stream.Collectors;
  * derives from is due, and sends the rest one at a time on one Deliver
  * stream to the sink, recording each outcome (RecordDelivery). An
  * UNAVAILABLE or RESOURCE_EXHAUSTED answer pauses the binding for
- * RetryInfo's delay or a backoff; any other status fails the delivery for
- * good. When the payload store holds no envelope of a row's revision, the
- * entity is fetched again through its connector and recorded (a NOT_FOUND
- * as a delete), and that is delivered; a derived row without its envelope
- * fails. It goes over the bindings again on every ledger mutation, and at
- * least once per poll interval.
+ * RetryInfo's delay or a backoff; any other status, and a delivery larger
+ * than the sink accepts, fails the delivery for good. When the payload
+ * store holds no envelope of a row's revision, the entity is fetched again
+ * through its connector and recorded (a NOT_FOUND as a delete), and that is
+ * delivered; a derived row without its envelope fails. It goes over the
+ * bindings again on every ledger mutation, and at least once per poll
+ * interval.
  */
 final class SinkDeliveries implements AutoCloseable {
 
@@ -272,7 +274,7 @@ final class SinkDeliveries implements AutoCloseable {
         Duration backoff = last == null ? Retries.FIRST_BACKOFF : last.next();
         Duration wait = failure instanceof StatusRuntimeException status ? Retries.delay(status).orElse(backoff)
                 : backoff;
-        if (!(failure instanceof StatusRuntimeException status && Retries.retryable(status.getStatus().getCode()))) {
+        if (!(failure instanceof StatusRuntimeException status && Retries.retryable(status.getStatus()))) {
             LOG.log(System.Logger.Level.WARNING, "delivering to binding {0} failed: {1}", binding.getBindingId(),
                     failure.toString());
         }
@@ -332,26 +334,46 @@ final class SinkDeliveries implements AutoCloseable {
         Asset sent = delivery.get().row();
         DeliverResponse answer;
         try {
-            answer = stream.send(delivery.get().request());
+            answer = send(stream, delivery.get().request());
         } catch (StatusRuntimeException e) {
-            if (closed || Retries.retryable(e.getStatus().getCode())) {
+            if (closed || Retries.retryable(e.getStatus())) {
                 throw e;
             }
-            fail(sent, binding, "the Deliver stream failed: " + e.getStatus().getCode() + ": "
-                    + e.getStatus().getDescription());
+            fail(sent, binding, (GrpcTransport.messageTooLarge(e.getStatus())
+                    ? "the delivery is larger than the sink accepts: "
+                    : "the Deliver stream failed: ") + e.getStatus().getCode() + ": " + e.getStatus().getDescription());
             return;
         }
         switch (answer.getOutcomeCase()) {
             case ACK -> record(sent, binding, answer.getAck());
             case ERROR -> {
                 StatusRuntimeException error = StatusProto.toStatusRuntimeException(answer.getError());
-                if (Retries.retryable(error.getStatus().getCode())) {
+                if (Retries.retryable(error.getStatus())) {
                     throw error;
                 }
                 fail(sent, binding, error.getStatus().getCode() + ": " + answer.getError().getMessage());
             }
             default -> fail(sent, binding, "the sink answered delivery " + answer.getDeliveryId()
                     + " with no outcome");
+        }
+    }
+
+    /**
+     * Sends one delivery. A gRPC server that refuses a message on a stream it
+     * has already answered on resets the stream without a reason (CANCELLED);
+     * such a delivery is sent once more, alone on a new stream, where the
+     * refusal carries its status.
+     */
+    private DeliverResponse send(DeliverStream stream, DeliverRequest request) {
+        try {
+            return stream.send(request);
+        } catch (StatusRuntimeException e) {
+            if (closed || !stream.answered || e.getStatus().getCode() != Status.Code.CANCELLED) {
+                throw e;
+            }
+        }
+        try (DeliverStream alone = new DeliverStream(stream.endpoint)) {
+            return alone.send(request);
         }
     }
 
@@ -414,10 +436,12 @@ final class SinkDeliveries implements AutoCloseable {
             return Optional.empty();
         } catch (StatusRuntimeException e) {
             if (e.getStatus().getCode() != Status.Code.NOT_FOUND) {
-                if (Retries.retryable(e.getStatus().getCode())) {
+                if (Retries.retryable(e.getStatus())) {
                     throw e;
                 }
-                fail(row, binding, "fetching the entity again failed: " + e.getStatus().getCode() + ": "
+                fail(row, binding, (GrpcTransport.messageTooLarge(e.getStatus())
+                        ? "the entity fetched again is larger than the core accepts: "
+                        : "fetching the entity again failed: ") + e.getStatus().getCode() + ": "
                         + e.getStatus().getDescription());
                 return Optional.empty();
             }
@@ -478,10 +502,13 @@ final class SinkDeliveries implements AutoCloseable {
         private final Context.CancellableContext call = context.withCancellation();
         private final BlockingQueue<Object> answers = new LinkedBlockingQueue<>();
         private final StreamObserver<DeliverRequest> sent;
+        private final String endpoint;
         private long deliveries;
+        private boolean answered;
         private boolean broken;
 
         DeliverStream(String endpoint) {
+            this.endpoint = endpoint;
             SinkServiceGrpc.SinkServiceStub sink = SinkServiceGrpc.newStub(connectors.channel(endpoint));
             Context previous = call.attach();
             try {
@@ -536,6 +563,7 @@ final class SinkDeliveries implements AutoCloseable {
                 throw Status.INTERNAL.withDescription("the sink answered delivery " + response.getDeliveryId()
                         + " while " + request.getDeliveryId() + " was in flight").asRuntimeException();
             }
+            answered = true;
             return response;
         }
 

@@ -49,7 +49,6 @@ import ai.pipestream.integration.v1.WriteEntityRequest;
 import ai.pipestream.integration.v1.WriteEntityResponse;
 import io.grpc.Channel;
 import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
 import io.grpc.MethodDescriptor;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
@@ -103,26 +102,13 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     private final SinkDeliveries deliveries;
 
     /**
-     * Creates the service on plaintext channels and {@link #DEFAULT_HOOK_TIMEOUT}.
-     *
-     * @param catalog the catalog the connections, connectors and hooks come from
-     * @param ledger a channel serving {@code LedgerService} and {@code LedgerWriteService}
-     * @param runs where the runs and their logs are kept; closed by the caller
-     * @param payloads where the envelopes of the rows written are kept; closed by the caller
-     */
-    public EntityGrpcService(Catalog catalog, Channel ledger, RunStore runs, PayloadStore payloads) {
-        this(catalog, ledger, runs, payloads,
-                target -> ManagedChannelBuilder.forTarget(target).usePlaintext().build(), DEFAULT_HOOK_TIMEOUT);
-    }
-
-    /**
      * Creates the service.
      *
      * @param catalog the catalog the connections, connectors and hooks come from
      * @param ledger a channel serving {@code LedgerService} and {@code LedgerWriteService}
      * @param runs where the runs and their logs are kept; closed by the caller
      * @param payloads where the envelopes of the rows written are kept; closed by the caller
-     * @param endpoints gives a channel for a connector's or a hook's gRPC target
+     * @param endpoints gives a channel for a connector's, a hook's or a sink's gRPC target
      * @param hookTimeout the deadline of a hook that names no timeout of its own
      */
     public EntityGrpcService(Catalog catalog, Channel ledger, RunStore runs, PayloadStore payloads,

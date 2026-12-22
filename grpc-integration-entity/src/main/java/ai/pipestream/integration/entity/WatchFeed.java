@@ -47,7 +47,8 @@ import java.util.concurrent.TimeUnit;
  * The stream is opened again from the stored checkpoint after UNAVAILABLE or
  * RESOURCE_EXHAUSTED (after RetryInfo's delay or a backoff), and when a
  * scope the run covers is deleted, by the stream itself or on the ledger, or
- * is left out of a checkpoint merge. Every other failure ends the feed.
+ * is left out of a checkpoint merge. Every other failure ends the feed, a
+ * frame larger than the core accepts among them.
  */
 final class WatchFeed {
 
@@ -113,8 +114,7 @@ final class WatchFeed {
             try {
                 stream(run, skipInitialPass);
             } catch (StatusRuntimeException e) {
-                Status.Code code = e.getStatus().getCode();
-                if (run.context.isCancelled() || !Retries.retryable(code)) {
+                if (run.context.isCancelled() || !Retries.retryable(e.getStatus())) {
                     throw e;
                 }
                 if (run.snapshot().getPasses() > passes) {

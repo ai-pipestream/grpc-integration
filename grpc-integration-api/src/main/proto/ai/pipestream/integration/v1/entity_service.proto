@@ -41,7 +41,7 @@ option java_package = "ai.pipestream.integration.v1";
 // stream ends with UNAVAILABLE or RESOURCE_EXHAUSTED, the run stays
 // RUNNING: the core opens WatchChanges again from the stored checkpoint,
 // after RetryInfo's delay or a backoff. Any other stream failure fails the
-// run.
+// run, and so does a frame larger than the core accepts.
 //
 // Reconcile covers only what a sweep listed in full. For every
 // ScopeCompleted of a pass that is reconciled, the core reconciles the

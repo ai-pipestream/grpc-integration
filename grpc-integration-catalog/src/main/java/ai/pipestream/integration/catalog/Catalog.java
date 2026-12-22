@@ -72,7 +72,6 @@ import com.google.protobuf.util.FieldMaskUtil;
 import com.google.rpc.Code;
 import io.grpc.Channel;
 import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.nio.charset.StandardCharsets;
@@ -154,7 +153,7 @@ public final class Catalog implements AutoCloseable {
         this.store = store;
         this.seal = Objects.requireNonNull(builder.seal, "a catalog needs a secret seal");
         this.ledger = Objects.requireNonNull(builder.ledger, "a catalog needs the ledger");
-        this.endpoints = builder.endpoints;
+        this.endpoints = Objects.requireNonNull(builder.endpoints, "a catalog needs channels to its endpoints");
         this.compiler = builder.compiler;
         this.clock = builder.clock;
         this.describeTimeout = builder.describeTimeout;
@@ -176,8 +175,7 @@ public final class Catalog implements AutoCloseable {
         private CatalogStore store;
         private SecretSeal seal;
         private LedgerPositions ledger;
-        private Function<String, ManagedChannel> endpoints =
-                target -> ManagedChannelBuilder.forTarget(target).usePlaintext().build();
+        private Function<String, ManagedChannel> endpoints;
         private TransformCompiler compiler;
         private InstantSource clock = InstantSource.system();
         private Duration describeTimeout = Duration.ofSeconds(30);
@@ -221,7 +219,7 @@ public final class Catalog implements AutoCloseable {
 
         /**
          * Sets how the catalog opens a channel to an endpoint it describes.
-         * Without it the catalog opens a plaintext channel to the target.
+         * Required.
          *
          * @param endpoints gives a channel for a gRPC target; the catalog
          *     shuts the channel down after the call
@@ -276,11 +274,12 @@ public final class Catalog implements AutoCloseable {
          *
          * @return the catalog
          * @throws SQLException when the database cannot be opened
-         * @throws NullPointerException when the seal or the ledger is missing
+         * @throws NullPointerException when the seal, the ledger or the endpoints are missing
          */
         public Catalog build() throws SQLException {
             Objects.requireNonNull(seal, "a catalog needs a secret seal");
             Objects.requireNonNull(ledger, "a catalog needs the ledger");
+            Objects.requireNonNull(endpoints, "a catalog needs channels to its endpoints");
             if (store != null) {
                 return new Catalog(this, store);
             }

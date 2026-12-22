@@ -17,7 +17,6 @@ dependencies {
     implementation(project(":grpc-server-support"))
     implementation(libs.awssdk.s3)
     implementation(libs.kafka.clients)
-    implementation(libs.grpc.netty.shaded)
     implementation(libs.grpc.services)
     compileOnly(libs.tomcat.annotations)
     runtimeOnly(libs.log4j.core)

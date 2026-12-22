@@ -38,6 +38,10 @@ option java_package = "ai.pipestream.integration.v1";
 //   RATE_LIMITED              RESOURCE_EXHAUSTED   plus RetryInfo (429)
 //   CURSOR_EXPIRED            FAILED_PRECONDITION  metadata: scope asset_id
 //   CONTENT_TOO_LARGE         FAILED_PRECONDITION  caller's max_bytes exceeded
+//   ENTITY_TOO_LARGE          RESOURCE_EXHAUSTED   EntityError only: a message
+//                                                  over the caller's limit;
+//                                                  metadata: size_bytes,
+//                                                  limit_bytes
 //   WRITE_CONFLICT            FAILED_PRECONDITION  expected revision stale
 //   WRITE_UNSUPPORTED         FAILED_PRECONDITION  kind or capability (write)
 //   WRITE_INVALID_PATCH       INVALID_ARGUMENT     patch type or value
@@ -113,6 +117,12 @@ message CustomAction {
 
 // The connector contract. Server reflection and gRPC health are expected
 // alongside it so descriptor-driven clients can discover the surface.
+//
+// The request header "pipestream-max-message-bytes" holds the largest message
+// the caller accepts, in bytes, as an ASCII decimal number. On Extract and
+// WatchChanges a connector sends an entity whose frame is larger as an
+// EntityError with reason ENTITY_TOO_LARGE; without the header the
+// connector's own limit applies.
 service ConnectorService {
   // Report kinds, links and the settings schema. Needs no connection.
   rpc Describe(DescribeRequest) returns (DescribeResponse);
@@ -296,9 +306,10 @@ message ScopeCompleted {
   map<string, string> attributes = 99;
 }
 
-// One entity the pass could not read. The pass continues, and the core
-// marks the entity's row as seen by the run, so a reconcile never deletes
-// what merely failed to read.
+// One entity the pass could not read, or could not send because it is larger
+// than the caller accepts (ENTITY_TOO_LARGE). The pass continues, and the
+// core marks the entity's row as seen by the run, so a reconcile never
+// deletes what merely failed to read.
 message EntityError {
   // The entity (kind and native_id at least).
   EntityRef ref = 1;

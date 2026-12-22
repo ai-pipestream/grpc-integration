@@ -9,6 +9,7 @@ import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.EntityServiceGrpc;
 import ai.pipestream.integration.v1.ReadContentRequest;
 import ai.pipestream.integration.v1.ReadContentResponse;
+import ai.pipestream.server.GrpcTransport;
 import com.google.protobuf.ByteString;
 import io.grpc.Server;
 import io.grpc.Status;
@@ -16,6 +17,7 @@ import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.StreamObserver;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -28,25 +30,27 @@ class EntityContentTest {
     private Server server;
     private EntityContent content;
 
+    /** A core whose content is the six bytes "abcdef", in two chunks. */
+    private final class Core extends EntityServiceGrpc.EntityServiceImplBase {
+
+        @Override
+        public void readContent(ReadContentRequest request, StreamObserver<ReadContentResponse> out) {
+            requests.add(request);
+            if (request.getRevision().getRef().getNativeId().equals("gone")) {
+                out.onError(Status.NOT_FOUND.withDescription("no such revision").asRuntimeException());
+                return;
+            }
+            out.onNext(ReadContentResponse.newBuilder().setHeader(Content.newBuilder().setSizeBytes(6)).build());
+            out.onNext(ReadContentResponse.newBuilder().setChunk(ByteString.copyFromUtf8("abc")).build());
+            out.onNext(ReadContentResponse.newBuilder().setChunk(ByteString.copyFromUtf8("def")).build());
+            out.onCompleted();
+        }
+    }
+
     @BeforeEach
     void start() throws Exception {
         String name = InProcessServerBuilder.generateName();
-        server = InProcessServerBuilder.forName(name).directExecutor()
-                .addService(new EntityServiceGrpc.EntityServiceImplBase() {
-                    @Override
-                    public void readContent(ReadContentRequest request, StreamObserver<ReadContentResponse> out) {
-                        requests.add(request);
-                        if (request.getRevision().getRef().getNativeId().equals("gone")) {
-                            out.onError(Status.NOT_FOUND.withDescription("no such revision").asRuntimeException());
-                            return;
-                        }
-                        out.onNext(ReadContentResponse.newBuilder()
-                                .setHeader(Content.newBuilder().setSizeBytes(6)).build());
-                        out.onNext(ReadContentResponse.newBuilder().setChunk(ByteString.copyFromUtf8("abc")).build());
-                        out.onNext(ReadContentResponse.newBuilder().setChunk(ByteString.copyFromUtf8("def")).build());
-                        out.onCompleted();
-                    }
-                }).build().start();
+        server = InProcessServerBuilder.forName(name).directExecutor().addService(new Core()).build().start();
         content = EntityContent.through(InProcessChannelBuilder.forName(name).directExecutor().build());
     }
 
@@ -87,5 +91,20 @@ class EntityContentTest {
                     assertThat(failure.status().getCode()).isEqualTo(Status.Code.NOT_FOUND);
                     assertThat(failure).hasMessageContaining("file gone").hasMessageContaining("no such revision");
                 });
+    }
+
+    @Test
+    void aFrameLargerThanTheSinkAcceptsFailsTheDeliveryForGood() throws Exception {
+        Server remote = GrpcTransport.from(Map.of()).server(0).addService(new Core()).build().start();
+        try (EntityContent limited = EntityContent.through(GrpcTransport.from(
+                Map.of(GrpcTransport.ENV_MAX_MESSAGE_BYTES, "4")).channel("localhost:" + remote.getPort()).build())) {
+            assertThatThrownBy(() -> limited.read(entity("f1", Content.newBuilder().setReference("claim").build())))
+                    .isInstanceOfSatisfying(SinkFailure.class, failure -> {
+                        assertThat(failure.status().getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+                        assertThat(failure).hasMessageContaining("gRPC message exceeds maximum size 4: 5");
+                    });
+        } finally {
+            remote.shutdownNow();
+        }
     }
 }
