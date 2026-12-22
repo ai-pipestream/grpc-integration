@@ -39,9 +39,10 @@ import org.junit.jupiter.api.Test;
 class MessageTooLargeTest {
 
     private static final int MIB = 1024 * 1024;
-    private static final GrpcTransport UNLIMITED = GrpcTransport.from(Map.of());
-    private static final GrpcTransport ONE_MIB = GrpcTransport.from(
-            Map.of(GrpcTransport.ENV_MAX_MESSAGE_BYTES, Integer.toString(MIB)));
+    private static final GrpcTransport UNLIMITED = GrpcTransport.from(
+            Map.of(GrpcTransport.ENV_SECURITY, "plaintext"));
+    private static final GrpcTransport ONE_MIB = GrpcTransport.from(Map.of(GrpcTransport.ENV_SECURITY, "plaintext",
+            GrpcTransport.ENV_MAX_MESSAGE_BYTES, Integer.toString(MIB)));
 
     private final WritingConnector connector = new WritingConnector();
     private final SinkDeliveryTest.FakeSink sink = new SinkDeliveryTest.FakeSink();

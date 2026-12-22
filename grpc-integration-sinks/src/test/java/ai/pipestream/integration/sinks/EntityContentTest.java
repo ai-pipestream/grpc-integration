@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -140,19 +141,45 @@ class EntityContentTest {
                 });
     }
 
-    @Test
-    void aFrameLargerThanTheSinkAcceptsFailsTheDeliveryForGood() throws Exception {
-        Server remote = GrpcTransport.from(Map.of()).server(0).addService(new Core()).build().start();
-        try (EntityContent limited = EntityContent.through(GrpcTransport.from(
-                Map.of(GrpcTransport.ENV_MAX_MESSAGE_BYTES, "4")).channel("localhost:" + remote.getPort()).build())) {
-            assertThatThrownBy(() -> limited.read(entity("f1", Content.newBuilder().setReference("claim").build()),
-                    bytes))
-                    .isInstanceOfSatisfying(SinkFailure.class, failure -> {
-                        assertThat(failure.status().getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
-                        assertThat(failure).hasMessageContaining("gRPC message exceeds maximum size 4: 5");
-                    });
+    /** Reads "f1" from a core on a port, each side with the settings given on top of plaintext. */
+    private void readRemotely(Map<String, String> coreEnv, Map<String, String> sinkEnv) throws Exception {
+        Server remote = plaintext(coreEnv).server(0).addService(new Core()).build().start();
+        try (EntityContent reader = EntityContent.through(plaintext(sinkEnv)
+                .channel("localhost:" + remote.getPort()).build())) {
+            reader.read(entity("f1", Content.newBuilder().setReference("claim").build()), bytes);
         } finally {
             remote.shutdownNow();
         }
+    }
+
+    private static GrpcTransport plaintext(Map<String, String> more) {
+        Map<String, String> env = new HashMap<>(more);
+        env.put(GrpcTransport.ENV_SECURITY, "plaintext");
+        return GrpcTransport.from(env);
+    }
+
+    @Test
+    void aFrameLargerThanTheSinkAcceptsFailsTheDeliveryForGood() {
+        assertThatThrownBy(() -> readRemotely(Map.of(), Map.of(GrpcTransport.ENV_MAX_MESSAGE_BYTES, "4")))
+                .isInstanceOfSatisfying(SinkFailure.class, failure -> {
+                    assertThat(failure.status().getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+                    assertThat(failure).hasMessageContaining("gRPC message exceeds maximum size 4: 5");
+                });
+    }
+
+    @Test
+    void aCoreThatDoesNotAcceptTheSinksTokenLeavesTheDeliveryToBeSentAgain() throws Exception {
+        Map<String, String> coreEnv = Map.of(GrpcTransport.ENV_AUTH_TOKENS, "core-token");
+
+        assertThatThrownBy(() -> readRemotely(coreEnv, Map.of(GrpcTransport.ENV_CALL_TOKEN, "old-token")))
+                .isInstanceOfSatisfying(SinkFailure.class, failure -> {
+                    assertThat(failure.status().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+                    assertThat(failure).hasMessageContaining("needs a bearer token this server accepts")
+                            .hasMessageNotContaining("old-token");
+                });
+        assertThat(requests).isEmpty();
+
+        readRemotely(coreEnv, Map.of(GrpcTransport.ENV_CALL_TOKEN, "core-token"));
+        assertThat(bytes.toString(StandardCharsets.UTF_8)).isEqualTo("abcdef");
     }
 }

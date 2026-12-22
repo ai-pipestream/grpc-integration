@@ -39,8 +39,8 @@ option java_package = "ai.pipestream.integration.v1";
 // access and delivering an access change need them.
 //
 // Reads are public (LedgerService). Writes are core-internal
-// (LedgerWriteService): only the core process calls them, on a port that is
-// not exposed to UI or MCP. Reconcile is a write.
+// (LedgerWriteService): the core serves them inside its own process and on
+// no port. Reconcile is a write.
 // ============================================================================
 
 // Where the row is in its lifecycle.
@@ -277,7 +277,7 @@ service LedgerService {
   rpc GetCheckpoint(GetCheckpointRequest) returns (GetCheckpointResponse);
 }
 
-// Core-internal writes. Not exposed to UI or MCP.
+// Core-internal writes, served inside the core process and on no port.
 service LedgerWriteService {
   // Take a new position for a pass that is about to begin and return it.
   // The core calls it before it reads the checkpoint the pass starts from

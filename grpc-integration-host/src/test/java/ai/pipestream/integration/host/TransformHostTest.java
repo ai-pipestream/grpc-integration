@@ -104,7 +104,8 @@ import org.junit.jupiter.api.io.TempDir;
  */
 class TransformHostTest {
 
-    private static final GrpcTransport TRANSPORT = GrpcTransport.from(Map.of());
+    private static final GrpcTransport TRANSPORT = GrpcTransport.from(
+            Map.of(GrpcTransport.ENV_SECURITY, "plaintext"));
     private static final Timestamp READ_AT = Timestamp.newBuilder().setSeconds(1_700_000_000L).build();
     private static final String PAGE = "fixtures.wiki.Page";
     private static final String LINE = "fixtures.search.Line";

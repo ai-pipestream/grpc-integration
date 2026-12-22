@@ -2,7 +2,7 @@ plugins {
     application
 }
 
-description = "The core process: CatalogService, EntityService, LedgerService and LedgerWriteService on one port"
+description = "The core process: CatalogService, EntityService and LedgerService on one port"
 
 dependencies {
     implementation(project(":grpc-integration-catalog"))
@@ -15,6 +15,7 @@ dependencies {
     runtimeOnly(libs.slf4j.jdk14)
 
     testImplementation(libs.protomolt.projection)
+    testImplementation(testFixtures(project(":grpc-server-support")))
     testImplementation(libs.junit.jupiter)
     testImplementation(libs.assertj)
     testRuntimeOnly(libs.junit.launcher)

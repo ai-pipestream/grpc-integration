@@ -75,7 +75,8 @@ and projection and record the derived entities with their lineage;
 write receipts are stored on the ledger,
 and the changes a custom action answers or a run reads are recorded
 there, and delivered to the sinks bound in the catalog). `grpc-integration-host` is the core process that serves all of
-them on one port; its catalog compiles every transform it stores with
+them on one port, except `LedgerWriteService`, which only the process
+itself reaches; its catalog compiles every transform it stores with
 `CelTransformCompiler`. Both connectors serve `ConnectorService`. Connector payloads travel in it as
 `google.protobuf.Any` of types registered through the schema registry; the
 no-`Any` rule below is for the vendor contracts.
@@ -201,7 +202,26 @@ if it works.
 - The gRPC message size is one setting per process, `GRPC_MAX_MESSAGE_BYTES`
   (unset = the largest message gRPC carries). Every server and channel is
   built through `ai.pipestream.server.GrpcTransport`; one built any other
-  way has gRPC's 4 MiB default and is a finding.
+  way has gRPC's 4 MiB default, no TLS and no check of its callers, and is a
+  finding.
+
+**Transport security**
+- Connection secrets travel between the processes, so TLS and authenticated
+  callers are the default everywhere, and `GRPC_SECURITY=plaintext` is an
+  explicit choice. No code path, factory or image chooses it for the user;
+  tests name it: `GrpcTransport.from(Map.of(GrpcTransport.ENV_SECURITY,
+  "plaintext"))`.
+- Every server a process opens authenticates its callers before a handler
+  runs, the MCP endpoint included; `grpc.health.v1.Health` is the only
+  exception. A vendor callback is authenticated by what the vendor sends
+  (Graph's `clientState`, the Forge shared secret). A listener that is not
+  gRPC takes its certificate from `GrpcTransport.httpsContext()`, and its
+  tokens, when its callers are ours, from `BearerTokens`.
+- `LedgerWriteService` is on no port and has no MCP tool.
+- Tokens and keys are in no log line, `toString`, exception message or
+  committed file. Tests make their certificates with `TestAuthority`
+  (`grpc-server-support` test fixtures).
+- The settings are listed in the README's Transport security section.
 
 **Errors and data integrity**
 - No silent failure. A refused or failed vendor call, ledger write or

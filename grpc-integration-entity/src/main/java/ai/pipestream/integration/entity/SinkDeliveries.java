@@ -63,8 +63,9 @@ import java.util.stream.Collectors;
  * a time on one Deliver stream to the sink, recording each outcome
  * (RecordDelivery). An UNAVAILABLE or RESOURCE_EXHAUSTED answer pauses the
  * binding for RetryInfo's delay or a backoff, and so does an answer that
- * does not come within the binding's delivery_timeout; any other status,
- * and a delivery larger than the sink accepts, fails the delivery for good.
+ * does not come within the binding's delivery_timeout, or a sink or
+ * connector that refuses the core's call token; any other status, and a
+ * delivery larger than the sink accepts, fails the delivery for good.
  * When the payload store holds no envelope of a row's revision, the entity
  * is fetched again through its connector and recorded (a NOT_FOUND as a
  * delete), and that is delivered; a derived row without its envelope fails. The bindings are read again and their
@@ -450,7 +451,12 @@ final class SinkDeliveries implements AutoCloseable {
                 binding.getDeliveryTimeout().getNanos()) : DEFAULT_DELIVERY_TIMEOUT;
     }
 
-    /** Sends one row and records the outcome; a retried status ends the binding's round. */
+    /** True when a failed call says nothing about the row: it stays due and the binding is paused. */
+    private static boolean waits(StatusRuntimeException failure) {
+        return Retries.retryable(failure.getStatus()) || GrpcTransport.callerRefused(failure);
+    }
+
+    /** Sends one row and records the outcome; a failure that is not the row's ends the binding's round. */
     private void deliverRow(DeliverStream stream, Asset row, SinkBinding binding, Any secrets) {
         Optional<Delivery> delivery = withPayload(stream.nextId(), row, binding, secrets);
         if (delivery.isEmpty()) {
@@ -461,7 +467,7 @@ final class SinkDeliveries implements AutoCloseable {
         try {
             answer = send(stream, delivery.get().request());
         } catch (StatusRuntimeException e) {
-            if (closed || Retries.retryable(e.getStatus())) {
+            if (closed || waits(e)) {
                 throw e;
             }
             fail(sent, binding, (GrpcTransport.messageTooLarge(e.getStatus())
@@ -561,7 +567,7 @@ final class SinkDeliveries implements AutoCloseable {
             return Optional.empty();
         } catch (StatusRuntimeException e) {
             if (e.getStatus().getCode() != Status.Code.NOT_FOUND) {
-                if (Retries.retryable(e.getStatus())) {
+                if (waits(e)) {
                     throw e;
                 }
                 fail(row, binding, (GrpcTransport.messageTooLarge(e.getStatus())
@@ -694,7 +700,7 @@ final class SinkDeliveries implements AutoCloseable {
             }
             if (answer instanceof Throwable failure) {
                 broken = true;
-                throw Status.fromThrowable(failure).asRuntimeException();
+                throw Status.fromThrowable(failure).asRuntimeException(Status.trailersFromThrowable(failure));
             }
             DeliverResponse response = (DeliverResponse) answer;
             if (!response.getDeliveryId().equals(request.getDeliveryId())) {

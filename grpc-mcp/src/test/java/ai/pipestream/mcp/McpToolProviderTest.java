@@ -64,7 +64,7 @@ class McpToolProviderTest {
         }
         tools.addAll(ContractTools.of(channel));
         tools.addAll(AppMcpTools.of(targets));
-        mcp = McpHttpServer.start(0, "provider-mcp", tools);
+        mcp = PlaintextMcp.start("provider-mcp", tools);
 
         HttpClientStreamableHttpTransport transport = HttpClientStreamableHttpTransport
                 .builder("http://127.0.0.1:" + mcp.port())

@@ -1,6 +1,8 @@
 /**
  * The gRPC pieces every process shares.
- * {@link ai.pipestream.server.GrpcTransport} builds its servers and channels.
+ * {@link ai.pipestream.server.GrpcTransport} builds its servers and channels,
+ * encrypted and authenticated as the process is configured, and
+ * {@link ai.pipestream.server.BearerTokens} checks the tokens of its callers.
  * The rest is what a connector process installs:
  * {@link ai.pipestream.server.FlowControlInterceptor} paces server-streaming
  * rpcs to the client, {@link ai.pipestream.server.EntitySizeGuard} reports an

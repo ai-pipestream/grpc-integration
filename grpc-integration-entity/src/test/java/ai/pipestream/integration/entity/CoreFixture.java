@@ -104,7 +104,7 @@ final class CoreFixture implements AutoCloseable {
         ledgerWrite = LedgerWriteServiceGrpc.newBlockingStub(ledgerChannel);
         String connectorName = InProcessServerBuilder.generateName();
         ServerBuilder<?> connectorBuilder = transport == null ? InProcessServerBuilder.forName(connectorName)
-                : GrpcTransport.from(Map.of()).server(0);
+                : GrpcTransport.from(Map.of(GrpcTransport.ENV_SECURITY, "plaintext")).server(0);
         connector = connectorBuilder.executor(executor).addService(connectorService).build().start();
         String endpoint = transport == null ? connectorName : "localhost:" + connector.getPort();
         Function<String, ManagedChannel> endpoints = transport == null

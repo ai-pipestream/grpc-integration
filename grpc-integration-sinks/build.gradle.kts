@@ -24,6 +24,7 @@ dependencies {
 
     testImplementation(project(":grpc-integration-host"))
     testImplementation(testFixtures(project(":grpc-okf")))
+    testImplementation(testFixtures(project(":grpc-server-support")))
     testImplementation(libs.grpc.inprocess)
     testImplementation(libs.junit.jupiter)
     testImplementation(libs.assertj)

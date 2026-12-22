@@ -61,12 +61,19 @@ import com.google.protobuf.DescriptorProtos.FileDescriptorSet;
 import com.google.protobuf.Duration;
 import com.google.protobuf.Timestamp;
 import com.google.rpc.ErrorInfo;
+import io.grpc.CallOptions;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
 import io.grpc.ServerInterceptors;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.health.v1.HealthCheckRequest;
 import io.grpc.health.v1.HealthCheckResponse;
 import io.grpc.health.v1.HealthGrpc;
+import io.grpc.reflection.v1.ServerReflectionGrpc;
+import io.grpc.reflection.v1.ServerReflectionRequest;
+import io.grpc.reflection.v1.ServiceResponse;
+import io.grpc.stub.ClientCalls;
 import io.grpc.stub.StreamObserver;
 import java.nio.file.Path;
 import java.security.SecureRandom;
@@ -84,7 +91,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-/** The core process serves the catalog, the entity facade and the ledger on one port; its stores survive a restart. */
+/**
+ * The core process serves the catalog, the entity facade and the ledger's
+ * reads on one port; its stores survive a restart.
+ */
 class IntegrationHostTest {
 
     private static final FileDescriptorSet TYPES = FileDescriptorSet.newBuilder()
@@ -93,7 +103,8 @@ class IntegrationHostTest {
             .addFile(Timestamp.getDescriptor().getFile().toProto()).build();
 
     private static final int MIB = 1024 * 1024;
-    private static final GrpcTransport TRANSPORT = GrpcTransport.from(Map.of());
+    private static final GrpcTransport TRANSPORT = GrpcTransport.from(
+            Map.of(GrpcTransport.ENV_SECURITY, "plaintext"));
 
     @TempDir
     Path dir;
@@ -253,15 +264,41 @@ class IntegrationHostTest {
     void theCatalogTakesItsSinkBindingPositionsFromTheSameLedger() throws Exception {
         ManagedChannel channel = channel(host("", "", ""));
         registerAndConnect(channel);
-        CatalogServiceGrpc.CatalogServiceBlockingStub catalog = CatalogServiceGrpc.newBlockingStub(channel);
-        LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledger = LedgerWriteServiceGrpc.newBlockingStub(channel);
-        long before = ledger.takePosition(TakePositionRequest.getDefaultInstance()).getPosition();
+        long before = recordedAt(channel, "P1");
 
         SinkBinding binding = bindTheSink(channel);
 
         assertThat(binding.getStartPosition()).isGreaterThan(before);
-        assertThat(ledger.takePosition(TakePositionRequest.getDefaultInstance()).getPosition())
-                .isGreaterThan(binding.getStartPosition());
+        assertThat(recordedAt(channel, "P2")).isGreaterThan(binding.getStartPosition());
+    }
+
+    /** Records a page through a run and returns the ledger's position of its row. */
+    private long recordedAt(ManagedChannel channel, String nativeId) {
+        extracted = List.of(page(nativeId, 10), passCompleted(1));
+        String runId = startExtract(channel);
+        follow(channel, runId);
+        assertThat(run(channel, runId).getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+        return LedgerServiceGrpc.newBlockingStub(channel).getAsset(GetAssetRequest.newBuilder()
+                .setRef(pageRef(nativeId)).build()).getAsset().getRowVersion();
+    }
+
+    @Test
+    void theLedgersWriteServiceIsNotOnThePortWhileRunsRecordThroughIt() throws Exception {
+        ManagedChannel channel = channel(host("", "", ""));
+        registerAndConnect(channel);
+
+        assertThat(recordedAt(channel, "P1")).isPositive();
+
+        assertThatThrownBy(() -> LedgerWriteServiceGrpc.newBlockingStub(channel)
+                .takePosition(TakePositionRequest.getDefaultInstance()))
+                .isInstanceOfSatisfying(StatusRuntimeException.class, refused -> assertThat(refused.getStatus()
+                        .getCode()).isEqualTo(Status.Code.UNIMPLEMENTED));
+        assertThat(ClientCalls.blockingServerStreamingCall(channel, ServerReflectionGrpc
+                .getServerReflectionInfoMethod(), CallOptions.DEFAULT, ServerReflectionRequest.newBuilder()
+                .setListServices("").build()).next().getListServicesResponse().getServiceList())
+                .extracting(ServiceResponse::getName).containsExactlyInAnyOrder(CatalogServiceGrpc.SERVICE_NAME,
+                        EntityServiceGrpc.SERVICE_NAME, LedgerServiceGrpc.SERVICE_NAME, HealthGrpc.SERVICE_NAME,
+                        ServerReflectionGrpc.SERVICE_NAME);
     }
 
     private SinkBinding bindTheSink(ManagedChannel channel) {
@@ -342,7 +379,8 @@ class IntegrationHostTest {
     @Test
     void anEntityOverTheLimitOfTheCoreIsAnEntityErrorOfTheRunAndTheRestIsRecorded() throws Exception {
         ManagedChannel channel = channel(host(HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
-                HostSettings.ENV_GRPC_PORT, "0", GrpcTransport.ENV_MAX_MESSAGE_BYTES, Integer.toString(MIB)))));
+                HostSettings.ENV_GRPC_PORT, "0", GrpcTransport.ENV_SECURITY, "plaintext",
+                GrpcTransport.ENV_MAX_MESSAGE_BYTES, Integer.toString(MIB)))));
         registerAndConnect(channel);
         extracted = List.of(page("P1", 10), page("P2", 2 * MIB), page("P3", 10), passCompleted(3));
 
@@ -377,8 +415,7 @@ class IntegrationHostTest {
         IntegrationHost first = host(ledgerUrl, catalogUrl, runUrl);
         ManagedChannel firstChannel = channel(first);
         registerAndConnect(firstChannel);
-        long taken = LedgerWriteServiceGrpc.newBlockingStub(firstChannel)
-                .takePosition(TakePositionRequest.getDefaultInstance()).getPosition();
+        long taken = recordedAt(firstChannel, "P1");
         firstChannel.shutdownNow();
         first.close();
 
@@ -389,13 +426,15 @@ class IntegrationHostTest {
                 .satisfies(connector -> assertThat(connector.getConnector().getConnectorId()).isEqualTo("fake"));
         assertThat(CatalogServiceGrpc.newBlockingStub(channel).getConnection(GetConnectionRequest.newBuilder()
                 .setConnectionId("conn-1").build()).getConnection().getStoredSecretsList()).isNotEmpty();
-        assertThat(LedgerWriteServiceGrpc.newBlockingStub(channel)
-                .takePosition(TakePositionRequest.getDefaultInstance()).getPosition()).isGreaterThan(taken);
+        assertThat(LedgerServiceGrpc.newBlockingStub(channel).getAsset(GetAssetRequest.newBuilder()
+                .setRef(pageRef("P1")).build()).getAsset().getRowVersion()).isEqualTo(taken);
+        assertThat(recordedAt(channel, "P2")).isGreaterThan(taken);
     }
 
     @Test
     void settingsComeFromTheEnvironment() {
         HostSettings settings = HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
+                GrpcTransport.ENV_AUTH_TOKENS, "accepted-token", GrpcTransport.ENV_CALL_TOKEN, "sent-token",
                 HostSettings.ENV_LEDGER_JDBC_URL, " jdbc:sqlite:/data/ledger.db ",
                 HostSettings.ENV_RUN_JDBC_URL, "jdbc:sqlite:/data/runs.db",
                 HostSettings.ENV_PAYLOAD_JDBC_URL, "jdbc:sqlite:/data/payloads.db"));
@@ -406,11 +445,12 @@ class IntegrationHostTest {
         assertThat(settings.runJdbcUrl()).isEqualTo("jdbc:sqlite:/data/runs.db");
         assertThat(settings.payloadJdbcUrl()).isEqualTo("jdbc:sqlite:/data/payloads.db");
         assertThat(settings.transport().maxMessageBytes()).isEqualTo(Integer.MAX_VALUE);
-        assertThat(settings.toString()).doesNotContain(key).contains("maxMessageBytes=2147483647");
+        assertThat(settings.toString()).doesNotContain(key, "accepted-token", "sent-token")
+                .contains("security=tls", "maxMessageBytes=2147483647");
     }
 
     @Test
-    void theProcessDoesNotStartWithoutAUsableKeyPortOrMessageLimit() {
+    void theProcessDoesNotStartWithoutAUsableKeyPortMessageLimitOrTransport() {
         assertThatThrownBy(() -> HostSettings.from(Map.of()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(HostSettings.ENV_SECRET_KEY);
         assertThatThrownBy(() -> HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
@@ -425,5 +465,9 @@ class IntegrationHostTest {
         assertThatThrownBy(() -> IntegrationHost.start(new HostSettings(0, "", "", "", "",
                 Base64.getEncoder().encodeToString(new byte[16]), TRANSPORT)))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("32 bytes");
+        assertThatThrownBy(() -> IntegrationHost.start(HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
+                HostSettings.ENV_LEDGER_JDBC_URL, "jdbc:sqlite:" + dir.resolve("ledger.db")))))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("GRPC_TLS_CERT_FILE");
+        assertThat(dir).isEmptyDirectory();
     }
 }

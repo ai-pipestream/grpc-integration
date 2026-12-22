@@ -17,6 +17,7 @@ import io.grpc.ServerInterceptor;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -24,10 +25,11 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-/** The setting of the message limit, and what it does to servers and channels on real ports. */
+/** The setting of the message limit, and what it does to servers and channels on real ports, without and with TLS. */
 class GrpcTransportTest {
 
     private static final int FIVE_MIB = 5 * 1024 * 1024;
@@ -43,12 +45,17 @@ class GrpcTransportTest {
     }
 
     private static GrpcTransport limit(String value) {
-        return GrpcTransport.from(Map.of(GrpcTransport.ENV_MAX_MESSAGE_BYTES, value));
+        return GrpcTransport.from(Map.of(GrpcTransport.ENV_SECURITY, "plaintext",
+                GrpcTransport.ENV_MAX_MESSAGE_BYTES, value));
+    }
+
+    private static GrpcTransport unlimited() {
+        return GrpcTransport.from(Map.of(GrpcTransport.ENV_SECURITY, "plaintext"));
     }
 
     @Test
     void withNoSettingTheLimitIsTheLargestMessageGrpcCarries() {
-        assertThat(GrpcTransport.from(Map.of()).maxMessageBytes()).isEqualTo(Integer.MAX_VALUE);
+        assertThat(unlimited().maxMessageBytes()).isEqualTo(Integer.MAX_VALUE);
         assertThat(limit("  ").maxMessageBytes()).isEqualTo(Integer.MAX_VALUE);
     }
 
@@ -69,7 +76,21 @@ class GrpcTransportTest {
 
     @Test
     void messagesOverGrpcsOwnDefaultPassBothWaysWhenNoLimitIsSet() throws Exception {
-        GrpcTransport transport = GrpcTransport.from(Map.of());
+        assertFiveMibPassesBothWays(unlimited());
+    }
+
+    @Test
+    void messagesOverGrpcsOwnDefaultPassBothWaysUnderTls(@TempDir Path dir) throws Exception {
+        TestAuthority authority = TestAuthority.in(dir);
+        TestAuthority.Identity identity = authority.issue("connector");
+        assertFiveMibPassesBothWays(GrpcTransport.from(Map.of(
+                GrpcTransport.ENV_TLS_CERT_FILE, identity.certificate().toString(),
+                GrpcTransport.ENV_TLS_KEY_FILE, identity.key().toString(),
+                GrpcTransport.ENV_TLS_TRUST_FILE, authority.certificate().toString(),
+                GrpcTransport.ENV_AUTH_TOKENS, "one", GrpcTransport.ENV_CALL_TOKEN, "one")));
+    }
+
+    private void assertFiveMibPassesBothWays(GrpcTransport transport) throws Exception {
         ConnectorServiceGrpc.ConnectorServiceBlockingStub connector = connector(transport, transport, FIVE_MIB);
 
         ProbeResponse answer = connector.probe(request(FIVE_MIB));
@@ -80,8 +101,8 @@ class GrpcTransportTest {
 
     @Test
     void aChannelTellsTheServerTheLargestMessageItAccepts() throws Exception {
-        connector(limit("5000"), GrpcTransport.from(Map.of()), 1).probe(request(1));
-        connector(GrpcTransport.from(Map.of()), GrpcTransport.from(Map.of()), 1).probe(request(1));
+        connector(limit("5000"), unlimited(), 1).probe(request(1));
+        connector(unlimited(), unlimited(), 1).probe(request(1));
 
         assertThat(headers).containsExactly("5000", "2147483647");
         assertThat(GrpcTransport.MAX_MESSAGE_BYTES.name()).isEqualTo("pipestream-max-message-bytes");
@@ -91,10 +112,9 @@ class GrpcTransportTest {
     @Test
     void aMessageOverTheReceiversLimitFailsWithTheStatusMessageTooLargeRecognises() throws Exception {
         GrpcTransport small = limit("1000");
-        GrpcTransport unlimited = GrpcTransport.from(Map.of());
 
-        Status overChannel = failure(connector(small, unlimited, 2000), 1);
-        Status overServer = failure(connector(unlimited, small, 1), 2000);
+        Status overChannel = failure(connector(small, unlimited(), 2000), 1);
+        Status overServer = failure(connector(unlimited(), small, 1), 2000);
 
         assertThat(overChannel.getDescription()).startsWith("gRPC message exceeds maximum size 1000: ");
         assertThat(overServer.getDescription()).startsWith("gRPC message exceeds maximum size 1000: ");

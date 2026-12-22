@@ -2,6 +2,7 @@ package ai.pipestream.integration.sinks;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 import ai.pipestream.integration.sinks.v1.FilesystemSinkSettings;
 import ai.pipestream.integration.sinks.v1.OkfSinkSettings;
@@ -13,8 +14,10 @@ import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.SinkServiceGrpc;
 import ai.pipestream.okf.OkfRuleException;
 import ai.pipestream.server.GrpcTransport;
+import ai.pipestream.server.TestAuthority;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -35,6 +38,8 @@ import org.junit.jupiter.api.io.TempDir;
 /** The sink process. */
 class SinkServerTest {
 
+    private static final Map<String, String> PLAINTEXT = Map.of(GrpcTransport.ENV_SECURITY, "plaintext");
+
     @TempDir
     Path root;
 
@@ -44,20 +49,27 @@ class SinkServerTest {
             Map<String, String> env = new HashMap<>(okf(plugins()));
             env.put(SinkServer.ENV_SINK_ID, sinkId);
             try (SinkServer server = SinkServer.start(env)) {
-                ManagedChannel channel = channel(server);
-                try {
-                    assertThat(SinkServiceGrpc.newBlockingStub(channel)
-                            .describeSink(DescribeSinkRequest.getDefaultInstance()).getSink().getSinkId())
-                            .isEqualTo(sinkId);
-                } finally {
-                    channel.shutdownNow();
-                }
+                assertThat(describedBy(server, PLAINTEXT)).isEqualTo(sinkId);
             }
         }
     }
 
     private static ManagedChannel channel(SinkServer server) {
-        return GrpcTransport.from(Map.of()).channel("localhost:" + server.port()).build();
+        return channel(server, PLAINTEXT);
+    }
+
+    private static ManagedChannel channel(SinkServer server, Map<String, String> env) {
+        return GrpcTransport.from(env).channel("localhost:" + server.port()).build();
+    }
+
+    private static String describedBy(SinkServer server, Map<String, String> env) {
+        ManagedChannel channel = channel(server, env);
+        try {
+            return SinkServiceGrpc.newBlockingStub(channel).describeSink(DescribeSinkRequest.getDefaultInstance())
+                    .getSink().getSinkId();
+        } finally {
+            channel.shutdownNow();
+        }
     }
 
     private Path plugins() throws Exception {
@@ -68,8 +80,9 @@ class SinkServerTest {
 
     /** The environment of an OKF sink that starts. */
     private Map<String, String> okf(Path plugins) {
-        return Map.of(SinkServer.ENV_SINK_ID, "okf", SinkServer.ENV_GRPC_PORT, "0", SinkServer.ENV_PLUGIN_DIR,
-                plugins.toString(), SinkServer.ENV_STATE_JDBC_URL, "jdbc:sqlite:" + root.resolve("okf.db"),
+        return Map.of(GrpcTransport.ENV_SECURITY, "plaintext", SinkServer.ENV_SINK_ID, "okf",
+                SinkServer.ENV_GRPC_PORT, "0", SinkServer.ENV_PLUGIN_DIR, plugins.toString(),
+                SinkServer.ENV_STATE_JDBC_URL, "jdbc:sqlite:" + root.resolve("okf.db"),
                 SinkServer.ENV_SECRET_KEY, SinkTestSupport.SECRET_KEY);
     }
 
@@ -165,9 +178,9 @@ class SinkServerTest {
         assertThatThrownBy(() -> deliver(env, "fake")).isInstanceOf(ExecutionException.class).cause()
                 .satisfies(refused -> assertThat(GrpcTransport.messageTooLarge(Status.fromThrowable(refused)))
                         .isTrue());
-        assertThatThrownBy(() -> SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, "s3",
-                GrpcTransport.ENV_MAX_MESSAGE_BYTES, "4MiB"))).isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("GRPC_MAX_MESSAGE_BYTES");
+        assertThatThrownBy(() -> SinkServer.start(Map.of(GrpcTransport.ENV_SECURITY, "plaintext",
+                SinkServer.ENV_SINK_ID, "s3", GrpcTransport.ENV_MAX_MESSAGE_BYTES, "4MiB")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("GRPC_MAX_MESSAGE_BYTES");
     }
 
     private DeliverResponse deliver(Map<String, String> env, String connectorId) throws Exception {
@@ -206,10 +219,50 @@ class SinkServerTest {
 
     @Test
     void anUnknownSinkIdOrPortIsRefused() {
-        assertThatThrownBy(() -> SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, "warc")))
+        assertThatThrownBy(() -> SinkServer.start(Map.of(GrpcTransport.ENV_SECURITY, "plaintext",
+                SinkServer.ENV_SINK_ID, "warc", SinkServer.ENV_GRPC_PORT, "0")))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("SINK_ID");
-        assertThatThrownBy(() -> SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, "s3",
-                SinkServer.ENV_GRPC_PORT, "x"))).isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("SINK_GRPC_PORT");
+        assertThatThrownBy(() -> SinkServer.start(Map.of(GrpcTransport.ENV_SECURITY, "plaintext",
+                SinkServer.ENV_SINK_ID, "s3", SinkServer.ENV_GRPC_PORT, "x")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("SINK_GRPC_PORT");
+    }
+
+    @Test
+    void underTlsASinkServesOnlyCallersThatTrustItAndSendItsToken() throws Exception {
+        TestAuthority authority = TestAuthority.in(root);
+        TestAuthority.Identity identity = authority.issue("sink");
+        String trust = authority.certificate().toString();
+        try (SinkServer server = SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, "s3", SinkServer.ENV_GRPC_PORT, "0",
+                GrpcTransport.ENV_TLS_CERT_FILE, identity.certificate().toString(),
+                GrpcTransport.ENV_TLS_KEY_FILE, identity.key().toString(),
+                GrpcTransport.ENV_AUTH_TOKENS, "sink-token"))) {
+            assertThat(describedBy(server, Map.of(GrpcTransport.ENV_TLS_TRUST_FILE, trust,
+                    GrpcTransport.ENV_CALL_TOKEN, "sink-token"))).isEqualTo("s3");
+            assertThat(refusal(server, Map.of(GrpcTransport.ENV_TLS_TRUST_FILE, trust)))
+                    .isEqualTo(Status.Code.UNAUTHENTICATED);
+            assertThat(refusal(server, Map.of(GrpcTransport.ENV_SECURITY, "plaintext",
+                    GrpcTransport.ENV_CALL_TOKEN, "sink-token"))).isEqualTo(Status.Code.UNAVAILABLE);
+        }
+    }
+
+    private static Status.Code refusal(SinkServer server, Map<String, String> env) {
+        return catchThrowableOfType(StatusRuntimeException.class, () -> describedBy(server, env)).getStatus()
+                .getCode();
+    }
+
+    @Test
+    void aSinkWithoutTheTlsSettingsIsRefusedAndOpensNoDatabase() throws Exception {
+        Map<String, String> env = new HashMap<>(okf(plugins()));
+        env.remove(GrpcTransport.ENV_SECURITY);
+        assertThatThrownBy(() -> SinkServer.start(env)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(GrpcTransport.ENV_TLS_CERT_FILE);
+
+        TestAuthority.Identity identity = TestAuthority.in(root).issue("sink");
+        env.put(GrpcTransport.ENV_TLS_CERT_FILE, identity.certificate().toString());
+        env.put(GrpcTransport.ENV_TLS_KEY_FILE, identity.key().toString());
+        assertThatThrownBy(() -> SinkServer.start(env)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(GrpcTransport.ENV_AUTH_TOKENS);
+
+        assertThat(root.resolve("okf.db")).doesNotExist();
     }
 }

@@ -16,17 +16,17 @@ import java.util.concurrent.CountDownLatch;
  * {@link McpToolProvider} found on the classpath (Confluence, Microsoft,
  * ...), and exposes every tool on one {@code /mcp} endpoint.
  *
- * <p>{@code MCP_PORT} default 8090. {@code INTEGRATION_GRPC_TARGET} default
- * {@code localhost:9098}; each provider names its own target variable. A
- * service's answer over {@value GrpcTransport#ENV_MAX_MESSAGE_BYTES} fails
- * the tool call.</p>
+ * <p>{@link McpHttpSettings} names the variables of the endpoint.
+ * {@code INTEGRATION_GRPC_TARGET} default {@code localhost:9098}; each
+ * provider names its own target variable. The channels are built by the
+ * process's {@link GrpcTransport}: they send its call token, and a service's
+ * answer over {@value GrpcTransport#ENV_MAX_MESSAGE_BYTES} fails the tool
+ * call. Unless {@value GrpcTransport#ENV_SECURITY} is {@code plaintext}, the
+ * endpoint is HTTPS with the transport's certificate, and the process does
+ * not start without that certificate and
+ * {@value McpHttpSettings#ENV_AUTH_TOKENS}.</p>
  */
 public final class McpServerMain {
-
-    /** Environment variable for the HTTP listen port. */
-    public static final String ENV_PORT = "MCP_PORT";
-    /** Fallback listen port when {@link #ENV_PORT} is unset or not a number. */
-    public static final int DEFAULT_PORT = 8090;
 
     private static final System.Logger LOG = System.getLogger(McpServerMain.class.getName());
 
@@ -35,15 +35,15 @@ public final class McpServerMain {
 
     /**
      * Dials the core and every provider target, starts streamable HTTP MCP
-     * on {@link #ENV_PORT} (default {@link #DEFAULT_PORT}), and blocks until
-     * the process is killed.
+     * and blocks until the process is killed.
      *
      * @param args unused
-     * @throws IllegalArgumentException when {@value GrpcTransport#ENV_MAX_MESSAGE_BYTES} holds no usable limit
+     * @throws IllegalArgumentException when a variable holds a value the process cannot use
      * @throws Exception if the HTTP server fails to start
      */
     public static void main(String[] args) throws Exception {
         GrpcTransport transport = GrpcTransport.from(System.getenv());
+        McpHttpSettings settings = McpHttpSettings.from(System.getenv(), transport);
         List<ManagedChannel> channels = new ArrayList<>();
         List<McpServerFeatures.SyncToolSpecification> tools = new ArrayList<>();
         Map<String, String> targets = new LinkedHashMap<>();
@@ -63,25 +63,14 @@ public final class McpServerMain {
         tools.addAll(ContractTools.of(core));
         tools.addAll(AppMcpTools.of(targets));
 
-        int port = parseInt(System.getenv(ENV_PORT), DEFAULT_PORT);
-        McpHttpServer server = McpHttpServer.start(port, "pipestream-connectors", tools);
+        McpHttpServer server = McpHttpServer.start(settings, "pipestream-connectors", tools);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             server.close();
             channels.forEach(GrpcTargets::shutdown);
         }, "mcp-shutdown"));
-        LOG.log(System.Logger.Level.INFO, "mcp streamable-http on :{0}{1}", server.port(),
-                McpHttpServer.ENDPOINT);
+        LOG.log(System.Logger.Level.INFO, "mcp streamable-http on {0}://{1}:{2}{3} ({4}, calls {5})",
+                settings.scheme(), settings.host(), Integer.toString(server.port()), McpHttpServer.ENDPOINT,
+                settings.tokens(), transport);
         new CountDownLatch(1).await();
-    }
-
-    private static int parseInt(String value, int fallback) {
-        if (value == null || value.isBlank()) {
-            return fallback;
-        }
-        try {
-            return Integer.parseInt(value.trim());
-        } catch (NumberFormatException e) {
-            return fallback;
-        }
     }
 }

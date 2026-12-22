@@ -64,7 +64,8 @@ import org.junit.jupiter.api.Test;
  */
 class EntityContentThroughCoreTest {
 
-    private static final GrpcTransport TRANSPORT = GrpcTransport.from(Map.of());
+    private static final GrpcTransport TRANSPORT = GrpcTransport.from(
+            Map.of(GrpcTransport.ENV_SECURITY, "plaintext"));
 
     private static final FileDescriptorSet TYPES = FileDescriptorSet.newBuilder()
             .addFile(Duration.getDescriptor().getFile().toProto())
@@ -92,6 +93,7 @@ class EntityContentThroughCoreTest {
         byte[] key = new byte[32];
         new SecureRandom().nextBytes(key);
         host = IntegrationHost.start(HostSettings.from(Map.of(HostSettings.ENV_GRPC_PORT, "0",
+                GrpcTransport.ENV_SECURITY, "plaintext",
                 HostSettings.ENV_SECRET_KEY, Base64.getEncoder().encodeToString(key))));
         channel = TRANSPORT.channel("localhost:" + host.port()).build();
         CatalogServiceGrpc.CatalogServiceBlockingStub catalog = CatalogServiceGrpc.newBlockingStub(channel);

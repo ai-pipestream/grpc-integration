@@ -17,6 +17,9 @@ import java.util.Iterator;
 @FunctionalInterface
 interface EntityContent extends AutoCloseable {
 
+    /** Where a refusal of the sink's call token is logged. */
+    System.Logger LOG = System.getLogger(EntityContent.class.getName());
+
     /** Reads nothing: no entity has content. */
     EntityContent NONE = (entity, out) -> false;
 
@@ -41,7 +44,8 @@ interface EntityContent extends AutoCloseable {
      * {@code EntityService.ReadContent} by the entity's claim check, one
      * response at a time. A refused read fails with the core's status; a
      * frame larger than the sink accepts fails with FAILED_PRECONDITION, so
-     * the core does not send the delivery again.
+     * the core does not send the delivery again, and a core that does not
+     * accept the sink's call token with UNAVAILABLE, so it does.
      *
      * @param core a channel to the core; closing the reader shuts it down
      * @return the reader
@@ -71,9 +75,14 @@ interface EntityContent extends AutoCloseable {
                     }
                     return true;
                 } catch (StatusRuntimeException e) {
-                    Status status = GrpcTransport.messageTooLarge(e.getStatus())
-                            ? Status.FAILED_PRECONDITION.withDescription(e.getStatus().getDescription())
-                            : e.getStatus();
+                    Status status = e.getStatus();
+                    if (GrpcTransport.messageTooLarge(status)) {
+                        status = Status.FAILED_PRECONDITION.withDescription(status.getDescription());
+                    } else if (GrpcTransport.callerRefused(e)) {
+                        status = Status.UNAVAILABLE.withDescription(status.getDescription());
+                        LOG.log(System.Logger.Level.WARNING, "reading content was refused: {0}",
+                                status.getDescription());
+                    }
                     throw new SinkFailure(status.withDescription("reading the content of "
                             + entity.getRef().getKind() + " " + entity.getRef().getNativeId() + " failed: "
                             + status.getDescription()));

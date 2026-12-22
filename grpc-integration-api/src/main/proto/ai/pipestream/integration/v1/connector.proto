@@ -34,7 +34,10 @@ option java_package = "ai.pipestream.integration.v1";
 //
 // Errors are gRPC statuses with google.rpc.ErrorInfo
 // (domain "integration.pipestream.ai") in the details. Reasons:
-//   UPSTREAM_UNAUTHENTICATED  UNAUTHENTICATED      credentials rejected
+//   CALLER_UNAUTHENTICATED    UNAUTHENTICATED      the call's bearer token is
+//                                                  not one the server accepts
+//   UPSTREAM_UNAUTHENTICATED  UNAUTHENTICATED      the connection's
+//                                                  credentials rejected
 //   RATE_LIMITED              RESOURCE_EXHAUSTED   plus RetryInfo (429)
 //   CURSOR_EXPIRED            FAILED_PRECONDITION  metadata: scope asset_id
 //   CONTENT_TOO_LARGE         FAILED_PRECONDITION  caller's max_bytes exceeded

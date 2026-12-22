@@ -7,6 +7,7 @@ import ai.pipestream.okf.OkfRules;
 import ai.pipestream.server.FlowControlInterceptor;
 import ai.pipestream.server.GrpcTransport;
 import io.grpc.Server;
+import io.grpc.ServerBuilder;
 import io.grpc.ServerInterceptors;
 import io.grpc.health.v1.HealthCheckResponse;
 import io.grpc.protobuf.services.HealthStatusManager;
@@ -31,10 +32,12 @@ import java.util.concurrent.TimeUnit;
  * start without the three. Up to {@value #ENV_OKF_WRITERS} bundles (default
  * {@value #DEFAULT_OKF_WRITERS}) are written at once. Rules that read
  * content read it from the core at {@value #ENV_INTEGRATION_TARGET} (default
- * {@value #DEFAULT_INTEGRATION_TARGET}). A delivery, or a frame of content,
- * over {@value GrpcTransport#ENV_MAX_MESSAGE_BYTES} is refused. The core
- * reaches the sink once it is registered with
- * {@code CatalogService.RegisterSink}.
+ * {@value #DEFAULT_INTEGRATION_TARGET}). The server and that channel are
+ * built by the {@link GrpcTransport} of the environment: the server
+ * authenticates the core, and does not start under TLS without a
+ * certificate and a way to do that. A delivery, or a frame of content, over
+ * {@value GrpcTransport#ENV_MAX_MESSAGE_BYTES} is refused. The core reaches
+ * the sink once it is registered with {@code CatalogService.RegisterSink}.
  */
 public final class SinkServer implements AutoCloseable {
 
@@ -81,10 +84,11 @@ public final class SinkServer implements AutoCloseable {
      */
     public static SinkServer start(Map<String, String> env) throws IOException {
         GrpcTransport transport = GrpcTransport.from(env);
+        ServerBuilder<?> builder = transport.server(port(env.get(ENV_GRPC_PORT)));
         DeliverySink sink = sink(env.getOrDefault(ENV_SINK_ID, "").strip(), env, transport);
         ExecutorService calls = Executors.newVirtualThreadPerTaskExecutor();
         HealthStatusManager health = new HealthStatusManager();
-        Server server = transport.server(port(env.get(ENV_GRPC_PORT))).executor(calls)
+        Server server = builder.executor(calls)
                 .addService(ServerInterceptors.intercept(new SinkGrpcService(sink), new FlowControlInterceptor()))
                 .addService(health.getHealthService())
                 .addService(ProtoReflectionServiceV1.newInstance())
@@ -97,6 +101,8 @@ public final class SinkServer implements AutoCloseable {
             throw e;
         }
         health.setStatus("", HealthCheckResponse.ServingStatus.SERVING);
+        LOG.log(System.Logger.Level.INFO, "{0} sink listening on port {1} ({2})", sink.descriptor().getSinkId(),
+                Integer.toString(server.getPort()), transport);
         return new SinkServer(sink, server, calls);
     }
 
@@ -258,7 +264,6 @@ public final class SinkServer implements AutoCloseable {
     public static void main(String[] args) throws Exception {
         SinkServer server = start(System.getenv());
         Runtime.getRuntime().addShutdownHook(new Thread(server::close, "sink-shutdown"));
-        LOG.log(System.Logger.Level.INFO, "{0} sink listening on port {1}", server.sinkId(), server.port());
         server.awaitTermination();
     }
 }

@@ -14,6 +14,8 @@
 # no class initialization error in the server log. Fails on a call that does
 # not answer, or on ExceptionInInitializerError, ProtobufRuntimeVersionException,
 # NoClassDefFoundError, NoSuchMethodError or AbstractMethodError in the log.
+# The server is published on localhost only and runs with GRPC_SECURITY=plaintext,
+# without tokens.
 # Needs docker, python3 and a free localhost port (MCP_E2E_PORT, default 18090).
 set -euo pipefail
 if [[ $# -lt 3 || $# -gt 4 ]]; then
@@ -33,7 +35,8 @@ cleanup() {
 trap cleanup EXIT
 docker image inspect --format 'image={{.Id}}' "$image"
 ls -1 "$ext"
-docker run -d --name "$name" -p "127.0.0.1:${port}:8090" -v "$ext:/opt/mcp/ext:ro" "$image" >/dev/null
+docker run -d --name "$name" -p "127.0.0.1:${port}:8090" -v "$ext:/opt/mcp/ext:ro" \
+  -e GRPC_SECURITY=plaintext "$image" >/dev/null
 answered=0
 python3 -I - "http://127.0.0.1:${port}/mcp" "$tool" "$arguments" <<'PYTHON' || answered=$?
 import json

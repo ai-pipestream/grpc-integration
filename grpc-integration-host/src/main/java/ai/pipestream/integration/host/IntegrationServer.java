@@ -21,8 +21,9 @@ public final class IntegrationServer {
         HostSettings settings = HostSettings.from(System.getenv());
         IntegrationHost host = IntegrationHost.start(settings);
         Runtime.getRuntime().addShutdownHook(new Thread(host::close, "integration-shutdown"));
-        LOG.log(System.Logger.Level.INFO, "grpc-integration core listening on port {0} (ledger {1}, catalog {2})",
-                host.port(), store(settings.ledgerJdbcUrl()), store(settings.catalogJdbcUrl()));
+        LOG.log(System.Logger.Level.INFO, "grpc-integration core listening on port {0} (ledger {1}, catalog {2},"
+                + " {3})", Integer.toString(host.port()), store(settings.ledgerJdbcUrl()),
+                store(settings.catalogJdbcUrl()), settings.transport());
         host.awaitTermination();
     }
 

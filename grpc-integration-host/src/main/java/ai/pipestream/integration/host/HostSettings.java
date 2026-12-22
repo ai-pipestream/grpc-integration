@@ -13,7 +13,7 @@ import java.util.Objects;
  * @param runJdbcUrl the runs' {@code jdbc:sqlite:} URL, or empty to keep the runs and their logs in memory
  * @param payloadJdbcUrl the payload store's {@code jdbc:sqlite:} URL, or empty to keep the envelopes in memory
  * @param secretKey the base64 AES-256 key the catalog seals stored secrets with
- * @param transport builds the process's gRPC server and its channels to connectors, hooks and sinks
+ * @param transport builds and secures the process's gRPC server and its channels to connectors, hooks and sinks
  */
 public record HostSettings(int port, String ledgerJdbcUrl, String catalogJdbcUrl, String runJdbcUrl,
         String payloadJdbcUrl, String secretKey, GrpcTransport transport) {
@@ -82,12 +82,12 @@ public record HostSettings(int port, String ledgerJdbcUrl, String catalogJdbcUrl
     /**
      * The settings with every secret left out.
      *
-     * @return port, store URLs and message limit
+     * @return port, store URLs and transport
      */
     @Override
     public String toString() {
         return "HostSettings[port=" + port + ", ledgerJdbcUrl=" + ledgerJdbcUrl + ", catalogJdbcUrl="
                 + catalogJdbcUrl + ", runJdbcUrl=" + runJdbcUrl + ", payloadJdbcUrl=" + payloadJdbcUrl
-                + ", maxMessageBytes=" + transport.maxMessageBytes() + "]";
+                + ", transport=" + transport + "]";
     }
 }

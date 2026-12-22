@@ -81,7 +81,8 @@ import org.junit.jupiter.api.io.TempDir;
  */
 class LineageAndReconcileTest {
 
-    private static final GrpcTransport TRANSPORT = GrpcTransport.from(Map.of());
+    private static final GrpcTransport TRANSPORT = GrpcTransport.from(
+            Map.of(GrpcTransport.ENV_SECURITY, "plaintext"));
 
     private static final FileDescriptorSet TYPES = FileDescriptorSet.newBuilder()
             .addFile(Duration.getDescriptor().getFile().toProto())

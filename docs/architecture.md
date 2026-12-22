@@ -12,7 +12,7 @@ WARC writer and one combined MCP endpoint.
                     ┌─────────────┐
    MCP clients ────►│  grpc-mcp   │  :8090  /mcp  (Netty + VT)
                     └──────┬──────┘   core tools + McpToolProvider jars
-           gRPC plaintext  │
+      gRPC, TLS + token    │
      ┌─────────────────────┼─────────────────────┐
      ▼                     ▼                     ▼
 ┌─────────────┐     ┌─────────────┐     ┌──────────────────┐
@@ -53,9 +53,9 @@ Gradle composite build.
 
 | Process | Port | Threading | Streaming |
 |---|---|---|---|
-| `grpc-integration-host` | 9098 | Netty + virtual-thread executor | `CatalogService`, `EntityService`, `LedgerService`, `LedgerWriteService` |
+| `grpc-integration-host` | 9098 | Netty + virtual-thread executor | `CatalogService`, `EntityService`, `LedgerService` |
 | `grpc-integration-sinks` | 9099 | Netty + virtual-thread executor | `SinkService` (one sink per process, `SINK_ID`) |
-| `grpc-mcp` | 8090 | Netty HTTP + virtual-thread handlers | Streamable HTTP; tools consume gRPC streams and return a bounded JSON summary |
+| `grpc-mcp` | 8090 | Netty HTTP + virtual-thread handlers | Streamable HTTP over TLS; tools consume gRPC streams and return a bounded JSON summary |
 
 There is no JDK built-in MCP API. `grpc-mcp` uses MCP Java SDK 2.2.0
 (spec 2025-11-25) on the same shaded Netty as the gRPC processes.
@@ -71,6 +71,17 @@ Every server and channel is built by `GrpcTransport`
 (`grpc-server-support`), with the process's `GRPC_MAX_MESSAGE_BYTES` as the
 largest message it accepts. A channel sends that limit with every call, and a
 connector reports an entity over it as an entity error (`EntitySizeGuard`).
+
+`GrpcTransport` also gives them the process's TLS certificate and trust, the
+token check of its servers and the token its channels send. The check is an
+interceptor of the server, so it runs before every handler and covers
+reflection; health is the only service called without a token. A server that
+would not authenticate its callers is not built under TLS. The MCP endpoint
+uses the same certificate and checks its own bearer tokens on each request
+before the body is read.
+
+`LedgerWriteService` is served by an in-process gRPC server that the catalog
+and the entity facade of the same process call.
 
 ## Ledger and catalog
 

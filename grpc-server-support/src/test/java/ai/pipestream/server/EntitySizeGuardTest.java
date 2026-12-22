@@ -54,7 +54,8 @@ class EntitySizeGuardTest {
     void start() throws Exception {
         String name = InProcessServerBuilder.generateName();
         EntitySizeGuard guard = new EntitySizeGuard(GrpcTransport.from(
-                Map.of(GrpcTransport.ENV_MAX_MESSAGE_BYTES, Integer.toString(OWN_LIMIT))));
+                Map.of(GrpcTransport.ENV_SECURITY, "plaintext",
+                        GrpcTransport.ENV_MAX_MESSAGE_BYTES, Integer.toString(OWN_LIMIT))));
         server = InProcessServerBuilder.forName(name).directExecutor()
                 .addService(ServerInterceptors.intercept(new ConnectorServiceGrpc.ConnectorServiceImplBase() {
                     @Override

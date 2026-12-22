@@ -16,6 +16,7 @@ import ai.pipestream.server.FlowControlInterceptor;
 import ai.pipestream.server.GrpcTransport;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
+import io.grpc.ServerBuilder;
 import io.grpc.ServerInterceptors;
 import io.grpc.health.v1.HealthCheckResponse;
 import io.grpc.inprocess.InProcessChannelBuilder;
@@ -33,12 +34,14 @@ import java.util.function.Function;
 
 /**
  * One running core process: the ledger and the catalog, served as
- * {@code CatalogService}, {@code EntityService}, {@code LedgerService} and
- * {@code LedgerWriteService} on one port with health and reflection. The
- * catalog and {@code EntityService} reach the ledger on an in-process
- * channel. The server and the channels to connectors, hooks and sinks are
- * built by the {@link GrpcTransport} of the settings, whose message limit is
- * the largest entity the core can record.
+ * {@code CatalogService}, {@code EntityService} and {@code LedgerService} on
+ * one port with health and reflection. The catalog and {@code EntityService}
+ * reach the ledger on an in-process channel, the only one that serves
+ * {@code LedgerWriteService}. The server and the channels to connectors,
+ * hooks and sinks are built by the {@link GrpcTransport} of the settings: it
+ * encrypts them, authenticates the callers of the port, sends the core's call
+ * token with every call it makes, and its message limit is the largest entity
+ * the core can record.
  */
 public final class IntegrationHost implements AutoCloseable {
 
@@ -59,11 +62,13 @@ public final class IntegrationHost implements AutoCloseable {
      * @return the running host
      * @throws IOException when the port cannot be bound
      * @throws SQLException when a store cannot be opened
-     * @throws IllegalArgumentException when the secret key is not base64 of 32 bytes
+     * @throws IllegalArgumentException when the secret key is not base64 of
+     *     32 bytes, or the transport has too few settings for a server
      */
     public static IntegrationHost start(HostSettings settings) throws IOException, SQLException {
         AesGcmSeal seal = AesGcmSeal.fromBase64(settings.secretKey());
         GrpcTransport transport = settings.transport();
+        ServerBuilder<?> builder = transport.server(settings.port());
         Function<String, ManagedChannel> endpoints = target -> transport.channel(target).build();
         Deque<AutoCloseable> opened = new ArrayDeque<>();
         try {
@@ -96,11 +101,10 @@ public final class IntegrationHost implements AutoCloseable {
             opened.push(calls::shutdownNow);
             HealthStatusManager health = new HealthStatusManager();
             FlowControlInterceptor flow = new FlowControlInterceptor();
-            Server server = transport.server(settings.port()).executor(calls)
+            Server server = builder.executor(calls)
                     .addService(ServerInterceptors.intercept(new CatalogGrpcService(built), flow))
                     .addService(ServerInterceptors.intercept(entities, flow, new HookChain()))
                     .addService(ServerInterceptors.intercept(new LedgerGrpcService(ledger), flow))
-                    .addService(ServerInterceptors.intercept(new LedgerWriteGrpcService(ledger), flow))
                     .addService(health.getHealthService())
                     .addService(ProtoReflectionServiceV1.newInstance())
                     .build().start();
