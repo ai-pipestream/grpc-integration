@@ -52,11 +52,22 @@ final class SqliteLedgerStore implements LedgerStore {
               seen_position INTEGER NOT NULL,
               change_position INTEGER NOT NULL,
               access_position INTEGER NOT NULL,
+              row_version INTEGER NOT NULL,
               payload BLOB NOT NULL
             )
             """,
             "CREATE INDEX IF NOT EXISTS ledger_rows_scope ON ledger_rows (scope_id)",
             "CREATE INDEX IF NOT EXISTS ledger_rows_kind ON ledger_rows (connection_id, kind)",
+            "CREATE INDEX IF NOT EXISTS ledger_rows_version ON ledger_rows (connection_id, row_version, kind)",
+            """
+            CREATE TABLE IF NOT EXISTS ledger_delivery_marks (
+              binding_id TEXT NOT NULL,
+              connection_id TEXT NOT NULL,
+              filter TEXT NOT NULL,
+              position INTEGER NOT NULL,
+              PRIMARY KEY (binding_id, connection_id)
+            )
+            """,
             """
             CREATE TABLE IF NOT EXISTS ledger_sources (
               source_id TEXT NOT NULL,
@@ -178,19 +189,22 @@ final class SqliteLedgerStore implements LedgerStore {
         String id = row.getAssetId();
         update("""
                 INSERT INTO ledger_rows (asset_id, connector_id, connection_id, kind, status, scope_id,
-                  derived, has_access, seen_position, change_position, access_position, payload)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  derived, has_access, seen_position, change_position, access_position, row_version,
+                  payload)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (asset_id) DO UPDATE SET
                   connector_id = excluded.connector_id, connection_id = excluded.connection_id,
                   kind = excluded.kind, status = excluded.status, scope_id = excluded.scope_id,
                   derived = excluded.derived, has_access = excluded.has_access,
                   seen_position = excluded.seen_position, change_position = excluded.change_position,
-                  access_position = excluded.access_position, payload = excluded.payload
+                  access_position = excluded.access_position, row_version = excluded.row_version,
+                  payload = excluded.payload
                 """,
                 List.of(id, row.getRef().getConnectorId(), row.getRef().getConnectionId(),
                         row.getRef().getKind(), row.getStatusValue(), scopeId(row),
                         row.hasLineage() ? 1 : 0, row.hasAccess() ? 1 : 0, row.getSeenPosition(),
-                        row.getChangePosition(), row.getAccessPosition(), row.toByteArray()));
+                        row.getChangePosition(), row.getAccessPosition(), row.getRowVersion(),
+                        row.toByteArray()));
         update("DELETE FROM ledger_sources WHERE asset_id = ?", List.of(id));
         Set<String> sources = new LinkedHashSet<>();
         for (EntityRevision source : row.getLineage().getDerivedFromList()) {
@@ -347,6 +361,53 @@ final class SqliteLedgerStore implements LedgerStore {
         sql.append(") ORDER BY r.asset_id LIMIT ?");
         parameters.add(limit);
         return rows(sql.toString(), parameters);
+    }
+
+    @Override
+    public List<Versioned> versions(String connectionId, long rowVersion, Set<String> kinds, int limit) {
+        List<Object> parameters = new ArrayList<>();
+        String payload = "payload";
+        if (!kinds.isEmpty()) {
+            payload = "CASE WHEN kind IN (" + marks(kinds.size()) + ") THEN payload END";
+            parameters.addAll(kinds);
+        }
+        parameters.add(connectionId);
+        parameters.add(rowVersion);
+        parameters.add(limit);
+        try (PreparedStatement statement = prepare("SELECT row_version, " + payload + " FROM ledger_rows"
+                + " WHERE connection_id = ? AND row_version > ? ORDER BY row_version LIMIT ?", parameters);
+                ResultSet result = statement.executeQuery()) {
+            List<Versioned> page = new ArrayList<>();
+            while (result.next()) {
+                byte[] row = result.getBytes(2);
+                page.add(new Versioned(result.getLong(1), row == null ? null : Asset.parseFrom(row)));
+            }
+            return page;
+        } catch (SQLException | InvalidProtocolBufferException e) {
+            throw failed("read", e);
+        }
+    }
+
+    @Override
+    public DeliveryMark deliveryMark(String bindingId, String connectionId) {
+        try (PreparedStatement statement = prepare(
+                "SELECT filter, position FROM ledger_delivery_marks WHERE binding_id = ? AND connection_id = ?",
+                List.of(bindingId, connectionId));
+                ResultSet result = statement.executeQuery()) {
+            return result.next() ? new DeliveryMark(result.getString(1), result.getLong(2)) : null;
+        } catch (SQLException e) {
+            throw failed("read a delivery mark", e);
+        }
+    }
+
+    @Override
+    public void putDeliveryMark(String bindingId, String connectionId, DeliveryMark mark) {
+        update("""
+                INSERT INTO ledger_delivery_marks (binding_id, connection_id, filter, position)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (binding_id, connection_id) DO UPDATE SET
+                  filter = excluded.filter, position = excluded.position
+                """, List.of(bindingId, connectionId, mark.filter(), mark.position()));
     }
 
     @Override

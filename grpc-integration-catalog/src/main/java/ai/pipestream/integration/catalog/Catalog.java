@@ -1199,6 +1199,11 @@ public final class Catalog implements AutoCloseable {
         if (sent.getKindsList().contains("")) {
             throw CatalogErrors.invalid("binding.kinds holds an empty name");
         }
+        if (sent.hasDeliveryTimeout() && (sent.getDeliveryTimeout().getSeconds() < 0
+                || sent.getDeliveryTimeout().getNanos() < 0
+                || sent.getDeliveryTimeout().getSeconds() == 0 && sent.getDeliveryTimeout().getNanos() == 0)) {
+            throw CatalogErrors.invalid("binding.delivery_timeout must be longer than zero");
+        }
         Types types = types(sink.getSchemaFingerprint());
         String owner = "sink " + sinkId;
         SinkBinding.Builder stored = SinkBinding.newBuilder()
@@ -1209,6 +1214,9 @@ public final class Catalog implements AutoCloseable {
                 .setResolveAccess(before != null ? before.getResolveAccess() : sent.getResolveAccess())
                 .setBackfill(before != null ? before.getBackfill() : sent.getBackfill())
                 .setStartPosition(before != null ? before.getStartPosition() : start);
+        if (sent.hasDeliveryTimeout()) {
+            stored.setDeliveryTimeout(sent.getDeliveryTimeout());
+        }
         if (sent.hasSettings()) {
             stored.setSettings(settings(sent.getSettings(), sink.getSink().getSettingsType(), types,
                     "binding.settings", owner));

@@ -9,7 +9,6 @@ import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.HookRun;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.ScopeCursor;
-import ai.pipestream.integration.v1.UndeliveredFilter;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -65,10 +64,8 @@ class SqliteLedgerRestartTest {
     }
 
     private List<EntityRef> due(String bindingId, boolean resolveAccess) {
-        return ledger.list(ListAssetsRequest.newBuilder()
-                .setUndelivered(UndeliveredFilter.newBuilder().setBindingId(bindingId)
-                        .setResolveAccess(resolveAccess))
-                .build()).assets().stream().map(Asset::getRef).toList();
+        return ledger.undelivered("c1", bindingId, List.of(), 0, resolveAccess, 0, "")
+                .assets().stream().map(Asset::getRef).toList();
     }
 
     @Test

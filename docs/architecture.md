@@ -78,7 +78,12 @@ The ledger keeps one row per asset, keyed by connector, connection, kind
 and native id, with its revision, access and deliveries. A pass that
 lists a scope in full reconciles it, so rows not seen become `DELETED`;
 reconcile is scoped to the connection and to the scope listed, and can
-be asked for later by the run's id. The
+be asked for later by the run's id. The rows
+a sink binding has still to receive are read by row version
+(`ListUndelivered`), a bounded number per call, from the position up to
+which the ledger last found none due for the binding. The core delivers
+each binding on a worker of its own and cancels a delivery its sink does
+not answer within the binding's `delivery_timeout`. The
 catalog holds connectors, hooks, sinks, sink bindings and connections.
 Secrets of connections and bindings are sealed and write-only: the
 catalog never returns them.

@@ -23,6 +23,8 @@ final class MemoryLedgerStore implements LedgerStore {
     private final TreeMap<String, Asset> rows = new TreeMap<>(AssetIds.ORDER);
     private final Map<String, List<Asset>> history = new HashMap<>();
     private final Map<String, Checkpoint> checkpoints = new HashMap<>();
+    private final Map<String, TreeMap<Long, String>> versions = new HashMap<>();
+    private final Map<String, DeliveryMark> marks = new HashMap<>();
     private final ArrayDeque<Runnable> undo = new ArrayDeque<>();
     private long position;
 
@@ -55,7 +57,26 @@ final class MemoryLedgerStore implements LedgerStore {
     @Override
     public void put(Asset row) {
         Asset before = rows.put(row.getAssetId(), row);
-        undo.push(() -> restore(rows, row.getAssetId(), before));
+        index(before, row);
+        undo.push(() -> {
+            restore(rows, row.getAssetId(), before);
+            index(row, before);
+        });
+    }
+
+    /** Moves a row's entry in the row_version order of its connection. */
+    private void index(Asset from, Asset to) {
+        if (from != null && from.getRowVersion() > 0) {
+            TreeMap<Long, String> ordered = versions.get(from.getRef().getConnectionId());
+            ordered.remove(from.getRowVersion());
+            if (ordered.isEmpty()) {
+                versions.remove(from.getRef().getConnectionId());
+            }
+        }
+        if (to != null && to.getRowVersion() > 0) {
+            versions.computeIfAbsent(to.getRef().getConnectionId(), key -> new TreeMap<>())
+                    .put(to.getRowVersion(), to.getAssetId());
+        }
     }
 
     @Override
@@ -165,6 +186,40 @@ final class MemoryLedgerStore implements LedgerStore {
             }
         }
         return found;
+    }
+
+    @Override
+    public List<Versioned> versions(String connectionId, long rowVersion, Set<String> kinds, int limit) {
+        List<Versioned> page = new ArrayList<>();
+        TreeMap<Long, String> ordered = versions.get(connectionId);
+        if (ordered == null) {
+            return page;
+        }
+        for (Map.Entry<Long, String> entry : ordered.tailMap(rowVersion, false).entrySet()) {
+            if (page.size() == limit) {
+                break;
+            }
+            Asset row = rows.get(entry.getValue());
+            page.add(new Versioned(entry.getKey(),
+                    kinds.isEmpty() || kinds.contains(row.getRef().getKind()) ? row : null));
+        }
+        return page;
+    }
+
+    @Override
+    public DeliveryMark deliveryMark(String bindingId, String connectionId) {
+        return marks.get(markKey(bindingId, connectionId));
+    }
+
+    @Override
+    public void putDeliveryMark(String bindingId, String connectionId, DeliveryMark mark) {
+        String key = markKey(bindingId, connectionId);
+        DeliveryMark before = marks.put(key, mark);
+        undo.push(() -> restore(marks, key, before));
+    }
+
+    private static String markKey(String bindingId, String connectionId) {
+        return bindingId + "\u0000" + connectionId;
     }
 
     @Override

@@ -12,7 +12,6 @@ import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.ScopeCursor;
 import ai.pipestream.integration.v1.SinkDelivery;
 import ai.pipestream.integration.v1.SourceGuard;
-import ai.pipestream.integration.v1.UndeliveredFilter;
 import ai.pipestream.integration.v1.WriteReceipt;
 import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.Timestamp;
@@ -21,6 +20,7 @@ import io.grpc.StatusRuntimeException;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.SQLException;
@@ -33,6 +33,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -529,6 +530,60 @@ public final class Ledger implements AutoCloseable {
         });
     }
 
+    /**
+     * Lists the rows of a connection a binding has still to receive, in
+     * row_version order. One call examines at most a page of the rows
+     * written after the binding's delivery mark, and moves the mark over
+     * the rows it finds not due before the first due one.
+     */
+    Page undelivered(String connectionId, String bindingId, List<String> kindList, long afterPosition,
+            boolean resolveAccess, int pageSize, String pageToken) {
+        if (connectionId.isEmpty()) {
+            throw LedgerErrors.invalid("connection_id is required");
+        }
+        if (bindingId.isEmpty()) {
+            throw LedgerErrors.invalid("binding_id is required");
+        }
+        if (afterPosition < 0) {
+            throw LedgerErrors.invalid("after_position is negative");
+        }
+        long token;
+        try {
+            token = pageToken.isEmpty() ? 0 : Long.parseLong(pageToken);
+        } catch (NumberFormatException e) {
+            throw LedgerErrors.invalid("page_token is not one this ledger returned");
+        }
+        if (token < 0) {
+            throw LedgerErrors.invalid("page_token is not one this ledger returned");
+        }
+        int limit = pageSize > 0 ? pageSize : DEFAULT_PAGE_SIZE;
+        Set<String> kinds = Set.copyOf(kindList);
+        String filter = deliveryFilter(kinds, afterPosition, resolveAccess);
+        return read(() -> {
+            LedgerStore.DeliveryMark mark = store.deliveryMark(bindingId, connectionId);
+            long settled = mark != null && mark.filter().equals(filter) ? mark.position() : afterPosition;
+            long from = Math.max(token, settled);
+            boolean settling = from == settled;
+            long reached = from;
+            List<Asset> due = new ArrayList<>();
+            List<LedgerStore.Versioned> examined = store.versions(connectionId, from, kinds, limit);
+            for (LedgerStore.Versioned entry : examined) {
+                Asset row = entry.row();
+                if (row != null && !receiptOnly(row) && due(row, bindingId, afterPosition, resolveAccess)) {
+                    due.add(row);
+                    settling = false;
+                } else if (settling) {
+                    settled = entry.rowVersion();
+                }
+                reached = entry.rowVersion();
+            }
+            if (mark == null || !mark.filter().equals(filter) || mark.position() != settled) {
+                store.putDeliveryMark(bindingId, connectionId, new LedgerStore.DeliveryMark(filter, settled));
+            }
+            return new Page(due, examined.size() < limit ? "" : Long.toString(reached));
+        });
+    }
+
     /** Lists what was recorded for one entity, newest first. */
     Page revisions(EntityRef ref, int pageSize, String pageToken) {
         String id = AssetIds.of(ref);
@@ -863,7 +918,7 @@ public final class Ledger implements AutoCloseable {
         if (!request.getProducerId().isEmpty() && !request.getProducerId().equals(row.getLineage().getProducerId())) {
             return false;
         }
-        return !request.hasUndelivered() || due(row, request.getUndelivered());
+        return true;
     }
 
     /** Whether two refs name the same entity (the same asset_id). */
@@ -874,11 +929,11 @@ public final class Ledger implements AutoCloseable {
     }
 
     /** Whether a binding has still to receive the row. */
-    private static boolean due(Asset row, UndeliveredFilter filter) {
+    private static boolean due(Asset row, String bindingId, long afterPosition, boolean resolveAccess) {
         long delivered = 0;
         long failed = 0;
         for (SinkDelivery delivery : row.getDeliveriesList()) {
-            if (delivery.getBindingId().equals(filter.getBindingId())) {
+            if (delivery.getBindingId().equals(bindingId)) {
                 delivered = delivery.getDeliveredRowVersion();
                 failed = delivery.getFailedRowVersion();
             }
@@ -886,8 +941,23 @@ public final class Ledger implements AutoCloseable {
         if (row.getStatus() == AssetStatus.ASSET_STATUS_DELETED && delivered == 0) {
             return false;
         }
-        long at = filter.getResolveAccess() ? row.getRowVersion() : row.getChangePosition();
-        return at > filter.getAfterPosition() && at > delivered && at > failed;
+        long at = resolveAccess ? row.getRowVersion() : row.getChangePosition();
+        return at > afterPosition && at > delivered && at > failed;
+    }
+
+    /** Names what a binding selects, so a delivery mark is used only for the selection it was stored under. */
+    private static String deliveryFilter(Set<String> kinds, long afterPosition, boolean resolveAccess) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            digest.update((afterPosition + (resolveAccess ? " access" : " change")).getBytes(StandardCharsets.UTF_8));
+            for (String kind : new TreeSet<>(kinds)) {
+                digest.update((byte) 0);
+                digest.update(kind.getBytes(StandardCharsets.UTF_8));
+            }
+            return HexFormat.of().formatHex(digest.digest());
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is required of every Java runtime", e);
+        }
     }
 
     private static String fingerprint(EntityAccess access) {

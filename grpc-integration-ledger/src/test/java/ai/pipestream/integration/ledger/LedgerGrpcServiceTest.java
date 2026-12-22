@@ -16,6 +16,8 @@ import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
 import ai.pipestream.integration.v1.ListAssetRevisionsRequest;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.ListAssetsResponse;
+import ai.pipestream.integration.v1.ListUndeliveredRequest;
+import ai.pipestream.integration.v1.ListUndeliveredResponse;
 import ai.pipestream.integration.v1.MarkAssetSeenRequest;
 import ai.pipestream.integration.v1.PutCheckpointRequest;
 import ai.pipestream.integration.v1.PutCheckpointResponse;
@@ -35,7 +37,6 @@ import ai.pipestream.integration.v1.RefreshAccessResponse;
 import ai.pipestream.integration.v1.ScopeCursor;
 import ai.pipestream.integration.v1.SourceGuard;
 import ai.pipestream.integration.v1.TakePositionRequest;
-import ai.pipestream.integration.v1.UndeliveredFilter;
 import ai.pipestream.integration.v1.WatchRequest;
 import ai.pipestream.integration.v1.WatchResponse;
 import ai.pipestream.integration.v1.WriteReceipt;
@@ -408,9 +409,9 @@ class LedgerGrpcServiceTest {
     @Test
     void aDeliveryOutcomeIsRecordedAndDecidesWhatTheBindingHasStillToReceive() {
         long version = record(asset(PAGE, "1")).getAsset().getRowVersion();
-        ListAssetsRequest due = ListAssetsRequest.newBuilder()
-                .setUndelivered(UndeliveredFilter.newBuilder().setBindingId("b1")).build();
-        ListAssetsResponse before = reads.listAssets(due);
+        ListUndeliveredRequest due = ListUndeliveredRequest.newBuilder()
+                .setConnectionId(PAGE.getConnectionId()).setBindingId("b1").build();
+        ListUndeliveredResponse before = reads.listUndelivered(due);
 
         Asset failed = writes.recordDelivery(RecordDeliveryRequest.newBuilder()
                 .setRef(PAGE).setBindingId("b1").setRowVersion(version)
@@ -424,7 +425,13 @@ class LedgerGrpcServiceTest {
         assertThat(failed.getErrorMessage()).isEqualTo("refused");
         assertThat(acked.getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_SYNCED);
         assertThat(acked.getDeliveries(0).getDeliveredRowVersion()).isEqualTo(version);
-        assertThat(reads.listAssets(due).getAssetsList()).isEmpty();
+        assertThat(reads.listUndelivered(due).getAssetsList()).isEmpty();
+        assertThat(code(() -> reads.listUndelivered(due.toBuilder().clearConnectionId().build())))
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(code(() -> reads.listUndelivered(due.toBuilder().clearBindingId().build())))
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(code(() -> reads.listUndelivered(due.toBuilder().setPageToken("x").build())))
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
         assertThat(code(() -> writes.recordDelivery(RecordDeliveryRequest.newBuilder()
                 .setRef(PAGE).setBindingId("b1").setRowVersion(version).build())))
                 .isEqualTo(Status.Code.INVALID_ARGUMENT);

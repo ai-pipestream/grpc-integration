@@ -5,6 +5,7 @@ package ai.pipestream.integration.v1;
 import "ai/pipestream/integration/v1/entity.proto";
 import "google/protobuf/any.proto";
 import "google/protobuf/descriptor.proto";
+import "google/protobuf/duration.proto";
 import "google/rpc/status.proto";
 
 option java_multiple_files = true;
@@ -27,7 +28,7 @@ option java_package = "ai.pipestream.integration.v1";
 //   both the row version the binding last acknowledged and the one that
 //   last failed for good (Asset.deliveries); the binding's kinds apply as
 //   well. A DELETED row is due only when the binding acknowledged an
-//   earlier version of it. This is ledger.proto UndeliveredFilter. The
+//   earlier version of it. This is LedgerService.ListUndelivered. The
 //   ledger gives a row a new row_version on every write: a new revision,
 //   a change of access, a delete, a row that lives again, an access
 //   refresh; all but the refresh also move change_position. A replay, a
@@ -70,6 +71,10 @@ option java_package = "ai.pipestream.integration.v1";
 //   delivery larger than the sink accepts, is recorded for the binding
 //   (SinkDelivery.failed_row_version, Asset.status FAILED) and the row is
 //   not sent to that binding again until it is due at a larger position.
+// - Each binding is delivered on its own, so a sink that is slow or down
+//   delays only its bindings. A delivery the sink does not answer within
+//   SinkBinding.delivery_timeout is cancelled and sent again after a
+//   backoff; the row stays due.
 // - Content bytes are never inlined on delivery; a sink that needs them calls
 //   EntityService.ReadContent with the claim check.
 //
@@ -240,4 +245,7 @@ message SinkBinding {
   // .TakePosition, after the access refresh of a resolve_access binding),
   // or 0 with backfill.
   int64 start_position = 10;
+  // Deadline for the sink's answer to one delivery; unset = the core
+  // default.
+  google.protobuf.Duration delivery_timeout = 11;
 }

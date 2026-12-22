@@ -346,6 +346,22 @@ class CatalogSinkTest extends CatalogTestBase {
         assertThat(ids("c1")).containsExactly("b");
     }
 
+    @Test
+    void aBindingKeepsTheDeliveryTimeoutOfItsLastPutAndRefusesOneThatIsNotLongerThanZero() throws Exception {
+        registerSink("s3", s3());
+        com.google.protobuf.Duration timeout = com.google.protobuf.Duration.newBuilder().setSeconds(90).build();
+
+        assertThat(put(binding("b")).hasDeliveryTimeout()).isFalse();
+        assertThat(put(binding("b").setDeliveryTimeout(timeout)).getDeliveryTimeout()).isEqualTo(timeout);
+        assertThat(catalog.listSinkBindings(ListSinkBindingsRequest.getDefaultInstance()).getBindings(0)
+                .getDeliveryTimeout()).isEqualTo(timeout);
+        assertThat(putCode(binding("b").setDeliveryTimeout(com.google.protobuf.Duration.getDefaultInstance())))
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(putCode(binding("b").setDeliveryTimeout(com.google.protobuf.Duration.newBuilder()
+                .setSeconds(-1)))).isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(put(binding("b")).hasDeliveryTimeout()).isFalse();
+    }
+
     // ---- ListSinkBindings, DeleteSinkBinding ------------------------------------------
 
     @Test
