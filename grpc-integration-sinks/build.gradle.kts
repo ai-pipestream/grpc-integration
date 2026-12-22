@@ -21,6 +21,7 @@ dependencies {
     compileOnly(libs.tomcat.annotations)
     runtimeOnly(libs.log4j.core)
 
+    testImplementation(project(":grpc-integration-host"))
     testImplementation(libs.grpc.inprocess)
     testImplementation(libs.junit.jupiter)
     testImplementation(libs.assertj)

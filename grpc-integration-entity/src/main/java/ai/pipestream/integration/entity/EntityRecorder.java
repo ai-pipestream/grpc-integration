@@ -156,6 +156,26 @@ final class EntityRecorder {
     }
 
     /**
+     * The revision an emitted envelope is recorded under: the source's own,
+     * or the envelope's fingerprint when the source has none.
+     *
+     * @param registration the connector that emitted it
+     * @param emitted the envelope as the connector sent it
+     * @return the revision
+     * @throws IllegalArgumentException when the payload does not parse under its descriptor
+     */
+    String revision(ConnectorRegistration registration, Entity emitted) {
+        if (!emitted.getRevisionId().isEmpty()) {
+            return emitted.getRevisionId();
+        }
+        if (!emitted.getFingerprint().isEmpty()) {
+            return emitted.getFingerprint();
+        }
+        return Fingerprints.entity(emitted,
+                name -> catalog.messageType(registration.getSchemaFingerprint(), name).orElse(null));
+    }
+
+    /**
      * Records one change.
      *
      * @param source what it is recorded under

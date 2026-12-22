@@ -60,7 +60,9 @@ ledger services over a ledger kept in memory or in SQLite, and
 `grpc-integration-catalog` implements its `CatalogService` with secrets
 sealed at rest. `grpc-integration-entity` serves the part of
 `EntityService` built so far (`ListActions`, `ProbeConnection`,
-`DiscoverEntities`, `FetchEntity`, `WriteEntity`, `InvokeEntityAction`,
+`DiscoverEntities`, `FetchEntity`, `ReadContent` (content bytes of a
+recorded revision, streamed from the connector's Fetch; the core stores
+no content), `WriteEntity`, `InvokeEntityAction`,
 and Extract and watch runs through `StartExtract`, `StartWatch`, `GetRun`,
 `ListRuns`, `WatchRun` and `CancelRun`, with PRE hooks and POST hooks,
 whose outputs the next revision no longer emits are deleted;

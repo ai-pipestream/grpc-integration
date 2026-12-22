@@ -39,6 +39,8 @@ import ai.pipestream.integration.v1.ProbeConnectionRequest;
 import ai.pipestream.integration.v1.ProbeConnectionResponse;
 import ai.pipestream.integration.v1.ProbeRequest;
 import ai.pipestream.integration.v1.ProbeResponse;
+import ai.pipestream.integration.v1.ReadContentRequest;
+import ai.pipestream.integration.v1.ReadContentResponse;
 import ai.pipestream.integration.v1.StartExtractRequest;
 import ai.pipestream.integration.v1.StartExtractResponse;
 import ai.pipestream.integration.v1.StartWatchRequest;
@@ -69,7 +71,9 @@ import java.util.function.Function;
  * and log every frame in a {@link RunStore}. POST hooks run on every
  * recorded connector change of a run or a custom action. {@code ListActions} lists the
  * actions whose rpc this service serves: probe, discover, extract, fetch,
- * write, watch and custom actions. The other rpcs answer UNIMPLEMENTED.
+ * write, watch and custom actions. {@code ReadContent} streams the content
+ * bytes of a recorded revision; it runs no hook, and a hook may call it. The
+ * other rpcs answer UNIMPLEMENTED.
  * Once started, the recorded rows are delivered to the sinks bound in the
  * catalog.
  */
@@ -100,6 +104,7 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     private final RunLog runLog;
     private final Runs runs;
     private final SinkDeliveries deliveries;
+    private final ContentReads contentReads;
 
     /**
      * Creates the service.
@@ -123,6 +128,8 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
                 connectors::channel, hookTimeout);
         this.customActions = new CustomActions(connectors, hooks, postHooks, recorder);
         this.writes = new WriteEntities(connectors, hooks, recorder, LedgerServiceGrpc.newBlockingStub(ledger));
+        this.contentReads = new ContentReads(connectors, recorder, payloads,
+                LedgerServiceGrpc.newBlockingStub(ledger));
         this.runLog = new RunLog(runs);
         AccessRefresh accessRefresh = new AccessRefresh(catalog, LedgerWriteServiceGrpc.newBlockingStub(ledger));
         this.runs = new Runs(connectors, hooks, postHooks, recorder, LedgerWriteServiceGrpc.newBlockingStub(ledger),
@@ -338,6 +345,16 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
             }
             connection.connector().fetch(fetch.build()).forEachRemaining(frame -> observer.onNext(
                     FetchEntityResponse.newBuilder().setFrame(frame.getFrame()).build()));
+            observer.onCompleted();
+        } catch (RuntimeException e) {
+            EntityErrors.fail(observer, e);
+        }
+    }
+
+    @Override
+    public void readContent(ReadContentRequest request, StreamObserver<ReadContentResponse> observer) {
+        try {
+            contentReads.read(request, observer);
             observer.onCompleted();
         } catch (RuntimeException e) {
             EntityErrors.fail(observer, e);
