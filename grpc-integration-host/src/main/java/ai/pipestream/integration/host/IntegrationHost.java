@@ -4,6 +4,7 @@ import ai.pipestream.integration.catalog.AesGcmSeal;
 import ai.pipestream.integration.catalog.Catalog;
 import ai.pipestream.integration.catalog.CatalogGrpcService;
 import ai.pipestream.integration.catalog.LedgerPositions;
+import ai.pipestream.integration.entity.CelTransformCompiler;
 import ai.pipestream.integration.entity.EntityGrpcService;
 import ai.pipestream.integration.entity.HookChain;
 import ai.pipestream.integration.entity.PayloadStore;
@@ -78,7 +79,7 @@ public final class IntegrationHost implements AutoCloseable {
             ManagedChannel ledgerChannel = InProcessChannelBuilder.forName(name).build();
             opened.push(() -> ledgerChannel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS));
             Catalog.Builder catalog = Catalog.builder().seal(seal).ledger(LedgerPositions.over(ledgerChannel))
-                    .endpoints(endpoints);
+                    .endpoints(endpoints).transformCompiler(new CelTransformCompiler());
             if (!settings.catalogJdbcUrl().isEmpty()) {
                 catalog.jdbc(settings.catalogJdbcUrl());
             }

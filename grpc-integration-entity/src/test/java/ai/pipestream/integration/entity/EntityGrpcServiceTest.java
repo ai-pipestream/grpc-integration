@@ -375,7 +375,7 @@ class EntityGrpcServiceTest {
         assertThat(connectorCalls).isEmpty();
         assertThat(fromHook.listActions(ListActionsRequest.newBuilder()
                 .setKind(KindRef.newBuilder().setConnectorId("fake").setKind("page")).build()).getActionsCount())
-                .isEqualTo(3);
+                .isEqualTo(5);
     }
 
     @Test
@@ -398,7 +398,15 @@ class EntityGrpcServiceTest {
                 ActionDescriptor.newBuilder().setAction(Action.ACTION_RECONCILE)
                         .setScope(ActionScope.ACTION_SCOPE_CONNECTION)
                         .setRpc("ai.pipestream.integration.v1.EntityService.ReconcileEntityScope")
-                        .setCore(true).setHookable(true).addHookIds("keep").build());
+                        .setCore(true).setHookable(true).addHookIds("keep").build(),
+                ActionDescriptor.newBuilder().setAction(Action.ACTION_MAP)
+                        .setScope(ActionScope.ACTION_SCOPE_ENTITY)
+                        .setRpc("ai.pipestream.integration.v1.EntityService.MapEntity")
+                        .setCore(true).setHookable(true).build(),
+                ActionDescriptor.newBuilder().setAction(Action.ACTION_PROJECT)
+                        .setScope(ActionScope.ACTION_SCOPE_ENTITY)
+                        .setRpc("ai.pipestream.integration.v1.EntityService.ProjectEntity")
+                        .setCore(true).setHookable(true).build());
         assertThat(stub.listActions(ListActionsRequest.newBuilder().setKind(KindRef.newBuilder()
                 .setConnectorId("fake").setKind("space")).build()).getActionsList())
                 .extracting(ActionDescriptor::getAction, ActionDescriptor::getRpc)
@@ -407,7 +415,10 @@ class EntityGrpcServiceTest {
                         tuple(Action.ACTION_DISCOVER,
                                 "ai.pipestream.integration.v1.EntityService.DiscoverEntities"),
                         tuple(Action.ACTION_RECONCILE,
-                                "ai.pipestream.integration.v1.EntityService.ReconcileEntities"));
+                                "ai.pipestream.integration.v1.EntityService.ReconcileEntities"),
+                        tuple(Action.ACTION_MAP, "ai.pipestream.integration.v1.EntityService.MapEntity"),
+                        tuple(Action.ACTION_PROJECT,
+                                "ai.pipestream.integration.v1.EntityService.ProjectEntity"));
         assertThatThrownBy(() -> stub.listActions(ListActionsRequest.newBuilder().setKind(KindRef.newBuilder()
                 .setConnectorId("fake").setKind("blog")).build()))
                 .isInstanceOfSatisfying(StatusRuntimeException.class, e ->

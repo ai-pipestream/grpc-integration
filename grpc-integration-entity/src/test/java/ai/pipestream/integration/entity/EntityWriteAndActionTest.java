@@ -89,22 +89,23 @@ class EntityWriteAndActionTest {
                 .setKind(KindRef.newBuilder().setConnectorId("fake").setKind("page")).build()).getActionsList();
 
         assertThat(actions).extracting(ActionDescriptor::getAction).containsExactly(Action.ACTION_PROBE,
-                Action.ACTION_EXTRACT, Action.ACTION_FETCH, Action.ACTION_RECONCILE, Action.ACTION_WRITE,
-                Action.ACTION_WATCH, Action.ACTION_CUSTOM, Action.ACTION_CUSTOM);
+                Action.ACTION_EXTRACT, Action.ACTION_FETCH, Action.ACTION_RECONCILE, Action.ACTION_MAP,
+                Action.ACTION_PROJECT, Action.ACTION_WRITE, Action.ACTION_WATCH, Action.ACTION_CUSTOM,
+                Action.ACTION_CUSTOM);
         assertThat(actions.get(1).getRpc()).isEqualTo("ai.pipestream.integration.v1.EntityService.StartExtract");
         assertThat(actions.get(1).getOptionsType()).isEqualTo("google.protobuf.Duration");
         assertThat(actions.get(1).getScope()).isEqualTo(ActionScope.ACTION_SCOPE_CONNECTION);
-        ActionDescriptor write = actions.get(4);
+        ActionDescriptor write = actions.get(6);
         assertThat(write.getRpc()).isEqualTo("ai.pipestream.integration.v1.EntityService.WriteEntity");
         assertThat(write.getWriteType()).isEqualTo("google.protobuf.Duration");
         assertThat(write.getScope()).isEqualTo(ActionScope.ACTION_SCOPE_ENTITY);
-        assertThat(actions.get(5).getRpc()).isEqualTo("ai.pipestream.integration.v1.EntityService.StartWatch");
-        assertThat(actions.get(5).getScope()).isEqualTo(ActionScope.ACTION_SCOPE_CONNECTION);
-        assertThat(actions.get(6).getCustomAction().getCustomActionId()).isEqualTo("copy_page");
-        assertThat(actions.get(6).getScope()).isEqualTo(ActionScope.ACTION_SCOPE_ENTITY);
-        assertThat(actions.get(6).getRpc()).isEqualTo("ai.pipestream.integration.v1.EntityService.InvokeEntityAction");
-        assertThat(actions.get(7).getCustomAction().getCustomActionId()).isEqualTo("refresh");
+        assertThat(actions.get(7).getRpc()).isEqualTo("ai.pipestream.integration.v1.EntityService.StartWatch");
         assertThat(actions.get(7).getScope()).isEqualTo(ActionScope.ACTION_SCOPE_CONNECTION);
+        assertThat(actions.get(8).getCustomAction().getCustomActionId()).isEqualTo("copy_page");
+        assertThat(actions.get(8).getScope()).isEqualTo(ActionScope.ACTION_SCOPE_ENTITY);
+        assertThat(actions.get(8).getRpc()).isEqualTo("ai.pipestream.integration.v1.EntityService.InvokeEntityAction");
+        assertThat(actions.get(9).getCustomAction().getCustomActionId()).isEqualTo("refresh");
+        assertThat(actions.get(9).getScope()).isEqualTo(ActionScope.ACTION_SCOPE_CONNECTION);
     }
 
     @Test

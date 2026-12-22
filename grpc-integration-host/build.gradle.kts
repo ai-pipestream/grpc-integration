@@ -12,7 +12,9 @@ dependencies {
     implementation(libs.grpc.services)
     implementation(libs.grpc.inprocess)
     runtimeOnly(libs.log4j.core)
+    runtimeOnly(libs.slf4j.jdk14)
 
+    testImplementation(libs.protomolt.projection)
     testImplementation(libs.junit.jupiter)
     testImplementation(libs.assertj)
     testRuntimeOnly(libs.junit.launcher)

@@ -184,8 +184,8 @@ message InvokeRequest {
   // The facade request that started the action, packed as Any: a
   // StartExtractRequest, StartWatchRequest, WriteEntityRequest,
   // InvokeEntityActionRequest, DiscoverEntitiesRequest, FetchEntityRequest,
-  // ReconcileEntitiesRequest or ReconcileEntityScopeRequest, as `action`
-  // says.
+  // ReconcileEntitiesRequest, ReconcileEntityScopeRequest, MapEntityRequest
+  // or ProjectEntityRequest, as `action` says.
   google.protobuf.Any action_request = 7;
   // POST only: the one output entity this invocation is about. Content bytes
   // are never inlined; use Content.reference with EntityService.ReadContent.

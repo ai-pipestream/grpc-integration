@@ -90,6 +90,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -154,7 +155,7 @@ public final class Catalog implements AutoCloseable {
         this.seal = Objects.requireNonNull(builder.seal, "a catalog needs a secret seal");
         this.ledger = Objects.requireNonNull(builder.ledger, "a catalog needs the ledger");
         this.endpoints = Objects.requireNonNull(builder.endpoints, "a catalog needs channels to its endpoints");
-        this.compiler = builder.compiler;
+        this.compiler = Objects.requireNonNull(builder.compiler, "a catalog needs a transform compiler");
         this.clock = builder.clock;
         this.describeTimeout = builder.describeTimeout;
     }
@@ -231,8 +232,7 @@ public final class Catalog implements AutoCloseable {
         }
 
         /**
-         * Sets the compiler of transforms. Without it the catalog refuses
-         * every {@code PutTransform} as UNIMPLEMENTED.
+         * Sets the compiler of transforms. Required.
          *
          * @param compiler the compiler
          * @return this builder
@@ -274,12 +274,14 @@ public final class Catalog implements AutoCloseable {
          *
          * @return the catalog
          * @throws SQLException when the database cannot be opened
-         * @throws NullPointerException when the seal, the ledger or the endpoints are missing
+         * @throws NullPointerException when the seal, the ledger, the endpoints
+         *     or the transform compiler are missing
          */
         public Catalog build() throws SQLException {
             Objects.requireNonNull(seal, "a catalog needs a secret seal");
             Objects.requireNonNull(ledger, "a catalog needs the ledger");
             Objects.requireNonNull(endpoints, "a catalog needs channels to its endpoints");
+            Objects.requireNonNull(compiler, "a catalog needs a transform compiler");
             if (store != null) {
                 return new Catalog(this, store);
             }
@@ -668,35 +670,15 @@ public final class Catalog implements AutoCloseable {
         Transform sent = request.getTransform().toBuilder()
                 .clearVersion().clearFingerprint().clearUpdatedAt().clearSchemaFingerprint().build();
         Types own = checked(() -> Rules.transform(sent));
-        if (compiler == null) {
-            throw Status.UNIMPLEMENTED.withDescription("this catalog has no transform compiler").asRuntimeException();
-        }
         String id = sent.getTransformId();
-        boolean mapping = sent.getDefinitionCase() == Transform.DefinitionCase.MAPPING;
-        Message definition = mapping ? sent.getMapping() : sent.getProjection();
-        FileDescriptorSet set = mapping ? sent.getMapping().getTypes() : sent.getProjection().getTypes();
-        String sourceType = mapping ? sent.getMapping().getSourceType() : sent.getProjection().getSourceType();
-        String outputType = mapping
-                ? sent.getMapping().getOutputKind().getPayloadType()
-                : sent.getProjection().getOutputKind().getPayloadType();
+        FileDescriptorSet set = definitionTypes(sent);
         return atomic(() -> {
             claim(id, TRANSFORM);
-            Function<String, Descriptor> resolver = name -> {
-                Descriptor held = own.message(name);
-                return held != null ? held : registered(name);
-            };
-            if (resolver.apply(sourceType) == null) {
-                throw CatalogErrors.precondition("source_type " + sourceType + " is not a registered type");
-            }
-            if (resolver.apply(outputType) == null) {
-                throw CatalogErrors.precondition("output_kind.payload_type " + outputType
-                        + " is neither in the definition's types nor a registered type");
-            }
-            checked(() -> {
-                compiler.compile(sent, resolver);
-                return sent;
+            compile(sent, own, (transform, types) -> {
+                compiler.compile(transform, types);
+                return transform;
             });
-            String fingerprint = Schemas.fingerprint(mapping ? "mapping" : "projection", definition);
+            String fingerprint = transformFingerprint(sent);
             Transform current = read(TRANSFORMS, id, Transform.parser());
             Transform stored;
             if (current != null && current.getFingerprint().equals(fingerprint)) {
@@ -717,6 +699,62 @@ public final class Catalog implements AutoCloseable {
             }
             store.put(TRANSFORMS, id, stored.toByteArray());
             return PutTransformResponse.newBuilder().setTransform(stored).build();
+        });
+    }
+
+    /**
+     * Compiles a transform against the types {@code PutTransform} compiles
+     * it against: the definition's own, else those a registered connector,
+     * hook or transform holds. Nothing is stored.
+     *
+     * @param transform the transform; it needs no transform_id
+     * @param compiler compiles the transform against the message types it
+     *     is given by full name, which it may ask for only until it
+     *     returns, and throws {@link IllegalArgumentException} when the
+     *     transform does not compile
+     * @param <T> what the compiler returns
+     * @return what the compiler returned
+     * @throws StatusRuntimeException INVALID_ARGUMENT when the definition
+     *     lacks a required field or does not compile; FAILED_PRECONDITION
+     *     when its source or output type is in neither set of types
+     */
+    public <T> T compileTransform(Transform transform,
+            BiFunction<Transform, Function<String, Descriptor>, T> compiler) {
+        Types own = checked(() -> Rules.definition(transform));
+        return atomic(() -> compile(transform, own, compiler));
+    }
+
+    /**
+     * The fingerprint {@code PutTransform} assigns to a definition.
+     *
+     * @param transform a transform that holds a definition
+     * @return the fingerprint of its mapping or projection
+     */
+    public static String transformFingerprint(Transform transform) {
+        return transform.getDefinitionCase() == Transform.DefinitionCase.MAPPING
+                ? Schemas.fingerprint("mapping", transform.getMapping())
+                : Schemas.fingerprint("projection", transform.getProjection());
+    }
+
+    /**
+     * The fingerprint of the descriptor set a transform's output payload
+     * type comes from: the definition's own when it holds the type, else
+     * that of the registered connector, hook or transform that holds it.
+     *
+     * @param transform a transform that holds a definition
+     * @return the schema fingerprint, or empty when no set holds the type
+     * @throws StatusRuntimeException INVALID_ARGUMENT when the definition's
+     *     descriptor set does not build
+     */
+    public String outputSchemaFingerprint(Transform transform) {
+        FileDescriptorSet set = definitionTypes(transform);
+        String outputType = outputType(transform);
+        return atomic(() -> {
+            if (checked(() -> types(set)).message(outputType) != null) {
+                return Schemas.fingerprint(set);
+            }
+            Held held = holder(outputType);
+            return held == null ? "" : held.schemaFingerprint();
         });
     }
 
@@ -1108,25 +1146,54 @@ public final class Catalog implements AutoCloseable {
         return cached;
     }
 
-    private Descriptor registered(String name) {
+    /**
+     * Checks that a transform's source and output types are known and
+     * compiles it against its own types, else the registered ones.
+     */
+    private <T> T compile(Transform transform, Types own,
+            BiFunction<Transform, Function<String, Descriptor>, T> compiler) {
+        Function<String, Descriptor> resolver = name -> {
+            Descriptor held = own.message(name);
+            if (held != null) {
+                return held;
+            }
+            Held registered = holder(name);
+            return registered == null ? null : registered.type();
+        };
+        String sourceType = sourceType(transform);
+        String outputType = outputType(transform);
+        if (resolver.apply(sourceType) == null) {
+            throw CatalogErrors.precondition("source_type " + sourceType + " is not a registered type");
+        }
+        if (resolver.apply(outputType) == null) {
+            throw CatalogErrors.precondition("output_kind.payload_type " + outputType
+                    + " is neither in the definition's types nor a registered type");
+        }
+        return checked(() -> compiler.apply(transform, resolver));
+    }
+
+    /** A message type a registered producer holds, with the fingerprint of the set it is in. */
+    private record Held(Descriptor type, String schemaFingerprint) {
+    }
+
+    /** The message type of a name as a registered connector, hook or transform holds it; null when none does. */
+    private Held holder(String name) {
         for (ConnectorRegistration connector : all(CONNECTORS, ConnectorRegistration.parser())) {
             Descriptor type = types(connector.getSchemaFingerprint()).message(name);
             if (type != null) {
-                return type;
+                return new Held(type, connector.getSchemaFingerprint());
             }
         }
         for (HookRegistration hook : all(HOOKS, HookRegistration.parser())) {
             Descriptor type = types(hook.getTypes()).message(name);
             if (type != null) {
-                return type;
+                return new Held(type, Schemas.fingerprint(hook.getTypes()));
             }
         }
         for (Transform transform : all(TRANSFORMS, Transform.parser())) {
-            Descriptor type = types(transform.getDefinitionCase() == Transform.DefinitionCase.MAPPING
-                    ? transform.getMapping().getTypes()
-                    : transform.getProjection().getTypes()).message(name);
+            Descriptor type = types(definitionTypes(transform)).message(name);
             if (type != null) {
-                return type;
+                return new Held(type, transform.getSchemaFingerprint());
             }
         }
         return null;
@@ -1340,6 +1407,18 @@ public final class Catalog implements AutoCloseable {
         return transform.getDefinitionCase() == Transform.DefinitionCase.MAPPING
                 ? transform.getMapping().getSourceType()
                 : transform.getProjection().getSourceType();
+    }
+
+    private static String outputType(Transform transform) {
+        return transform.getDefinitionCase() == Transform.DefinitionCase.MAPPING
+                ? transform.getMapping().getOutputKind().getPayloadType()
+                : transform.getProjection().getOutputKind().getPayloadType();
+    }
+
+    private static FileDescriptorSet definitionTypes(Transform transform) {
+        return transform.getDefinitionCase() == Transform.DefinitionCase.MAPPING
+                ? transform.getMapping().getTypes()
+                : transform.getProjection().getTypes();
     }
 
     private String text(String table, String key) {

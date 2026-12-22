@@ -114,7 +114,7 @@ final class CoreFixture implements AutoCloseable {
         new SecureRandom().nextBytes(key);
         catalog = Catalog.builder().seal(AesGcmSeal.fromBase64(Base64.getEncoder().encodeToString(key)))
                 .ledger(LedgerPositions.over(ledgerChannel))
-                .endpoints(endpoints).build();
+                .endpoints(endpoints).transformCompiler(new CelTransformCompiler()).build();
         catalog.registerConnector(RegisterConnectorRequest.newBuilder().setEndpoint(endpoint).build());
         catalog.createConnection(CreateConnectionRequest.newBuilder().setConnection(Connection.newBuilder()
                 .setConnectionId(CONNECTION).setConnectorId("fake").setDisplayName("One")

@@ -58,8 +58,8 @@ Project) is signed off as revision 5 and its protos are in this repo's
 `grpc-integration-api` module. `grpc-integration-ledger` implements its two
 ledger services over a ledger kept in memory or in SQLite, and
 `grpc-integration-catalog` implements its `CatalogService` with secrets
-sealed at rest. `grpc-integration-entity` serves the part of
-`EntityService` built so far (`ListActions`, `ProbeConnection`,
+sealed at rest. `grpc-integration-entity` serves its
+`EntityService` (`ListActions`, `ProbeConnection`,
 `DiscoverEntities`, `FetchEntity`, `ReadContent` (content bytes of a
 recorded revision, asked for by revision or by the claim check the core
 puts in `Content.reference` in place of the connector's locator, streamed
@@ -69,15 +69,14 @@ and Extract and watch runs through `StartExtract`, `StartWatch`, `GetRun`,
 `ListRuns`, `WatchRun` and `CancelRun`, with PRE hooks and POST hooks,
 whose outputs the next revision no longer emits are deleted;
 `ReconcileEntities` and `ReconcileEntityScope` after what a run listed in
-full, and `GetLineage`;
+full, and `GetLineage`; `MapEntity` and `ProjectEntity`, which apply a
+stored transform to one recorded revision through protomolt's CEL mapper
+and projection and record the derived entities with their lineage;
 write receipts are stored on the ledger,
 and the changes a custom action answers or a run reads are recorded
 there, and delivered to the sinks bound in the catalog). `grpc-integration-host` is the core process that serves all of
-them on one port (the catalog stores no transform until a
-`TransformCompiler` exists). Both connectors serve `ConnectorService`; the
-rest of `EntityService` (Map and Project) is
-still to build, tracked in
-grpc-confluence issues #11 to #21. Connector payloads travel in it as
+them on one port; its catalog compiles every transform it stores with
+`CelTransformCompiler`. Both connectors serve `ConnectorService`. Connector payloads travel in it as
 `google.protobuf.Any` of types registered through the schema registry; the
 no-`Any` rule below is for the vendor contracts.
 

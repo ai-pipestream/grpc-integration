@@ -192,14 +192,57 @@ class CatalogTransformTest extends CatalogTestBase {
     }
 
     @Test
-    void aCatalogWithoutACompilerStoresNoTransform() throws Exception {
-        try (Catalog bare = Catalog.builder().seal(AesGcmSeal.fromBase64(KEY))
-                .ledger(LedgerPositions.over(ledgerChannel)).endpoints(this::channel).build()) {
-            assertThat(code(() -> bare.putTransform(PutTransformRequest.newBuilder()
-                    .setTransform(mapping("t", "source.body")).build()))).isEqualTo(Status.Code.UNIMPLEMENTED);
-            assertThat(bare.listTransforms(ListTransformsRequest.getDefaultInstance()).getTransformsList())
-                    .isEmpty();
-        }
+    void aDefinitionCompilesAgainstItsOwnAndTheRegisteredTypesWithoutBeingStored() {
+        List<String> resolved = new ArrayList<>();
+
+        String answer = catalog.compileTransform(mapping("", "source.body").build(), (transform, types) -> {
+            resolved.add(types.apply(PAGE).getFullName());
+            resolved.add(types.apply(TEXT).getFullName());
+            resolved.add(String.valueOf(types.apply("fixtures.unknown.Thing")));
+            return transform.getMapping().getId();
+        });
+
+        assertThat(answer).isEqualTo("source.title");
+        assertThat(resolved).containsExactly(PAGE, TEXT, "null");
+        assertThat(ids("")).isEmpty();
+        assertThat(compiler.compiled).as("the caller's compiler ran, not the catalog's").isEmpty();
+        StatusRuntimeException refused = failure(() -> catalog.compileTransform(
+                mapping("", "sorce.body").build(), (transform, types) -> {
+                    throw new IllegalArgumentException("undeclared reference to 'sorce'");
+                }));
+        assertThat(refused.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(refused.getStatus().getDescription()).contains("undeclared reference to 'sorce'");
+        Transform.Builder unknownOutput = mapping("", "source.body");
+        unknownOutput.getMappingBuilder().clearTypes();
+        assertThat(code(() -> catalog.compileTransform(unknownOutput.build(), (transform, types) -> transform)))
+                .isEqualTo(Status.Code.FAILED_PRECONDITION);
+        Transform.Builder noSource = mapping("", "source.body");
+        noSource.getMappingBuilder().clearSourceType();
+        assertThat(code(() -> catalog.compileTransform(noSource.build(), (transform, types) -> transform)))
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(code(() -> catalog.compileTransform(Transform.getDefaultInstance(),
+                (transform, types) -> transform))).isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+
+    @Test
+    void aDefinitionHasTheFingerprintAPutAssignsAndTheSchemaOfTheSetThatHoldsItsOutputType() {
+        Transform.Builder bare = mapping("", "source.body");
+        bare.getMappingBuilder().clearTypes();
+        assertThat(catalog.outputSchemaFingerprint(bare.build())).as("nobody holds the output type").isEmpty();
+
+        Transform stored = put(mapping("page-to-text", "source.body"));
+
+        assertThat(Catalog.transformFingerprint(mapping("", "source.body").setDisplayName("Other").build()))
+                .isEqualTo(stored.getFingerprint());
+        assertThat(Catalog.transformFingerprint(mapping("", "source.title").build()))
+                .isNotEqualTo(stored.getFingerprint());
+        assertThat(catalog.outputSchemaFingerprint(stored)).isEqualTo(stored.getSchemaFingerprint());
+        assertThat(catalog.outputSchemaFingerprint(bare.build())).as("the stored transform holds it")
+                .isEqualTo(stored.getSchemaFingerprint());
+        assertThat(catalog.outputSchemaFingerprint(Transform.newBuilder().setProjection(Projection.newBuilder()
+                .setSourceType(TEXT).setOutputKind(kind("page-copy", PAGE))).build()))
+                .as("the connector holds it")
+                .isEqualTo(catalog.listConnectors().getConnectors(0).getSchemaFingerprint());
     }
 
     @Test

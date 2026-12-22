@@ -135,8 +135,13 @@ final class LineageWalk {
         return false;
     }
 
-    /** The newest entry of the ledger's history that wrote a revision, or else that only offered it. */
-    private Optional<Asset> recorded(EntityRevision revision) {
+    /**
+     * The newest entry of the ledger's history that wrote a revision, or else that only offered it.
+     *
+     * @param revision the revision
+     * @return the entry, or empty when the ledger recorded no such revision
+     */
+    Optional<Asset> recorded(EntityRevision revision) {
         List<Asset> found = new ArrayList<>();
         history(revision.getRef(), entry -> {
             boolean written = entry.getRowVersion() > 0;

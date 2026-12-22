@@ -8,6 +8,8 @@ dependencies {
     api(project(":grpc-integration-api"))
     api(project(":grpc-integration-catalog"))
     implementation(project(":grpc-server-support"))
+    implementation(libs.protomolt.mapper.cel)
+    implementation(libs.protomolt.projection)
     implementation(libs.sqlite.jdbc)
 
     testImplementation(project(":grpc-integration-ledger"))
