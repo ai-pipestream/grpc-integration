@@ -5,13 +5,18 @@ import static org.assertj.core.api.Assertions.assertThat;
 import ai.pipestream.integration.v1.ExtractCompleted;
 import ai.pipestream.integration.v1.Run;
 import ai.pipestream.integration.v1.RunState;
+import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.WatchRunResponse;
 import com.google.protobuf.Timestamp;
 import java.nio.file.Path;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-/** Both run stores keep runs newest first and number each log from 1; SQLite keeps them across a reopen. */
+/**
+ * Both run stores keep runs newest first, number each log from 1 and keep the
+ * markers of a pass since it last began; SQLite keeps them across a reopen.
+ */
 class RunStoreTest {
 
     @TempDir
@@ -32,6 +37,16 @@ class RunStoreTest {
         store.put(run("run-b", 20));
         store.append("run-a", completed("run-a"));
         store.append("run-a", completed("run-a"));
+        store.beginPass("run-a", "conn-1", 5);
+        store.addMarker("run-a", marker("dropped"));
+        store.beginPass("run-a", "conn-1", 7);
+        store.addMarker("run-a", marker("first"));
+        store.addMarker("run-a", marker("second"));
+        store.beginPass("run-b-pass-1", "conn-2", 9);
+    }
+
+    private static ScopeCompleted marker(String snapshotId) {
+        return ScopeCompleted.newBuilder().setSnapshotId(snapshotId).addEnumeratedKinds("page").build();
     }
 
     private static void check(RunStore store) {
@@ -43,6 +58,10 @@ class RunStoreTest {
         assertThat(store.after("run-a", 1, 10)).extracting(WatchRunResponse::getSequence).containsExactly(2L);
         assertThat(store.after("run-a", 0, 1)).hasSize(1);
         assertThat(store.after("run-b", 0, 10)).isEmpty();
+        assertThat(store.pass("run-a")).contains(new RunStore.Pass("run-a", "conn-1", 7,
+                List.of(marker("first"), marker("second"))));
+        assertThat(store.pass("run-b-pass-1")).contains(new RunStore.Pass("run-b-pass-1", "conn-2", 9, List.of()));
+        assertThat(store.pass("run-b")).isEmpty();
     }
 
     @Test

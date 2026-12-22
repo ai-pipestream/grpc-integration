@@ -3,6 +3,7 @@ package ai.pipestream.integration.entity;
 import ai.pipestream.integration.v1.BeginPassRequest;
 import ai.pipestream.integration.v1.Change;
 import ai.pipestream.integration.v1.Checkpoint;
+import ai.pipestream.integration.v1.ConnectorRegistration;
 import ai.pipestream.integration.v1.EntityError;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.ExtractEvent;
@@ -12,13 +13,9 @@ import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
 import ai.pipestream.integration.v1.MarkAssetSeenRequest;
 import ai.pipestream.integration.v1.PutCheckpointRequest;
 import ai.pipestream.integration.v1.PutCheckpointResponse;
-import ai.pipestream.integration.v1.ReconcileRequest;
-import ai.pipestream.integration.v1.ReconcileScopeRequest;
 import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.ScopeCursor;
 import ai.pipestream.integration.v1.WatchRunResponse;
-import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,7 +25,8 @@ import java.util.Map;
  * recording each change, marking the row of an entity error seen,
  * reconciling what the pass listed in full and merging its cursors into the
  * checkpoint. Every frame is appended to the run's log; counts go to the run
- * and to the pass.
+ * and to the pass. Where a pass began and its scope markers are kept in the
+ * run store.
  */
 final class PassSteps {
 
@@ -39,7 +37,6 @@ final class PassSteps {
         private final EntityRecorder.Source source;
         private final PostHooks.Trigger trigger;
         private final long begin;
-        private final List<ScopeCompleted> markers = new ArrayList<>();
         private final Map<String, Long> counts = new LinkedHashMap<>();
         private int errors;
 
@@ -92,6 +89,7 @@ final class PassSteps {
     private final LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite;
     private final LedgerServiceGrpc.LedgerServiceBlockingStub ledger;
     private final RunLog log;
+    private final MarkerReconciler reconciler;
 
     /**
      * Creates the steps.
@@ -110,10 +108,11 @@ final class PassSteps {
         this.ledgerWrite = ledgerWrite;
         this.ledger = ledger;
         this.log = log;
+        this.reconciler = new MarkerReconciler(ledgerWrite, recorder);
     }
 
     /**
-     * Begins a pass on the ledger and sets the run's begin_position to it.
+     * Begins a pass on the ledger, keeps its position and sets the run's begin_position to it.
      *
      * @param run the run
      * @param source what the pass's changes are recorded under
@@ -123,6 +122,7 @@ final class PassSteps {
     Pass begin(ActiveRun run, EntityRecorder.Source source, PostHooks.Trigger trigger) {
         long begin = ledgerWrite.beginPass(BeginPassRequest.newBuilder().setConnectionId(source.connectionId())
                 .setRunId(source.runId()).build()).getPosition();
+        log.store().beginPass(source.runId(), source.connectionId(), begin);
         run.update(builder -> builder.setBeginPosition(begin));
         return new Pass(run, source, trigger, begin);
     }
@@ -190,13 +190,13 @@ final class PassSteps {
     }
 
     /**
-     * Logs a scope marker and keeps it for the pass's reconcile.
+     * Logs a scope marker and keeps it for the reconciles after the pass.
      *
      * @param pass the pass
      * @param marker the marker
      */
     void marker(Pass pass, ScopeCompleted marker) {
-        pass.markers.add(marker);
+        log.store().addMarker(pass.passRunId(), marker);
         frame(pass.run, ExtractEvent.newBuilder().setScopeCompleted(marker).build());
     }
 
@@ -219,29 +219,13 @@ final class PassSteps {
      * @return the rows marked deleted
      */
     int reconcile(Pass pass, boolean all) {
-        String connectionId = pass.source.connectionId();
+        ConnectorRegistration registration = pass.source.registration();
+        RunStore.Pass kept = log.store().pass(pass.passRunId()).orElseThrow();
         int deleted = 0;
-        for (ScopeCompleted marker : pass.markers) {
-            if (marker.getEnumeratedKindsCount() == 0 || !(all || marker.getReswept())) {
-                continue;
-            }
-            if (marker.hasScope()) {
-                ReconcileScopeRequest.Builder scoped = ReconcileScopeRequest.newBuilder()
-                        .setConnectionId(connectionId).setRunId(pass.passRunId())
-                        .addAllKinds(marker.getEnumeratedKindsList()).setScope(marker.getScope())
-                        .setBeginPosition(pass.begin);
-                if (marker.hasStartedAt()) {
-                    scoped.setObservedAt(marker.getStartedAt());
-                }
-                deleted += drain(ledgerWrite.reconcileScope(scoped.build()));
-            } else {
-                ReconcileRequest.Builder whole = ReconcileRequest.newBuilder().setConnectionId(connectionId)
-                        .setRunId(pass.passRunId()).addAllKinds(marker.getEnumeratedKindsList())
-                        .setBeginPosition(pass.begin);
-                if (marker.hasStartedAt()) {
-                    whole.setObservedAt(marker.getStartedAt());
-                }
-                deleted += drain(ledgerWrite.reconcile(whole.build()));
+        for (ScopeCompleted marker : kept.markers()) {
+            List<String> listed = MarkerReconciler.listed(registration, marker);
+            if (!listed.isEmpty() && (all || marker.getReswept())) {
+                deleted += reconciler.reconcile(registration, kept, marker, listed);
             }
         }
         return deleted;
@@ -258,14 +242,5 @@ final class PassSteps {
         return ledgerWrite.putCheckpoint(PutCheckpointRequest.newBuilder().setBeginPosition(pass.begin)
                 .setCheckpoint(Checkpoint.newBuilder().setConnectionId(pass.source.connectionId())
                         .setRunId(pass.passRunId()).addAllCursors(cursors)).build());
-    }
-
-    private static int drain(Iterator<?> rows) {
-        int count = 0;
-        while (rows.hasNext()) {
-            rows.next();
-            count++;
-        }
-        return count;
     }
 }

@@ -1,6 +1,7 @@
 package ai.pipestream.integration.entity;
 
 import ai.pipestream.integration.v1.Run;
+import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.WatchRunResponse;
 import com.google.protobuf.InvalidProtocolBufferException;
 import java.sql.Connection;
@@ -14,7 +15,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
-/** A {@link RunStore} in two tables of a SQLite database: the runs and their logs. */
+/** A {@link RunStore} in a SQLite database: a table each for the runs, their logs, their passes and the markers. */
 final class SqliteRunStore implements RunStore {
 
     private final Connection db;
@@ -50,6 +51,21 @@ final class SqliteRunStore implements RunStore {
                           seq INTEGER NOT NULL,
                           payload BLOB NOT NULL,
                           PRIMARY KEY (run_id, seq)
+                        )
+                        """);
+                statement.execute("""
+                        CREATE TABLE IF NOT EXISTS run_passes (
+                          pass_run_id TEXT PRIMARY KEY,
+                          connection_id TEXT NOT NULL,
+                          begin_position INTEGER NOT NULL
+                        )
+                        """);
+                statement.execute("""
+                        CREATE TABLE IF NOT EXISTS run_pass_markers (
+                          pass_run_id TEXT NOT NULL,
+                          seq INTEGER NOT NULL,
+                          payload BLOB NOT NULL,
+                          PRIMARY KEY (pass_run_id, seq)
                         )
                         """);
             }
@@ -154,6 +170,64 @@ final class SqliteRunStore implements RunStore {
             }
         } catch (SQLException | InvalidProtocolBufferException e) {
             throw failed("read a run's log", e);
+        }
+    }
+
+    /** Drops the markers kept under the id before the new position is stored, so no marker is ever read with it. */
+    @Override
+    public synchronized void beginPass(String passRunId, String connectionId, long beginPosition) {
+        try (PreparedStatement markers = db.prepareStatement("DELETE FROM run_pass_markers WHERE pass_run_id = ?");
+                PreparedStatement pass = db.prepareStatement("""
+                        INSERT INTO run_passes (pass_run_id, connection_id, begin_position) VALUES (?, ?, ?)
+                        ON CONFLICT (pass_run_id) DO UPDATE SET connection_id = excluded.connection_id,
+                          begin_position = excluded.begin_position
+                        """)) {
+            markers.setString(1, passRunId);
+            markers.executeUpdate();
+            pass.setString(1, passRunId);
+            pass.setString(2, connectionId);
+            pass.setLong(3, beginPosition);
+            pass.executeUpdate();
+        } catch (SQLException e) {
+            throw failed("begin a pass", e);
+        }
+    }
+
+    @Override
+    public synchronized void addMarker(String passRunId, ScopeCompleted marker) {
+        try (PreparedStatement statement = db.prepareStatement("""
+                INSERT INTO run_pass_markers (pass_run_id, seq, payload)
+                SELECT ?, COALESCE(MAX(seq), 0) + 1, ? FROM run_pass_markers WHERE pass_run_id = ?
+                """)) {
+            statement.setString(1, passRunId);
+            statement.setBytes(2, marker.toByteArray());
+            statement.setString(3, passRunId);
+            statement.executeUpdate();
+        } catch (SQLException e) {
+            throw failed("keep a marker of a pass", e);
+        }
+    }
+
+    @Override
+    public synchronized Optional<Pass> pass(String passRunId) {
+        try (PreparedStatement pass = db.prepareStatement(
+                "SELECT connection_id, begin_position FROM run_passes WHERE pass_run_id = ?");
+                PreparedStatement markers = db.prepareStatement(
+                        "SELECT payload FROM run_pass_markers WHERE pass_run_id = ? ORDER BY seq")) {
+            pass.setString(1, passRunId);
+            markers.setString(1, passRunId);
+            try (ResultSet begun = pass.executeQuery(); ResultSet sent = markers.executeQuery()) {
+                if (!begun.next()) {
+                    return Optional.empty();
+                }
+                List<ScopeCompleted> kept = new ArrayList<>();
+                while (sent.next()) {
+                    kept.add(ScopeCompleted.parseFrom(sent.getBytes(1)));
+                }
+                return Optional.of(new Pass(passRunId, begun.getString(1), begun.getLong(2), kept));
+            }
+        } catch (SQLException | InvalidProtocolBufferException e) {
+            throw failed("read a pass", e);
         }
     }
 

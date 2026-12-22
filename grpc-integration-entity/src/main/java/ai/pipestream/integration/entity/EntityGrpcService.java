@@ -20,6 +20,8 @@ import ai.pipestream.integration.v1.EntityServiceGrpc;
 import ai.pipestream.integration.v1.FetchEntityRequest;
 import ai.pipestream.integration.v1.FetchEntityResponse;
 import ai.pipestream.integration.v1.FetchRequest;
+import ai.pipestream.integration.v1.GetLineageRequest;
+import ai.pipestream.integration.v1.GetLineageResponse;
 import ai.pipestream.integration.v1.GetRunRequest;
 import ai.pipestream.integration.v1.GetRunResponse;
 import ai.pipestream.integration.v1.HookRegistration;
@@ -41,6 +43,10 @@ import ai.pipestream.integration.v1.ProbeRequest;
 import ai.pipestream.integration.v1.ProbeResponse;
 import ai.pipestream.integration.v1.ReadContentRequest;
 import ai.pipestream.integration.v1.ReadContentResponse;
+import ai.pipestream.integration.v1.ReconcileEntitiesRequest;
+import ai.pipestream.integration.v1.ReconcileEntitiesResponse;
+import ai.pipestream.integration.v1.ReconcileEntityScopeRequest;
+import ai.pipestream.integration.v1.ReconcileEntityScopeResponse;
 import ai.pipestream.integration.v1.StartExtractRequest;
 import ai.pipestream.integration.v1.StartExtractResponse;
 import ai.pipestream.integration.v1.StartWatchRequest;
@@ -69,11 +75,13 @@ import java.util.function.Function;
  * their receipts on the ledger, and the changes a custom action answers are
  * recorded there. Extract and watch runs record their passes on the ledger
  * and log every frame in a {@link RunStore}. POST hooks run on every
- * recorded connector change of a run or a custom action. {@code ListActions} lists the
+ * recorded connector change of a run or a custom action. What a pass listed
+ * in full can be reconciled after it, and the lineage of a recorded revision
+ * is read from the ledger. {@code ListActions} lists the
  * actions whose rpc this service serves: probe, discover, extract, fetch,
- * write, watch and custom actions. {@code ReadContent} streams the content
- * bytes of a recorded revision; it runs no hook, and a hook may call it. The
- * other rpcs answer UNIMPLEMENTED.
+ * reconcile, write, watch and custom actions. {@code ReadContent} streams the
+ * content bytes of a recorded revision; it runs no hook, and a hook may call
+ * it. The other rpcs answer UNIMPLEMENTED.
  * Once started, the recorded rows are delivered to the sinks bound in the
  * catalog.
  */
@@ -103,6 +111,8 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     private final WriteEntities writes;
     private final RunLog runLog;
     private final Runs runs;
+    private final Reconciles reconciles;
+    private final LineageWalk lineage;
     private final SinkDeliveries deliveries;
     private final ContentReads contentReads;
 
@@ -134,6 +144,9 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         AccessRefresh accessRefresh = new AccessRefresh(catalog, LedgerWriteServiceGrpc.newBlockingStub(ledger));
         this.runs = new Runs(connectors, hooks, postHooks, recorder, LedgerWriteServiceGrpc.newBlockingStub(ledger),
                 LedgerServiceGrpc.newBlockingStub(ledger), LedgerServiceGrpc.newStub(ledger), runLog, accessRefresh);
+        this.reconciles = new Reconciles(connectors, hooks, runs,
+                new MarkerReconciler(LedgerWriteServiceGrpc.newBlockingStub(ledger), recorder));
+        this.lineage = new LineageWalk(LedgerServiceGrpc.newBlockingStub(ledger));
         this.deliveries = new SinkDeliveries(catalog, connectors, recorder, postHooks, payloads,
                 LedgerServiceGrpc.newBlockingStub(ledger), LedgerServiceGrpc.newStub(ledger),
                 LedgerWriteServiceGrpc.newBlockingStub(ledger), accessRefresh, SinkDeliveries.DEFAULT_POLL);
@@ -196,7 +209,11 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         actions.add(ActionDescriptor.newBuilder().setAction(Action.ACTION_PROBE)
                 .setScope(ActionScope.ACTION_SCOPE_CONNECTION).setRpc(rpc(Action.ACTION_PROBE)).build());
         for (Action action : List.of(Action.ACTION_DISCOVER, Action.ACTION_EXTRACT, Action.ACTION_FETCH,
-                Action.ACTION_WRITE, Action.ACTION_WATCH)) {
+                Action.ACTION_RECONCILE, Action.ACTION_WRITE, Action.ACTION_WATCH)) {
+            if (action == Action.ACTION_RECONCILE) {
+                actions.add(reconcile(kind, subject));
+                continue;
+            }
             Optional<ActionSupport> support = kind.getActionsList().stream()
                     .filter(declared -> declared.getAction() == action).findFirst();
             if (support.isPresent()) {
@@ -224,8 +241,21 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         return actions;
     }
 
+    /** RECONCILE, which the core runs on every kind: by scope for a scoped kind, over the connection for any other. */
+    private ActionDescriptor reconcile(EntityKind kind, KindRef subject) {
+        return ActionDescriptor.newBuilder().setAction(Action.ACTION_RECONCILE)
+                .setScope(ActionScope.ACTION_SCOPE_CONNECTION)
+                .setRpc(rpc(kind.getScoped() ? EntityServiceGrpc.getReconcileEntityScopeMethod()
+                        : EntityServiceGrpc.getReconcileEntitiesMethod()))
+                .setCore(true).setHookable(true).addAllHookIds(hookIds(subject, Action.ACTION_RECONCILE, ""))
+                .build();
+    }
+
     private static String rpc(Action action) {
-        MethodDescriptor<?, ?> method = SERVED.get(action);
+        return rpc(SERVED.get(action));
+    }
+
+    private static String rpc(MethodDescriptor<?, ?> method) {
         return method.getServiceName() + "." + method.getBareMethodName();
     }
 
@@ -417,6 +447,40 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         try {
             HookChain.refuseReentry("CancelRun");
             observer.onNext(CancelRunResponse.newBuilder().setRun(runs.cancel(request.getRunId())).build());
+            observer.onCompleted();
+        } catch (RuntimeException e) {
+            EntityErrors.fail(observer, e);
+        }
+    }
+
+    @Override
+    public void reconcileEntities(ReconcileEntitiesRequest request,
+            StreamObserver<ReconcileEntitiesResponse> observer) {
+        try {
+            HookChain.refuseReentry("ReconcileEntities");
+            observer.onNext(reconciles.entities(request));
+            observer.onCompleted();
+        } catch (RuntimeException e) {
+            EntityErrors.fail(observer, e);
+        }
+    }
+
+    @Override
+    public void reconcileEntityScope(ReconcileEntityScopeRequest request,
+            StreamObserver<ReconcileEntityScopeResponse> observer) {
+        try {
+            HookChain.refuseReentry("ReconcileEntityScope");
+            observer.onNext(reconciles.scope(request));
+            observer.onCompleted();
+        } catch (RuntimeException e) {
+            EntityErrors.fail(observer, e);
+        }
+    }
+
+    @Override
+    public void getLineage(GetLineageRequest request, StreamObserver<GetLineageResponse> observer) {
+        try {
+            observer.onNext(lineage.walk(request));
             observer.onCompleted();
         } catch (RuntimeException e) {
             EntityErrors.fail(observer, e);

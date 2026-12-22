@@ -66,6 +66,8 @@ no content), `WriteEntity`, `InvokeEntityAction`,
 and Extract and watch runs through `StartExtract`, `StartWatch`, `GetRun`,
 `ListRuns`, `WatchRun` and `CancelRun`, with PRE hooks and POST hooks,
 whose outputs the next revision no longer emits are deleted;
+`ReconcileEntities` and `ReconcileEntityScope` after what a run listed in
+full, and `GetLineage`;
 write receipts are stored on the ledger,
 and the changes a custom action answers or a run reads are recorded
 there, and delivered to the sinks bound in the catalog). `grpc-integration-host` is the core process that serves all of

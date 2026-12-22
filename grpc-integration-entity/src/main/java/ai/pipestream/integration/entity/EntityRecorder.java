@@ -191,7 +191,7 @@ final class EntityRecorder {
         if (change.getOperation() == ChangeOperation.CHANGE_OPERATION_DELETE) {
             List<Recorded> marked = delete(source, change);
             for (Recorded row : marked) {
-                if (role(source, row.change().getEntity().getRef().getKind()) == KindRole.KIND_ROLE_ACCESS_CONTROL
+                if (accessControl(source.registration(), row.change().getEntity().getRef().getKind())
                         && row.change().getRowVersion() > 0) {
                     refreshAccess(row.change().getEntity().getRef());
                 }
@@ -214,10 +214,25 @@ final class EntityRecorder {
         } while (page.getMore() && page.getAssetsCount() > 0);
     }
 
-    private static KindRole role(Source source, String kind) {
-        return source.registration().getConnector().getKindsList().stream()
-                .filter(declared -> declared.getKind().equals(kind)).findFirst()
-                .map(EntityKind::getRole).orElse(KindRole.KIND_ROLE_UNSPECIFIED);
+    /**
+     * Refreshes the access of the rows guarded by the access controls among
+     * the rows a reconcile marked deleted.
+     *
+     * @param registration the connector of the rows
+     * @param deleted the entities whose rows were marked
+     * @throws StatusRuntimeException when the ledger fails
+     */
+    void reconciled(ConnectorRegistration registration, List<EntityRef> deleted) {
+        for (EntityRef entity : deleted) {
+            if (accessControl(registration, entity.getKind())) {
+                refreshAccess(entity);
+            }
+        }
+    }
+
+    private static boolean accessControl(ConnectorRegistration registration, String kind) {
+        return registration.getConnector().getKindsList().stream().anyMatch(declared ->
+                declared.getKind().equals(kind) && declared.getRole() == KindRole.KIND_ROLE_ACCESS_CONTROL);
     }
 
     /**
