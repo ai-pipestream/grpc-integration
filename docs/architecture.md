@@ -93,6 +93,24 @@ catalog holds connectors, hooks, sinks, sink bindings and connections.
 Secrets of connections and bindings are sealed and write-only: the
 catalog never returns them.
 
+## Content
+
+The core stores no referenced content bytes. When it records an entity whose
+`Content` has a `reference`, it replaces the connector's value (often a
+short-lived download locator) with a claim check (`ClaimChecks`): a version
+prefix and the base64url form of the `EntityRevision`. So the row, the kept
+envelope, the run log, the hooks and the sinks all hold the claim check, and
+the locator is in none of them. `ReadContent` reads a claim check as the
+revision it names, through the connector's `Fetch` and the saved connection;
+it grants nothing a read by revision does not. The reference is no part of
+the fingerprint, so a source whose locator differs on every read keeps its
+revision.
+
+An entity the core passes on without recording it (`DiscoverEntities`,
+`FetchEntity`) carries no reference. A derived entity holds its content
+inline or carries the claim check of its source, which is all the core can
+read for it; a hook that sends any other reference fails.
+
 ## OKF sink
 
 The OKF sink keeps what it has accepted in its own SQLite database

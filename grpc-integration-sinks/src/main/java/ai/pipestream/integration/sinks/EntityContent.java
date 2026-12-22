@@ -1,7 +1,6 @@
 package ai.pipestream.integration.sinks;
 
 import ai.pipestream.integration.v1.Entity;
-import ai.pipestream.integration.v1.EntityRevision;
 import ai.pipestream.integration.v1.EntityServiceGrpc;
 import ai.pipestream.integration.v1.ReadContentRequest;
 import ai.pipestream.integration.v1.ReadContentResponse;
@@ -39,7 +38,7 @@ interface EntityContent extends AutoCloseable {
 
     /**
      * Reads inline bytes from the entity and referenced bytes through
-     * {@code EntityService.ReadContent} at the delivered revision, one
+     * {@code EntityService.ReadContent} by the entity's claim check, one
      * response at a time. A refused read fails with the core's status; a
      * frame larger than the sink accepts fails with FAILED_PRECONDITION, so
      * the core does not send the delivery again.
@@ -63,8 +62,7 @@ interface EntityContent extends AutoCloseable {
                 Context caller = call.attach();
                 try {
                     Iterator<ReadContentResponse> frames = entities.readContent(ReadContentRequest.newBuilder()
-                            .setRevision(EntityRevision.newBuilder().setRef(entity.getRef())
-                                    .setRevisionId(entity.getRevisionId())).build());
+                            .setReference(entity.getContent().getReference()).build());
                     while (frames.hasNext()) {
                         ReadContentResponse frame = frames.next();
                         if (frame.hasChunk()) {

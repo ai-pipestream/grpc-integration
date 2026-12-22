@@ -12,6 +12,8 @@ import ai.pipestream.integration.v1.ConnectorServiceGrpc;
 import ai.pipestream.integration.v1.Content;
 import ai.pipestream.integration.v1.DescribeRequest;
 import ai.pipestream.integration.v1.DescribeResponse;
+import ai.pipestream.integration.v1.DiscoverRequest;
+import ai.pipestream.integration.v1.DiscoverResponse;
 import ai.pipestream.integration.v1.Entity;
 import ai.pipestream.integration.v1.EntityKind;
 import ai.pipestream.integration.v1.EntityRef;
@@ -67,7 +69,8 @@ class ReadContentTest {
             .addFile(Duration.getDescriptor().getFile().toProto())
             .addFile(Timestamp.getDescriptor().getFile().toProto()).build();
     private static final Timestamp SECRET = Timestamp.newBuilder().setSeconds(4242).build();
-    private static final Timestamp READ_AT = Timestamp.newBuilder().setSeconds(1_800_000_000L).build();
+    /** When every entity was read. */
+    static final Timestamp READ_AT = Timestamp.newBuilder().setSeconds(1_800_000_000L).build();
     /** The size of the chunks the connector streams. */
     private static final int CHUNK = 1000;
 
@@ -93,7 +96,7 @@ class ReadContentTest {
      * @param completed false when Fetch ends without its completed frame
      * @param declaredSha256 the digest the completed frame declares; null = the true one
      */
-    private record Upstream(Entity entity, ByteString bytes, int failAfterChunks, boolean completed,
+    record Upstream(Entity entity, ByteString bytes, int failAfterChunks, boolean completed,
             String declaredSha256) {
 
         Upstream(Entity entity, ByteString bytes) {
@@ -105,9 +108,9 @@ class ReadContentTest {
      * Kinds {@code file} (current revision only) and {@code page} (fetches a revision by id). Extract
      * streams {@link #extractFrames}; Fetch answers {@link #upstream} by native id, or by
      * {@code <native id>@<revision>} when the request names a revision, as an envelope, chunks of
-     * {@value #CHUNK} bytes and a completed frame.
+     * {@value #CHUNK} bytes and a completed frame. Discover answers every entity of {@link #upstream}.
      */
-    private static final class ContentConnector extends ConnectorServiceGrpc.ConnectorServiceImplBase {
+    static final class ContentConnector extends ConnectorServiceGrpc.ConnectorServiceImplBase {
 
         final List<FetchRequest> fetches = new CopyOnWriteArrayList<>();
         final Map<String, Upstream> upstream = new ConcurrentHashMap<>();
@@ -133,6 +136,13 @@ class ReadContentTest {
         @Override
         public void extract(ExtractRequest request, StreamObserver<ExtractResponse> observer) {
             extractFrames.forEach(event -> observer.onNext(ExtractResponse.newBuilder().setEvent(event).build()));
+            observer.onCompleted();
+        }
+
+        @Override
+        public void discover(DiscoverRequest request, StreamObserver<DiscoverResponse> observer) {
+            upstream.values().forEach(held -> observer.onNext(DiscoverResponse.newBuilder().setEntity(held.entity())
+                    .build()));
             observer.onCompleted();
         }
 
@@ -198,7 +208,7 @@ class ReadContentTest {
         }
     }
 
-    private static String sha256(ByteString bytes) {
+    static String sha256(ByteString bytes) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray()));
         } catch (java.security.NoSuchAlgorithmException e) {
@@ -207,7 +217,7 @@ class ReadContentTest {
     }
 
     /** Bytes that differ from one position to the next and from one seed to another. */
-    private static ByteString bytes(int size, int seed) {
+    static ByteString bytes(int size, int seed) {
         byte[] bytes = new byte[size];
         for (int i = 0; i < size; i++) {
             bytes[i] = (byte) (i * 31 + seed);
@@ -215,7 +225,7 @@ class ReadContentTest {
         return ByteString.copyFrom(bytes);
     }
 
-    private static EntityRef ref(String kind, String nativeId) {
+    static EntityRef ref(String kind, String nativeId) {
         return EntityRef.newBuilder().setConnectorId("fake").setConnectionId(CoreFixture.CONNECTION).setKind(kind)
                 .setNativeId(nativeId).build();
     }
@@ -254,7 +264,7 @@ class ReadContentTest {
         assertThat(log.getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
     }
 
-    private static Change upsert(Entity entity) {
+    static Change upsert(Entity entity) {
         return Change.newBuilder().setChangeId("c-" + entity.getRef().getNativeId())
                 .setOperation(ChangeOperation.CHANGE_OPERATION_UPSERT).setEntity(entity).setOccurredAt(READ_AT)
                 .build();
@@ -284,6 +294,12 @@ class ReadContentTest {
     private static ReadContentRequest.Builder revision(EntityRef ref, String revisionId) {
         return ReadContentRequest.newBuilder().setRevision(EntityRevision.newBuilder().setRef(ref)
                 .setRevisionId(revisionId));
+    }
+
+    /** The read by the claim check a recorded row carries. */
+    private static ReadContentRequest.Builder claimCheck(Asset row) {
+        assertThat(row.getContent().hasReference()).isTrue();
+        return ReadContentRequest.newBuilder().setReference(row.getContent().getReference());
     }
 
     private Read read(ReadContentRequest.Builder request) {
@@ -479,15 +495,113 @@ class ReadContentTest {
     }
 
     @Test
-    void theCoreHoldsNothingUnderAClaimCheck() {
-        ByteString bytes = bytes(100, 12);
+    void aClaimCheckIsReadAsTheRevisionItNames() {
+        ByteString bytes = bytes(4500, 12);
+        Asset row = recorded(file("F1", 1, bytes), bytes);
+
+        Read read = read(claimCheck(row));
+
+        assertThat(read.failure()).isNull();
+        assertThat(read.bytes()).isEqualTo(bytes);
+        assertThat(read.header()).isEqualTo(read(revision(row.getRef(), row.getRevisionId())).header())
+                .isEqualTo(Content.newBuilder().setMediaType("application/pdf").setSizeBytes(4500)
+                        .setSha256(sha256(bytes)).build());
+        assertThat(connector.fetches).hasSize(2);
+        assertThat(connector.fetches.get(0)).isEqualTo(connector.fetches.get(1));
+        assertThat(read(claimCheck(row).setOffset(950).setLength(1200)).bytes())
+                .isEqualTo(bytes.substring(950, 2150));
+        assertThat(read(claimCheck(row).setOffset(3999)).bytes()).isEqualTo(bytes.substring(3999));
+        assertThat(read(claimCheck(row).setOffset(4501)).code()).isEqualTo(Status.Code.OUT_OF_RANGE);
+        assertThat(read(claimCheck(row).setOffset(-1)).code()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+
+    @Test
+    void aClaimCheckOfAPastRevisionIsServedOnlyForAKindThatFetchesOne() throws Exception {
+        ByteString first = bytes(1500, 20);
+        Asset oldFile = recorded(file("F1", 1, first), first);
+        Asset oldPage = recorded(page("P1", "v1", first), first);
+        ByteString second = bytes(1500, 21);
+        Asset file = recorded(file("F1", 2, second), second);
+        Asset page = recorded(page("P1", "v2", second), second);
+        connector.fetches.clear();
+
+        Read refused = read(claimCheck(oldFile));
+        assertThat(refused.code()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+        assertThat(refused.errorInfo().getReason()).isEqualTo("CONTENT_UNAVAILABLE");
+        assertThat(refused.errorInfo().getMetadataMap()).containsEntry("current_revision_id", file.getRevisionId());
+        assertThat(refused.headers()).isEmpty();
+        assertThat(connector.fetches).isEmpty();
+        assertThat(read(claimCheck(oldPage)).bytes()).isEqualTo(first);
+        assertThat(read(claimCheck(page)).bytes()).isEqualTo(second);
+        assertThat(connector.fetches).extracting(FetchRequest::getRevisionId).containsExactly("v1", "v2");
+    }
+
+    @Test
+    void aClaimCheckIsUnavailableOnceTheSourceMovedOnOrTheEntityIsDeleted() throws Exception {
+        ByteString bytes = bytes(2000, 22);
+        Asset row = recorded(file("F1", 1, bytes), bytes);
+        ByteString changed = bytes(2000, 23);
+        connector.upstream.put("F1", new Upstream(file("F1", 2, changed), changed));
+
+        Read moved = read(claimCheck(row));
+        assertThat(moved.code()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+        assertThat(moved.errorInfo().getReason()).isEqualTo("CONTENT_UNAVAILABLE");
+        assertThat(moved.headers()).isEmpty();
+        assertThat(moved.bytes()).isEmpty();
+
+        record(delete(row.getRef()));
+        connector.fetches.clear();
+        Read deleted = read(claimCheck(row));
+        assertThat(deleted.code()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+        assertThat(deleted.errorInfo().getReason()).isEqualTo("CONTENT_UNAVAILABLE");
+        assertThat(connector.fetches).isEmpty();
+    }
+
+    @Test
+    void bytesThatAreNotTheDeclaredOnesEndAReadByClaimCheckWithDataLoss() {
+        ByteString bytes = bytes(2500, 24);
+        Asset row = recorded(file("F1", 1, bytes), bytes);
+        connector.upstream.put("F1", new Upstream(file("F1", 1, bytes), bytes.substring(0, 2400)));
+
+        assertThat(read(claimCheck(row)).code()).isEqualTo(Status.Code.DATA_LOSS);
+    }
+
+    @Test
+    void aReferenceThatIsNoClaimCheckOfTheCoreIsInvalid() {
+        ByteString bytes = bytes(100, 25);
+        Asset row = recorded(file("F1", 1, bytes), bytes);
+        String claimCheck = row.getContent().getReference();
+        connector.fetches.clear();
+
+        for (String reference : List.of("", "https://files.example/F1?tempauth=s3cr3t", "s3cr3t",
+                claimCheck.substring(0, claimCheck.length() - 1), claimCheck.substring(0, claimCheck.length() / 2),
+                claimCheck + "A", claimCheck + "=", "cc2." + claimCheck.substring(4), claimCheck.substring(4),
+                "cc1.B" + claimCheck.substring(5))) {
+            Read read = read(ReadContentRequest.newBuilder().setReference(reference));
+
+            assertThat(read.code()).as(reference).isEqualTo(Status.Code.INVALID_ARGUMENT);
+            assertThat(read.failure()).hasMessageContaining("reference").message().doesNotContain("s3cr3t");
+            assertThat(read.headers()).isEmpty();
+        }
+        assertThat(connector.fetches).isEmpty();
+    }
+
+    @Test
+    void aClaimCheckForSomethingElseIsAnsweredLikeAReadOfThatRevision() throws Exception {
+        ByteString bytes = bytes(100, 26);
         Asset row = recorded(file("F1", 1, bytes), bytes);
         connector.fetches.clear();
 
-        Read read = read(ReadContentRequest.newBuilder().setReference(row.getContent().getReference()));
-
-        assertThat(read.code()).isEqualTo(Status.Code.NOT_FOUND);
-        assertThat(read.failure()).hasMessageContaining("by revision");
+        Read otherRevision = read(ReadContentRequest.newBuilder()
+                .setReference(ClaimChecks.mint(row.getRef(), "f".repeat(64))));
+        assertThat(otherRevision.code()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+        assertThat(otherRevision.errorInfo().getReason()).isEqualTo("CONTENT_UNAVAILABLE");
+        assertThat(read(ReadContentRequest.newBuilder().setReference(ClaimChecks.mint(ref("file", "nope"), "r1")))
+                .code()).isEqualTo(Status.Code.NOT_FOUND);
+        Read otherConnector = read(ReadContentRequest.newBuilder().setReference(ClaimChecks.mint(
+                row.getRef().toBuilder().setConnectorId("other").build(), row.getRevisionId())));
+        assertThat(otherConnector.code()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(otherConnector.failure()).hasMessageContaining("reference.connector_id");
         assertThat(connector.fetches).isEmpty();
     }
 
@@ -587,5 +701,7 @@ class ReadContentTest {
 
         assertThat(read.failure()).isNull();
         assertThat(read.bytes()).isEqualTo(bytes);
+        assertThat(read(core.stub.withInterceptors(MetadataUtils.newAttachHeadersInterceptor(chain)),
+                claimCheck(row)).bytes()).isEqualTo(bytes);
     }
 }

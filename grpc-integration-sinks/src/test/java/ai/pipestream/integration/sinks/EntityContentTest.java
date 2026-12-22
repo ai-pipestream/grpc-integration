@@ -40,17 +40,20 @@ class EntityContentTest {
     private final CountDownLatch cancelled = new CountDownLatch(1);
     private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
 
-    /** A core whose content is the six bytes "abcdef", in two chunks; the read of "endless" sends one byte and never ends. */
+    /**
+     * A core whose content is the six bytes "abcdef", in two chunks; the claim check "gone" is refused, and the read
+     * of "endless" sends one byte and never ends.
+     */
     private final class Core extends EntityServiceGrpc.EntityServiceImplBase {
 
         @Override
         public void readContent(ReadContentRequest request, StreamObserver<ReadContentResponse> out) {
             requests.add(request);
-            if (request.getRevision().getRef().getNativeId().equals("gone")) {
+            if (request.getReference().equals("gone")) {
                 out.onError(Status.NOT_FOUND.withDescription("no such revision").asRuntimeException());
                 return;
             }
-            if (request.getRevision().getRef().getNativeId().equals("endless")) {
+            if (request.getReference().equals("endless")) {
                 ((ServerCallStreamObserver<ReadContentResponse>) out).setOnCancelHandler(cancelled::countDown);
                 out.onNext(ReadContentResponse.newBuilder().setChunk(ByteString.copyFromUtf8("a")).build());
                 return;
@@ -81,7 +84,7 @@ class EntityContentTest {
     }
 
     @Test
-    void referencedBytesAreReadAtTheDeliveredRevision() throws Exception {
+    void referencedBytesAreReadByTheClaimCheckOfTheDeliveredEntity() throws Exception {
         List<String> writes = new ArrayList<>();
         boolean read = content.read(entity("f1", Content.newBuilder().setReference("claim").build()),
                 new OutputStream() {
@@ -98,10 +101,7 @@ class EntityContentTest {
 
         assertThat(read).isTrue();
         assertThat(writes).as("each chunk as it came").containsExactly("abc", "def");
-        assertThat(requests).singleElement().satisfies(request -> {
-            assertThat(request.getRevision().getRef().getNativeId()).isEqualTo("f1");
-            assertThat(request.getRevision().getRevisionId()).isEqualTo("r7");
-        });
+        assertThat(requests).containsExactly(ReadContentRequest.newBuilder().setReference("claim").build());
     }
 
     @Test
@@ -124,7 +124,7 @@ class EntityContentTest {
             }
         };
 
-        assertThatThrownBy(() -> content.read(entity("endless", Content.newBuilder().setReference("claim").build()),
+        assertThatThrownBy(() -> content.read(entity("f1", Content.newBuilder().setReference("endless").build()),
                 full)).isInstanceOf(IOException.class).hasMessage("disk full");
 
         assertThat(cancelled.await(10, TimeUnit.SECONDS)).isTrue();
@@ -132,11 +132,11 @@ class EntityContentTest {
 
     @Test
     void aRefusedReadFailsTheDeliveryWithTheCoresStatus() {
-        assertThatThrownBy(() -> content.read(entity("gone", Content.newBuilder().setReference("claim").build()),
+        assertThatThrownBy(() -> content.read(entity("f1", Content.newBuilder().setReference("gone").build()),
                 bytes))
                 .isInstanceOfSatisfying(SinkFailure.class, failure -> {
                     assertThat(failure.status().getCode()).isEqualTo(Status.Code.NOT_FOUND);
-                    assertThat(failure).hasMessageContaining("file gone").hasMessageContaining("no such revision");
+                    assertThat(failure).hasMessageContaining("file f1").hasMessageContaining("no such revision");
                 });
     }
 

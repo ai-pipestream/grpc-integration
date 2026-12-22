@@ -58,7 +58,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-/** The sink's content reader against the core process: a recorded file's bytes come from its connector. */
+/**
+ * The sink's content reader against the core process: a recorded file's bytes come from its connector, by the claim
+ * check the core delivers in place of the connector's locator.
+ */
 class EntityContentThroughCoreTest {
 
     private static final GrpcTransport TRANSPORT = GrpcTransport.from(Map.of());
@@ -176,7 +179,7 @@ class EntityContentThroughCoreTest {
     void theBytesOfADeliveredFileComeFromItsConnectorThroughTheCore() throws Exception {
         Entity delivered = delivered();
 
-        assertThat(delivered.getContent().hasReference()).isTrue();
+        assertThat(delivered.getContent().getReference()).isNotEmpty().doesNotContain("files.example");
         ByteString.Output read = ByteString.newOutput();
         assertThat(content.read(delivered, read)).isTrue();
         assertThat(read.toByteString()).isEqualTo(bytes);

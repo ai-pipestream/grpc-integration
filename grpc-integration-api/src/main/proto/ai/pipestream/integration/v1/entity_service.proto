@@ -299,7 +299,8 @@ service EntityService {
   // Probe a saved or inline connection; a saved one has its status recorded.
   rpc ProbeConnection(ProbeConnectionRequest) returns (ProbeConnectionResponse);
 
-  // Discover containers through a saved connection.
+  // Discover containers through a saved connection. They are not recorded,
+  // so Entity.content carries no reference.
   rpc DiscoverEntities(DiscoverEntitiesRequest) returns (stream DiscoverEntitiesResponse);
 
   // Start an Extract run. Returns at once with the run id.
@@ -325,15 +326,20 @@ service EntityService {
   // those of the scopes the pass in progress has finished included.
   rpc CancelRun(CancelRunRequest) returns (CancelRunResponse);
 
-  // Fetch one entity, bytes on request, streamed.
+  // Fetch one entity, bytes on request, streamed. It is not recorded, so
+  // Entity.content carries no reference: the bytes are the chunks that
+  // follow with include_content.
   rpc FetchEntity(FetchEntityRequest) returns (stream FetchEntityResponse);
 
-  // Read content bytes by claim check or revision, streamed. This is how
-  // hooks and sinks get bytes without credentials. Byte source: the core's
-  // stored copy when it holds one; otherwise it lazily calls the connector's
-  // Fetch through the saved connection (current revision always; a past
-  // revision only when the kind has supports_revision_fetch, else
-  // CONTENT_UNAVAILABLE) and may store the bytes under a claim check.
+  // Read the content bytes of a recorded revision, named by itself or by
+  // the claim check in its Content.reference, streamed. This is how hooks
+  // and sinks get bytes without credentials. Content recorded inline comes
+  // from the core's payload store. For any other content the core calls the
+  // connector's Fetch through the saved connection and streams what it
+  // answers, storing nothing: the current revision always, a past revision
+  // only when the kind has supports_revision_fetch. CONTENT_UNAVAILABLE
+  // when the source no longer serves the revision's bytes. A derived entity
+  // that carries the claim check of its source is read as that source.
   rpc ReadContent(ReadContentRequest) returns (stream ReadContentResponse);
 
   // Mark the depth-0 rows of a connection that have no scope, of kinds a
@@ -616,11 +622,13 @@ message FetchEntityResponse {
   }
 }
 
-// Request to read stored content.
+// Request to read the content of a recorded revision.
 message ReadContentRequest {
   // What to read.
   oneof source {
-    // A claim check from Content.reference.
+    // A claim check from the Content.reference of a recorded entity. It is
+    // read as the revision it names, by the same rules. INVALID_ARGUMENT
+    // when it is not a claim check of the core.
     string reference = 1;
     // The content of a recorded revision.
     EntityRevision revision = 2;

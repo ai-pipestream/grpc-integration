@@ -61,8 +61,10 @@ ledger services over a ledger kept in memory or in SQLite, and
 sealed at rest. `grpc-integration-entity` serves the part of
 `EntityService` built so far (`ListActions`, `ProbeConnection`,
 `DiscoverEntities`, `FetchEntity`, `ReadContent` (content bytes of a
-recorded revision, streamed from the connector's Fetch; the core stores
-no content), `WriteEntity`, `InvokeEntityAction`,
+recorded revision, asked for by revision or by the claim check the core
+puts in `Content.reference` in place of the connector's locator, streamed
+from the connector's Fetch; the core stores no fetched bytes),
+`WriteEntity`, `InvokeEntityAction`,
 and Extract and watch runs through `StartExtract`, `StartWatch`, `GetRun`,
 `ListRuns`, `WatchRun` and `CancelRun`, with PRE hooks and POST hooks,
 whose outputs the next revision no longer emits are deleted;

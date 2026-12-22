@@ -34,8 +34,10 @@ import java.util.Optional;
  * reading pace is the connector's sending pace. The bytes are served only
  * when the connector's envelope is the revision asked for, or holds the same
  * content; a revision that is no longer the current one is fetched only for
- * a kind with supports_revision_fetch. The core stores no content, so it
- * holds nothing under a claim check.
+ * a kind with supports_revision_fetch. The core stores no fetched bytes: a
+ * claim check ({@link ClaimChecks}) names a revision and is read as that
+ * revision. A derived entity whose content is the claim check of its source
+ * is read as the source.
  */
 final class ContentReads {
 
@@ -72,7 +74,8 @@ final class ContentReads {
      * @param request what to read
      * @param observer the call
      * @throws StatusRuntimeException INVALID_ARGUMENT for a request that names no source or a negative
-     *     range; NOT_FOUND for a claim check, an unknown connection or an unrecorded entity;
+     *     range, or whose reference is not a claim check of this core; NOT_FOUND for an unknown
+     *     connection or an unrecorded entity;
      *     FAILED_PRECONDITION / CONTENT_UNAVAILABLE when the bytes of the revision cannot be read;
      *     OUT_OF_RANGE when the offset is past the end; DATA_LOSS when the connector's bytes
      *     are not the ones it declared; the connector's status when its Fetch fails
@@ -82,24 +85,27 @@ final class ContentReads {
             throw EntityErrors.invalid("offset and length must not be negative");
         }
         switch (request.getSourceCase()) {
-            case REVISION -> revision(request.getRevision(), request.getOffset(), request.getLength(), observer);
-            case REFERENCE -> throw Status.NOT_FOUND.withDescription("the core holds no content under a claim"
-                    + " check; read the content by revision").asRuntimeException();
+            case REVISION -> revision(request.getRevision(), "revision.ref", request.getOffset(),
+                    request.getLength(), observer);
+            case REFERENCE -> revision(ClaimChecks.parse(request.getReference()).orElseThrow(() ->
+                    EntityErrors.invalid("reference is not a claim check of this core")), "reference",
+                    request.getOffset(), request.getLength(), observer);
             default -> throw EntityErrors.invalid("set reference or revision");
         }
     }
 
-    private void revision(EntityRevision revision, long offset, long length,
+    /** Reads one revision; {@code field} is the request field that named its entity, for the messages. */
+    private void revision(EntityRevision revision, String field, long offset, long length,
             StreamObserver<ReadContentResponse> observer) {
         EntityRef ref = revision.getRef();
         if (!revision.hasRef() || ref.getNativeId().isEmpty()) {
-            throw EntityErrors.invalid("revision.ref with a native_id is required");
+            throw EntityErrors.invalid(field + " with a native_id is required");
         }
         if (revision.getRevisionId().isEmpty()) {
             throw EntityErrors.invalid("revision.revision_id is required");
         }
         Connectors.Resolved connection = connectors.saved(ref.getConnectionId());
-        EntityGrpcService.sameConnection(ref, connection, "revision.ref");
+        EntityGrpcService.sameConnection(ref, connection, field);
         Asset row = ledger.getAsset(GetAssetRequest.newBuilder().setRef(ref).build()).getAsset();
         boolean current = !row.hasDeletedAt() && row.getRevisionId().equals(revision.getRevisionId());
         if (current) {
@@ -112,8 +118,11 @@ final class ContentReads {
             }
         }
         if (row.hasLineage()) {
-            throw unavailable("derived entity " + row.getAssetId() + " holds no inline content of revision "
-                    + revision.getRevisionId(), row);
+            Optional<EntityRevision> source = current ? contentSource(row) : Optional.empty();
+            revision(source.orElseThrow(() -> unavailable("derived entity " + row.getAssetId()
+                    + " holds no content of revision " + revision.getRevisionId(), row)), field, offset, length,
+                    observer);
+            return;
         }
         EntityKind kind = connection.registration().getConnector().getKindsList().stream()
                 .filter(declared -> declared.getKind().equals(ref.getKind())).findFirst()
@@ -125,6 +134,14 @@ final class ContentReads {
                     + " is not the current one, and kind " + ref.getKind() + " cannot fetch a past revision", row);
         }
         fetch(new Fetched(connection, row, current, exact, revision.getRevisionId()), offset, length, observer);
+    }
+
+    /** The source revision whose claim check a derived row holds as its content; empty when it holds none. */
+    private static Optional<EntityRevision> contentSource(Asset derived) {
+        String reference = derived.getContent().getReference();
+        return derived.getLineage().getDerivedFromList().stream()
+                .filter(source -> ClaimChecks.mint(source.getRef(), source.getRevisionId()).equals(reference))
+                .findFirst();
     }
 
     /** Serves bytes the payload store holds. */

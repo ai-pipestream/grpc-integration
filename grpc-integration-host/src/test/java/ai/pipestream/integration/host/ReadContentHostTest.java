@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import ai.pipestream.integration.v1.Action;
 import ai.pipestream.integration.v1.ActionSupport;
+import ai.pipestream.integration.v1.Asset;
 import ai.pipestream.integration.v1.CatalogServiceGrpc;
 import ai.pipestream.integration.v1.Change;
 import ai.pipestream.integration.v1.ChangeOperation;
@@ -59,8 +60,10 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -81,6 +84,8 @@ class ReadContentHostTest {
             .addFile(Duration.getDescriptor().getFile().toProto())
             .addFile(Timestamp.getDescriptor().getFile().toProto()).build();
     private static final Timestamp READ_AT = Timestamp.newBuilder().setSeconds(1_800_000_000L).build();
+    /** What every locator of the connector holds. */
+    private static final String TOKEN = "eyJhbGciOiJ-s3cr3t-";
     private static final int CHUNK_BYTES = 64 * 1024;
     private static final int CHUNKS = 2048;
     private static final long TOTAL_BYTES = (long) CHUNK_BYTES * CHUNKS;
@@ -93,6 +98,8 @@ class ReadContentHostTest {
     private IntegrationHost host;
     private ManagedChannel channel;
     private String revisionId;
+    private String claimCheck;
+    private List<WatchRunResponse> log;
 
     @BeforeEach
     void start() throws Exception {
@@ -113,12 +120,13 @@ class ReadContentHostTest {
         EntityServiceGrpc.EntityServiceBlockingStub entities = EntityServiceGrpc.newBlockingStub(channel);
         String runId = entities.startExtract(StartExtractRequest.newBuilder().setConnectionId("conn-1").build())
                 .getRun().getRunId();
-        List<WatchRunResponse> log = new ArrayList<>();
+        log = new ArrayList<>();
         entities.withDeadlineAfter(30, TimeUnit.SECONDS).watchRun(WatchRunRequest.newBuilder().setRunId(runId)
                 .build()).forEachRemaining(log::add);
         assertThat(log.getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
-        revisionId = LedgerServiceGrpc.newBlockingStub(channel).getAsset(GetAssetRequest.newBuilder().setRef(FILE)
-                .build()).getAsset().getRevisionId();
+        Asset row = row();
+        revisionId = row.getRevisionId();
+        claimCheck = row.getContent().getReference();
     }
 
     @AfterEach
@@ -129,12 +137,17 @@ class ReadContentHostTest {
         executor.shutdownNow();
     }
 
-    /** The file as the source describes it: no revision of its own, content by reference. */
-    private static Entity file() {
+    private Asset row() {
+        return LedgerServiceGrpc.newBlockingStub(channel).getAsset(GetAssetRequest.newBuilder().setRef(FILE).build())
+                .getAsset();
+    }
+
+    /** The file as the source describes it: no revision of its own, content by a locator that differs on every read. */
+    private static Entity file(long version) {
         return Entity.newBuilder().setRef(FILE).setTitle("big.bin").setObservedAt(READ_AT)
-                .setPayload(Any.pack(Timestamp.newBuilder().setSeconds(1).build()))
-                .setContent(Content.newBuilder().setMediaType("application/octet-stream")
-                        .setSizeBytes(TOTAL_BYTES).setReference("https://files.example/F1"))
+                .setPayload(Any.pack(Timestamp.newBuilder().setSeconds(version).build()))
+                .setContent(Content.newBuilder().setMediaType("application/octet-stream").setSizeBytes(TOTAL_BYTES)
+                        .setReference("https://files.example/F1?tempauth=" + TOKEN + UUID.randomUUID()))
                 .build();
     }
 
@@ -168,6 +181,7 @@ class ReadContentHostTest {
 
         final AtomicLong chunksSent = new AtomicLong();
         final CountDownLatch cancelled = new CountDownLatch(1);
+        volatile long version = 1;
 
         @Override
         public void describe(DescribeRequest request, StreamObserver<DescribeResponse> observer) {
@@ -186,7 +200,7 @@ class ReadContentHostTest {
         public void extract(ExtractRequest request, StreamObserver<ExtractResponse> observer) {
             observer.onNext(ExtractResponse.newBuilder().setEvent(ExtractEvent.newBuilder().setChange(Change
                     .newBuilder().setChangeId("c1").setOperation(ChangeOperation.CHANGE_OPERATION_UPSERT)
-                    .setEntity(file()).setOccurredAt(READ_AT))).build());
+                    .setEntity(file(version)).setOccurredAt(READ_AT))).build());
             observer.onNext(ExtractResponse.newBuilder().setEvent(ExtractEvent.newBuilder()
                     .setPassCompleted(PassCompleted.getDefaultInstance())).build());
             observer.onCompleted();
@@ -196,7 +210,7 @@ class ReadContentHostTest {
         public void fetch(FetchRequest request, StreamObserver<FetchResponse> observer) {
             MessageDigest digest = sha256();
             try {
-                observer.onNext(frame(FetchFrame.newBuilder().setEntity(file())));
+                observer.onNext(frame(FetchFrame.newBuilder().setEntity(file(version))));
                 for (int index = 0; index < CHUNKS; index++) {
                     ByteString bytes = chunk(index);
                     digest.update(bytes.asReadOnlyByteBuffer());
@@ -282,6 +296,20 @@ class ReadContentHostTest {
         return reader;
     }
 
+    private Reader open(ReadContentRequest.Builder request) {
+        Reader reader = new Reader(false);
+        EntityServiceGrpc.newStub(channel).readContent(request.build(), reader);
+        return reader;
+    }
+
+    private static void failsWith(Reader reader, Status.Code code) {
+        assertThat(reader.done).failsWithin(30, TimeUnit.SECONDS).withThrowableOfType(ExecutionException.class)
+                .havingCause().isInstanceOfSatisfying(StatusRuntimeException.class, e ->
+                        assertThat(e.getStatus().getCode()).isEqualTo(code));
+        assertThat(reader.headers).isEmpty();
+        assertThat(reader.bytes.get()).isZero();
+    }
+
     /** Waits until the connector has sent no chunk for a second, and answers how many it sent. */
     private long chunksSentOnceTheConnectorStalls() throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
@@ -307,6 +335,38 @@ class ReadContentHostTest {
                 .setSizeBytes(TOTAL_BYTES).build());
         assertThat(reader.bytes.get()).isEqualTo(TOTAL_BYTES);
         assertThat(HexFormat.of().formatHex(reader.digest.digest())).isEqualTo(expectedSha256());
+    }
+
+    @Test
+    void theFileIsReadByTheClaimCheckTheCoreRecordedInPlaceOfTheLocator() throws Exception {
+        assertThat(claimCheck).isNotEmpty();
+        assertThat(row().toByteString().toStringUtf8()).doesNotContain(TOKEN);
+        assertThat(log).allSatisfy(frame -> assertThat(frame.toByteString().toStringUtf8()).doesNotContain(TOKEN));
+
+        Reader whole = open(ReadContentRequest.newBuilder().setReference(claimCheck));
+        whole.done.get(120, TimeUnit.SECONDS);
+        assertThat(whole.bytes.get()).isEqualTo(TOTAL_BYTES);
+        assertThat(HexFormat.of().formatHex(whole.digest.digest())).isEqualTo(expectedSha256());
+
+        Reader range = open(ReadContentRequest.newBuilder().setReference(claimCheck).setOffset(CHUNK_BYTES + 17L)
+                .setLength(CHUNK_BYTES));
+        range.done.get(30, TimeUnit.SECONDS);
+        assertThat(range.headers).containsExactly(Content.newBuilder().setMediaType("application/octet-stream")
+                .setSizeBytes(TOTAL_BYTES).build());
+        assertThat(range.digest.digest()).isEqualTo(sha256().digest(chunk(1).concat(chunk(2))
+                .substring(17, CHUNK_BYTES + 17).toByteArray()));
+    }
+
+    @Test
+    void aClaimCheckOfBytesTheSourceNoLongerHoldsOrOfNothingIsRefused() {
+        connector.version = 2;
+        failsWith(open(ReadContentRequest.newBuilder().setReference(claimCheck)), Status.Code.FAILED_PRECONDITION);
+
+        connector.version = 1;
+        failsWith(open(ReadContentRequest.newBuilder().setReference(claimCheck.substring(1))),
+                Status.Code.INVALID_ARGUMENT);
+        failsWith(open(ReadContentRequest.newBuilder().setReference(file(1).getContent().getReference())),
+                Status.Code.INVALID_ARGUMENT);
     }
 
     @Test

@@ -215,7 +215,9 @@ message InvokeResponse {
     // POST only: a derived change. Its entity must set ref.kind to one of
     // the hook's `emits` kinds and a deterministic native_id. The core fills
     // Lineage (derived_from = subject revision, producer, depth) and the
-    // derived revision_id when left empty.
+    // derived revision_id when left empty. Content is inline, or copies the
+    // subject's Content.reference; any other reference fails the
+    // invocation.
     Change change = 1;
     // PRE only: abort the action.
     HookVeto veto = 2;

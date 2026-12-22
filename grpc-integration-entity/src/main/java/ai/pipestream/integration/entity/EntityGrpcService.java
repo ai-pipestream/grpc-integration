@@ -14,11 +14,13 @@ import ai.pipestream.integration.v1.CustomAction;
 import ai.pipestream.integration.v1.DiscoverEntitiesRequest;
 import ai.pipestream.integration.v1.DiscoverEntitiesResponse;
 import ai.pipestream.integration.v1.DiscoverRequest;
+import ai.pipestream.integration.v1.Entity;
 import ai.pipestream.integration.v1.EntityKind;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.EntityServiceGrpc;
 import ai.pipestream.integration.v1.FetchEntityRequest;
 import ai.pipestream.integration.v1.FetchEntityResponse;
+import ai.pipestream.integration.v1.FetchFrame;
 import ai.pipestream.integration.v1.FetchRequest;
 import ai.pipestream.integration.v1.GetLineageRequest;
 import ai.pipestream.integration.v1.GetLineageResponse;
@@ -77,13 +79,14 @@ import java.util.function.Function;
  * and log every frame in a {@link RunStore}. POST hooks run on every
  * recorded connector change of a run or a custom action. What a pass listed
  * in full can be reconciled after it, and the lineage of a recorded revision
- * is read from the ledger. {@code ListActions} lists the
+ * is read from the ledger. The entities a discover or a fetch passes on are
+ * not recorded and carry no Content.reference. {@code ListActions} lists the
  * actions whose rpc this service serves: probe, discover, extract, fetch,
  * reconcile, write, watch and custom actions. {@code ReadContent} streams the
- * content bytes of a recorded revision; it runs no hook, and a hook may call
- * it. The other rpcs answer UNIMPLEMENTED.
- * Once started, the recorded rows are delivered to the sinks bound in the
- * catalog.
+ * content bytes of a recorded revision, named by the revision or by the claim
+ * check in its Content.reference; it runs no hook, and a hook may call it.
+ * The other rpcs answer UNIMPLEMENTED. Once started, the recorded rows are
+ * delivered to the sinks bound in the catalog.
  */
 public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImplBase implements AutoCloseable {
 
@@ -347,7 +350,7 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
                 discover.setOptions(request.getOptions());
             }
             connection.connector().discover(discover.build()).forEachRemaining(found -> observer.onNext(
-                    DiscoverEntitiesResponse.newBuilder().setEntity(found.getEntity()).build()));
+                    DiscoverEntitiesResponse.newBuilder().setEntity(withoutReference(found.getEntity())).build()));
             observer.onCompleted();
         } catch (RuntimeException e) {
             EntityErrors.fail(observer, e);
@@ -373,12 +376,21 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
             if (request.hasOptions()) {
                 fetch.setOptions(request.getOptions());
             }
-            connection.connector().fetch(fetch.build()).forEachRemaining(frame -> observer.onNext(
-                    FetchEntityResponse.newBuilder().setFrame(frame.getFrame()).build()));
+            connection.connector().fetch(fetch.build()).forEachRemaining(response -> {
+                FetchFrame frame = response.getFrame();
+                observer.onNext(FetchEntityResponse.newBuilder().setFrame(frame.hasEntity()
+                        ? frame.toBuilder().setEntity(withoutReference(frame.getEntity())).build() : frame).build());
+            });
             observer.onCompleted();
         } catch (RuntimeException e) {
             EntityErrors.fail(observer, e);
         }
+    }
+
+    /** A connector's entity as it is passed on when it is not recorded: without the reference of its content. */
+    private static Entity withoutReference(Entity entity) {
+        return entity.getContent().hasReference() ? entity.toBuilder()
+                .setContent(entity.getContent().toBuilder().clearReference()).build() : entity;
     }
 
     @Override

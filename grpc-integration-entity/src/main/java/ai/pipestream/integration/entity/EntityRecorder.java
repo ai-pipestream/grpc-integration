@@ -40,7 +40,8 @@ import java.util.function.Supplier;
  * Records on the ledger the changes a connector emits: it checks each entity
  * against the connector's kinds, sets the fields the core owns (fingerprint,
  * revision_id when the source has none, schema_fingerprint,
- * options_fingerprint), writes or deletes the row, and answers each change as
+ * options_fingerprint, and the claim check in place of the connector's
+ * Content.reference), writes or deletes the row, and answers each change as
  * recorded, with self_write, access_only and row_version set. The envelope
  * of every row written is kept in the payload store, and a write or delete
  * of an access control refreshes the access of the rows it guards.
@@ -398,6 +399,10 @@ final class EntityRecorder {
         }
         if (entity.getRevisionId().isEmpty()) {
             entity.setRevisionId(entity.getFingerprint());
+        }
+        if (entity.getContent().hasReference()) {
+            entity.setContent(entity.getContent().toBuilder()
+                    .setReference(ClaimChecks.mint(entity.getRef(), entity.getRevisionId())));
         }
         return entity.build();
     }

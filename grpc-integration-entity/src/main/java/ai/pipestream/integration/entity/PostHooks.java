@@ -58,7 +58,8 @@ import java.util.function.Function;
  * same content revision for a content_keyed hook). Each derived change is
  * checked against the hook's emitted kinds, given its lineage, access,
  * fingerprints and revision, and recorded under a guard on the source as it
- * was when the hook started; the completed run is then recorded on the
+ * was when the hook started; its content is inline, or by the claim check
+ * of the source. The completed run is then recorded on the
  * source row. A hook that fails stops the action unless its failure policy
  * is CONTINUE.
  */
@@ -329,6 +330,11 @@ final class PostHooks {
             if (!payloadType.equals(kind.getPayloadType())) {
                 throw new InvalidOutput("the payload is " + payloadType + ", but kind " + kind.getKind()
                         + " carries " + kind.getPayloadType());
+            }
+            if (entity.getContent().hasReference() && !(subject.getContent().hasReference()
+                    && entity.getContent().getReference().equals(subject.getContent().getReference()))) {
+                throw new InvalidOutput("the content.reference of derived " + kind.getKind() + " " + ref.getNativeId()
+                        + " is not the claim check of its source; a hook emits content of its own inline");
             }
             String schema = schemaFingerprint(kind.getPayloadType());
             Function<String, Descriptor> types = name -> catalog.messageType(schema, name)

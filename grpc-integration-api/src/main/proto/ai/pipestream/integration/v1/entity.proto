@@ -182,10 +182,18 @@ message Content {
     // Bytes inlined on this message. Producers should prefer `reference`
     // and streaming for anything that is not trivially small.
     bytes inline = 4;
-    // Claim check the core resolves with EntityService.ReadContent, so hooks
-    // read bytes without credentials. Connectors may also put an upstream
-    // download locator here; the core replaces it with its own claim check
-    // when it stores the bytes.
+    // The bytes are read on request. On a recorded entity, and so on every
+    // ledger row, hook subject, run frame and delivery, this is the core's
+    // claim check: an opaque string that names the entity's revision, which
+    // EntityService.ReadContent resolves, so hooks and sinks read bytes
+    // without credentials. The core stores no referenced bytes; it fetches
+    // them through the saved connection when they are read.
+    // From a connector it says that Fetch streams the bytes. Its value, such
+    // as an upstream download locator, never leaves the core and is not
+    // stored: the core records its claim check instead, and leaves the
+    // reference out of an entity it passes on without recording
+    // (DiscoverEntities, FetchEntity). From a hook it is the claim check of
+    // the subject, copied; the core refuses any other.
     string reference = 5;
   }
 }
