@@ -17,10 +17,25 @@ message OkfEntry {
   string target_uri = 3;
   // Media type of the resource.
   string media_type = 4;
-  // The resource's bytes as read; absent when they were not read.
-  optional bytes resource_body = 5;
+  // The resource's bytes; neither is set when they were not read.
+  oneof resource {
+    // Bytes taken from the entity's payload.
+    bytes resource_body = 5;
+    // The entity's own content, as the rules see it in `content`.
+    OkfContent resource_content = 7;
+  }
   // Kind that groups entries in indexes and collection pages.
   string kind = 6;
+}
+
+// An entity's content bytes, by length and digest. The bytes themselves are
+// streamed and never part of an entry.
+message OkfContent {
+  // Length in bytes.
+  int64 size_bytes = 1;
+  // Lowercase hex SHA-256 of the bytes; empty when the entity has no
+  // content or it was not read.
+  string sha256 = 2;
 }
 
 // An OKF v0.2 concept.

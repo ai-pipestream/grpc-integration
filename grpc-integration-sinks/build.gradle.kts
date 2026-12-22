@@ -5,10 +5,11 @@ plugins {
     alias(libs.plugins.protobuf)
 }
 
-description = "The filesystem, S3 and Kafka SinkServices: one sink per process"
+description = "The filesystem, S3, Kafka and OKF SinkServices: one sink per process"
 
 dependencies {
     implementation(project(":grpc-integration-api"))
+    implementation(project(":grpc-integration-catalog"))
     implementation(project(":grpc-output-spi"))
     implementation(project(":grpc-output-filesystem"))
     implementation(project(":grpc-output-s3"))
@@ -22,6 +23,7 @@ dependencies {
     runtimeOnly(libs.log4j.core)
 
     testImplementation(project(":grpc-integration-host"))
+    testImplementation(testFixtures(project(":grpc-okf")))
     testImplementation(libs.grpc.inprocess)
     testImplementation(libs.junit.jupiter)
     testImplementation(libs.assertj)

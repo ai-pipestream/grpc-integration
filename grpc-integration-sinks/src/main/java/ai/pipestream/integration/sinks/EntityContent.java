@@ -6,27 +6,31 @@ import ai.pipestream.integration.v1.EntityServiceGrpc;
 import ai.pipestream.integration.v1.ReadContentRequest;
 import ai.pipestream.integration.v1.ReadContentResponse;
 import ai.pipestream.server.GrpcTransport;
-import com.google.protobuf.ByteString;
+import io.grpc.Context;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.util.Iterator;
 
 /** Reads the content bytes of a delivered entity. */
 @FunctionalInterface
 interface EntityContent extends AutoCloseable {
 
-    /** Reads nothing: every entity's content is empty. */
-    EntityContent NONE = entity -> ByteString.EMPTY;
+    /** Reads nothing: no entity has content. */
+    EntityContent NONE = (entity, out) -> false;
 
     /**
-     * The entity's content bytes.
+     * Writes the entity's content bytes as they are read.
      *
      * @param entity the delivered entity
-     * @return the bytes; empty when the entity has none
+     * @param out where they go; not closed
+     * @return whether the entity has content, which may be empty
      * @throws SinkFailure when they cannot be read
+     * @throws IOException when {@code out} does not take them
      */
-    ByteString read(Entity entity) throws SinkFailure;
+    boolean read(Entity entity, OutputStream out) throws SinkFailure, IOException;
 
     /** Releases what the reader holds open. */
     @Override
@@ -35,48 +39,49 @@ interface EntityContent extends AutoCloseable {
 
     /**
      * Reads inline bytes from the entity and referenced bytes through
-     * {@code EntityService.ReadContent} at the delivered revision. A refused
-     * read fails with the core's status; a frame larger than the sink accepts
-     * fails with FAILED_PRECONDITION, so the core does not send the delivery
-     * again.
+     * {@code EntityService.ReadContent} at the delivered revision, one
+     * response at a time. A refused read fails with the core's status; a
+     * frame larger than the sink accepts fails with FAILED_PRECONDITION, so
+     * the core does not send the delivery again.
      *
      * @param core a channel to the core; closing the reader shuts it down
      * @return the reader
      */
     static EntityContent through(ManagedChannel core) {
         EntityServiceGrpc.EntityServiceBlockingStub entities = EntityServiceGrpc.newBlockingStub(core);
-        EntityContent reader = entity -> {
-            if (entity.getContent().hasInline()) {
-                return entity.getContent().getInline();
-            }
-            if (!entity.getContent().hasReference()) {
-                return ByteString.EMPTY;
-            }
-            ReadContentRequest request = ReadContentRequest.newBuilder()
-                    .setRevision(EntityRevision.newBuilder().setRef(entity.getRef())
-                            .setRevisionId(entity.getRevisionId()))
-                    .build();
-            try {
-                Iterator<ReadContentResponse> frames = entities.readContent(request);
-                ByteString bytes = ByteString.EMPTY;
-                while (frames.hasNext()) {
-                    ReadContentResponse frame = frames.next();
-                    if (frame.hasChunk()) {
-                        bytes = bytes.concat(frame.getChunk());
-                    }
-                }
-                return bytes;
-            } catch (StatusRuntimeException e) {
-                Status status = GrpcTransport.messageTooLarge(e.getStatus())
-                        ? Status.FAILED_PRECONDITION.withDescription(e.getStatus().getDescription()) : e.getStatus();
-                throw new SinkFailure(status.withDescription("reading the content of " + entity.getRef().getKind()
-                        + " " + entity.getRef().getNativeId() + " failed: " + status.getDescription()));
-            }
-        };
         return new EntityContent() {
             @Override
-            public ByteString read(Entity entity) throws SinkFailure {
-                return reader.read(entity);
+            public boolean read(Entity entity, OutputStream out) throws SinkFailure, IOException {
+                if (entity.getContent().hasInline()) {
+                    entity.getContent().getInline().writeTo(out);
+                    return true;
+                }
+                if (!entity.getContent().hasReference()) {
+                    return false;
+                }
+                Context.CancellableContext call = Context.current().withCancellation();
+                Context caller = call.attach();
+                try {
+                    Iterator<ReadContentResponse> frames = entities.readContent(ReadContentRequest.newBuilder()
+                            .setRevision(EntityRevision.newBuilder().setRef(entity.getRef())
+                                    .setRevisionId(entity.getRevisionId())).build());
+                    while (frames.hasNext()) {
+                        ReadContentResponse frame = frames.next();
+                        if (frame.hasChunk()) {
+                            frame.getChunk().writeTo(out);
+                        }
+                    }
+                    return true;
+                } catch (StatusRuntimeException e) {
+                    Status status = GrpcTransport.messageTooLarge(e.getStatus())
+                            ? Status.FAILED_PRECONDITION.withDescription(e.getStatus().getDescription())
+                            : e.getStatus();
+                    throw new SinkFailure(status.withDescription("reading the content of "
+                            + entity.getRef().getKind() + " " + entity.getRef().getNativeId() + " failed: "
+                            + status.getDescription()));
+                } finally {
+                    call.detachAndCancel(caller, null);
+                }
             }
 
             @Override

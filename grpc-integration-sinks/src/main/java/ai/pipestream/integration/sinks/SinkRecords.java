@@ -40,6 +40,19 @@ final class SinkRecords {
     }
 
     /**
+     * Where the bundle of a connection goes: {@code prefix/connector/connection},
+     * the segments as {@link #key} writes them.
+     *
+     * @param prefix store prefix, possibly empty
+     * @param connectorId the connector
+     * @param connectionId the connection
+     * @return the prefix of the bundle's keys
+     */
+    static String place(String prefix, String connectorId, String connectionId) {
+        return ObjectKeys.under(prefix, ObjectKeys.join(segment(connectorId), segment(connectionId)));
+    }
+
+    /**
      * The store key of an entity, without extension:
      * {@code prefix/connector/connection/kind/native_id}. A segment that is not
      * filesystem-safe as it stands, holds {@code ..} or is long, is sanitized
@@ -50,8 +63,8 @@ final class SinkRecords {
      * @return the key
      */
     static String key(String prefix, EntityRef ref) {
-        return ObjectKeys.under(prefix, ObjectKeys.join(segment(ref.getConnectorId()),
-                segment(ref.getConnectionId()), segment(ref.getKind()), segment(ref.getNativeId())));
+        return ObjectKeys.join(place(prefix, ref.getConnectorId(), ref.getConnectionId()), segment(ref.getKind()),
+                segment(ref.getNativeId()));
     }
 
     private static String segment(String raw) {

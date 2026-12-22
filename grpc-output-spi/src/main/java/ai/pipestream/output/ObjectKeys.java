@@ -1,5 +1,7 @@
 package ai.pipestream.output;
 
+import java.util.Objects;
+
 /**
  * Source-neutral store-key helpers. Each source's output module builds its
  * own hierarchy (for example {@code ConfluenceObjectKeys}) from these.
@@ -8,6 +10,31 @@ package ai.pipestream.output;
 public final class ObjectKeys {
 
     private ObjectKeys() {
+    }
+
+    /**
+     * Refuses a key that is not a relative path of named segments.
+     *
+     * @param key the key
+     * @return the key
+     * @throws IllegalArgumentException when the key is blank or a segment is empty, {@code .} or {@code ..}
+     */
+    public static String require(String key) {
+        Objects.requireNonNull(key, "key");
+        if (key.isBlank()) {
+            throw new IllegalArgumentException("illegal output key: it is blank");
+        }
+        int start = 0;
+        while (start <= key.length()) {
+            int slash = key.indexOf('/', start);
+            int end = slash < 0 ? key.length() : slash;
+            String segment = key.substring(start, end);
+            if (segment.isEmpty() || segment.equals(".") || segment.equals("..")) {
+                throw new IllegalArgumentException("illegal output key: " + key);
+            }
+            start = end + 1;
+        }
+        return key;
     }
 
     /**

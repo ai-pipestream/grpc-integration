@@ -58,6 +58,8 @@ final class OutputSink implements DeliverySink {
         String key = SinkRecords.key(target.prefix(), request.getChange().getEntity().getRef()) + ".pb";
         try {
             target.store().put(OutputObject.of(key, SinkRecords.of(request).toByteArray(), MEDIA_TYPE));
+        } catch (IllegalArgumentException e) {
+            throw SinkFailure.invalid("the store cannot hold the record: " + e.getMessage());
         } catch (IOException | RuntimeException e) {
             throw new SinkFailure(targets.status(e));
         }

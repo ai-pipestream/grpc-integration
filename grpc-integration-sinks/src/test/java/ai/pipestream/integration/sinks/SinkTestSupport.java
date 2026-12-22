@@ -1,5 +1,7 @@
 package ai.pipestream.integration.sinks;
 
+import ai.pipestream.integration.catalog.AesGcmSeal;
+import ai.pipestream.integration.catalog.SecretSeal;
 import ai.pipestream.integration.v1.Change;
 import ai.pipestream.integration.v1.ChangeOperation;
 import ai.pipestream.integration.v1.DeliverRequest;
@@ -17,12 +19,16 @@ import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.StreamObserver;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 /** A sink served in process, and the deliveries tests send it. */
 final class SinkTestSupport implements AutoCloseable {
+
+    /** 32 bytes of zero. */
+    static final String SECRET_KEY = Base64.getEncoder().encodeToString(new byte[32]);
 
     private final DeliverySink sink;
     private final Server server;
@@ -49,6 +55,11 @@ final class SinkTestSupport implements AutoCloseable {
                 .setEntity(Entity.newBuilder().setRef(ref).setRevisionId("r" + rowVersion)
                         .setPayload(Any.pack(Timestamp.newBuilder().setSeconds(rowVersion).build())))
                 .build();
+    }
+
+    /** A seal for the state of an OKF sink; every call seals with the same key. */
+    static SecretSeal seal() {
+        return AesGcmSeal.fromBase64(SECRET_KEY);
     }
 
     static DeliverRequest request(String id, Message settings, Change change) {

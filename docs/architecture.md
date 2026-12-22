@@ -87,3 +87,21 @@ not answer within the binding's `delivery_timeout`. The
 catalog holds connectors, hooks, sinks, sink bindings and connections.
 Secrets of connections and bindings are sealed and write-only: the
 catalog never returns them.
+
+## OKF sink
+
+The OKF sink keeps what it has accepted in its own SQLite database
+(`OkfState`): the latest entry of each entity, the bytes of its resource in
+1 MiB chunks, each binding's settings and sealed secrets, and the version
+each bundle was last written at. A delivery is acknowledged when its
+transaction has committed. Path rules are checked before it and collisions
+in it, so a kept entry can always be written.
+
+A bundle's version grows with every change, and the entry that changed
+carries it. Bringing a bundle up to date reads one snapshot of the database:
+entries newer than the version of the tree are written, the indexes are
+written from the title, path and description columns, removed paths are
+deleted, and the zip and WARC are streamed from all entries. The version is
+recorded after each step, so a write that stops anywhere is taken up again
+from the database, at start as well. `BundleSchedule` decides when, with a
+wait per failing bundle that doubles up to a ceiling.

@@ -1,6 +1,5 @@
 package ai.pipestream.okf;
 
-import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 
@@ -18,6 +17,10 @@ public final class OkfSkills {
     public static final String ATTESTER_PATH = "references/attesters/okf-conformance.md";
     /** Title of the Attested Computation concept. */
     public static final String COMPUTATION_TITLE = "Run the OKF sink";
+    /** Root index section of the Attested Computation concept. */
+    static final String COMPUTATION_SECTION = "attested-computations";
+    /** What the root index says of the Attested Computation concept. */
+    static final String COMPUTATION_DESCRIPTION = "Attested Computation contract";
 
     private OkfSkills() {
     }
@@ -65,7 +68,8 @@ public final class OkfSkills {
 
                         The sink maps each entity through the connector's CEL rule
                         file (`<connector>.okf.txtpb`), keeps the latest entry per
-                        entity, and rewrites the bundle once deliveries go quiet:
+                        entity, and brings the bundle up to date once deliveries go
+                        quiet:
 
                         * `okf/index.md` and the concept tree
                         * `bundle.zip` — the tree as one archive
@@ -90,15 +94,5 @@ public final class OkfSkills {
                         + "parseable YAML frontmatter `type`, or when reserved "
                         + "`index.md` / `log.md` violate §8 / §9.")
                 .build();
-    }
-
-    /**
-     * UTF-8 bytes of a skill/attester file (used when putting via {@link OkfBundle#putConcept}).
-     *
-     * @param concept concept
-     * @return rendered markdown
-     */
-    public static byte[] render(OkfConcept concept) {
-        return OkfYaml.render(concept).getBytes(StandardCharsets.UTF_8);
     }
 }

@@ -9,17 +9,13 @@ import ai.pipestream.integration.v1.DeliveryAck;
 import ai.pipestream.integration.v1.Entity;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.SinkDescriptor;
-import ai.pipestream.okf.CatalogEntry;
 import ai.pipestream.okf.KnowledgeBundle;
 import ai.pipestream.okf.OkfEntries;
 import ai.pipestream.okf.OkfRules;
-import ai.pipestream.okf.v1.OkfBundleInfo;
+import ai.pipestream.okf.v1.OkfContent;
 import ai.pipestream.okf.v1.OkfEntry;
-import ai.pipestream.okf.v1.OkfStatus;
 import ai.pipestream.output.ObjectKeys;
-import com.google.protobuf.Any;
-import com.google.protobuf.ByteString;
-import com.google.protobuf.InvalidProtocolBufferException;
+import ai.pipestream.output.OutputStore;
 import com.google.protobuf.Timestamp;
 import io.grpc.Status;
 import java.io.IOException;
@@ -27,11 +23,11 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -39,82 +35,101 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Writes one OKF bundle per connection from the latest entry of each
- * delivered entity, mapped by the {@link OkfRules} of its connector. A
- * delivery is acked once its entry is kept; the bundle is written when the
- * connection's deliveries have been quiet, or have kept coming too long
- * (OkfSinkSettings). A deleted entity stays in the bundle as a deprecated
- * concept. The receipt is where the bundle is written. For kinds whose
- * rules read content, the entity's bytes are read before it is mapped.
+ * delivered entity, mapped by the {@link OkfRules} of its connector. For
+ * kinds whose rules read content, the entity's bytes are read before it is
+ * mapped.
+ *
+ * <p>A delivery is acked once its entry is kept in the {@link OkfState}; an
+ * entry the bundle could not hold, or whose path another entity has, is
+ * refused with INVALID_ARGUMENT and nothing is kept of it. The bundle is
+ * written from the state when the {@link BundleSchedule} says so, and what
+ * the state holds unwritten when the sink starts is written then. The
+ * receipt is where the bundle is written.
  */
 final class OkfSink implements DeliverySink {
 
     /** The sink id. */
     static final String SINK_ID = "okf";
-    /** The quiet time when the settings name none. */
-    static final Duration DEFAULT_QUIET = Duration.ofSeconds(30);
-    /** The longest wait when the settings name none. */
-    static final Duration DEFAULT_MAX_DELAY = Duration.ofMinutes(10);
 
+    private static final Duration STOP_WAIT = Duration.ofSeconds(10);
     private static final System.Logger LOG = System.getLogger(OkfSink.class.getName());
 
-    /** A bundle: one connection's entities delivered to one binding. */
-    private record Bundle(String bindingId, String connectorId, String connectionId) {
-    }
+    /** What deliveries of a binding need: how it is configured and the store its paths must fit. */
+    private record Bound(OkfBinding binding, BundleSchedule.Timing timing, OutputTarget target)
+            implements AutoCloseable {
 
-    /** When a binding's bundles are written. */
-    private record Timing(Duration quiet, Duration maxDelay) {
+        static Bound open(OkfBinding binding) throws SinkFailure {
+            BundleSchedule.Timing timing = binding.timing();
+            return new Bound(binding, timing, binding.open());
+        }
 
-        static Timing of(Any settings) throws SinkFailure {
-            OkfSinkSettings config = okfSettings(settings);
-            return new Timing(config.hasQuiet() ? duration(config.getQuiet()) : DEFAULT_QUIET,
-                    config.hasMaxDelay() ? duration(config.getMaxDelay()) : DEFAULT_MAX_DELAY);
+        @Override
+        public void close() {
+            target.close();
         }
     }
 
-    /** A bundle with changes it has not written. */
-    private record Pending(Instant first, Instant last, Timing timing, Any settings, Any secrets) {
-
-        boolean due(Instant now) {
-            return !now.isBefore(last.plus(timing.quiet())) || !now.isBefore(first.plus(timing.maxDelay()));
-        }
-    }
-
-    private final OkfEntryStore entries;
+    private final OkfState state;
     private final Map<String, OkfRules> rules;
     private final EntityContent content;
     private final Clock clock;
-    private final BindingCache<OutputTarget> targets = new BindingCache<>(OkfSink::open);
-    private final Map<Bundle, Pending> pending = new HashMap<>();
+    private final Executor writers;
+    /** What is stopped before the state is closed, in order. */
+    private final List<ExecutorService> owned;
+    private final BindingCache<Bound> bindings = new BindingCache<>(
+            (settings, secrets) -> Bound.open(OkfBinding.of(settings, secrets)));
+    private final BundleSchedule schedule = new BundleSchedule();
     private final ExecutorService deliveries = Executors.newVirtualThreadPerTaskExecutor();
-    private final ScheduledExecutorService writes = Executors.newSingleThreadScheduledExecutor(
-            Thread.ofPlatform().name("okf-bundles").daemon().factory());
 
     /**
      * Creates a sink that writes due bundles every second.
      *
-     * @param entries where the latest entries are kept
+     * @param state what the sink has accepted; closed with the sink
      * @param rules the rules, one per connector
-     * @param content reads the bytes of entities whose rules read content
+     * @param content reads the bytes of entities whose rules read content; closed with the sink
+     * @param writers how many bundles are written at once
      * @return the sink
+     * @throws IOException when the state cannot be read
      */
-    static OkfSink start(OkfEntryStore entries, List<OkfRules> rules, EntityContent content) {
-        OkfSink sink = new OkfSink(entries, rules, content, Clock.systemUTC());
-        sink.writes.scheduleWithFixedDelay(sink::writeDue, 1, 1, TimeUnit.SECONDS);
+    static OkfSink start(OkfState state, List<OkfRules> rules, EntityContent content, int writers)
+            throws IOException {
+        ExecutorService pool = Executors.newFixedThreadPool(writers,
+                Thread.ofPlatform().name("okf-writer-", 0).daemon().factory());
+        ScheduledExecutorService ticks = Executors.newSingleThreadScheduledExecutor(
+                Thread.ofPlatform().name("okf-schedule").daemon().factory());
+        OkfSink sink = new OkfSink(state, rules, content, Clock.systemUTC(), pool, List.of(ticks, pool));
+        ticks.scheduleWithFixedDelay(() -> {
+            try {
+                sink.writeDue();
+            } catch (RuntimeException | Error e) {
+                LOG.log(System.Logger.Level.ERROR, "handing out the OKF bundles that are due failed", e);
+            }
+        }, 1, 1, TimeUnit.SECONDS);
         return sink;
     }
 
     /**
      * Creates a sink that writes bundles only when {@link #writeDue()} is called.
      *
-     * @param entries where the latest entries are kept
+     * @param state what the sink has accepted; closed with the sink
      * @param rules the rules, one per connector
-     * @param content reads the bytes of entities whose rules read content
+     * @param content reads the bytes of entities whose rules read content; closed with the sink
      * @param clock the time deliveries and bundles are judged by
+     * @param writers runs the writes
+     * @throws IOException when the state cannot be read
      */
-    OkfSink(OkfEntryStore entries, List<OkfRules> rules, EntityContent content, Clock clock) {
-        this.entries = entries;
+    OkfSink(OkfState state, List<OkfRules> rules, EntityContent content, Clock clock, Executor writers)
+            throws IOException {
+        this(state, rules, content, clock, writers, List.of());
+    }
+
+    private OkfSink(OkfState state, List<OkfRules> rules, EntityContent content, Clock clock, Executor writers,
+            List<ExecutorService> owned) throws IOException {
+        this.state = state;
         this.content = content;
         this.clock = clock;
+        this.writers = writers;
+        this.owned = owned;
         Map<String, OkfRules> byConnector = new HashMap<>();
         for (OkfRules connector : rules) {
             if (byConnector.putIfAbsent(connector.connectorId(), connector) != null) {
@@ -122,6 +137,15 @@ final class OkfSink implements DeliverySink {
             }
         }
         this.rules = Map.copyOf(byConnector);
+        for (Map.Entry<OkfBundleId, OkfBinding> unwritten : state.unwritten().entrySet()) {
+            OkfBinding binding = unwritten.getValue();
+            try {
+                schedule.found(unwritten.getKey(), binding, binding.timing(), clock.instant());
+            } catch (SinkFailure e) {
+                throw new IllegalStateException("the settings kept for " + unwritten.getKey() + " cannot be used: "
+                        + e.getMessage(), e);
+            }
+        }
     }
 
     @Override
@@ -135,15 +159,15 @@ final class OkfSink implements DeliverySink {
         CompletableFuture<DeliveryAck> ack = new CompletableFuture<>();
         deliveries.execute(() -> {
             try {
-                ack.complete(keep(request));
-            } catch (SinkFailure | RuntimeException failure) {
+                ack.complete(accept(request));
+            } catch (SinkFailure | RuntimeException | Error failure) {
                 ack.completeExceptionally(failure);
             }
         });
         return ack;
     }
 
-    private DeliveryAck keep(DeliverRequest request) throws SinkFailure {
+    private DeliveryAck accept(DeliverRequest request) throws SinkFailure {
         if (!request.hasChange() || !request.getChange().getEntity().hasRef()) {
             throw SinkFailure.invalid("the delivery carries no entity");
         }
@@ -153,147 +177,157 @@ final class OkfSink implements DeliverySink {
             throw new SinkFailure(Status.FAILED_PRECONDITION.withDescription("this OKF sink has no mapping for "
                     + "connector " + ref.getConnectorId() + "; it maps " + rules.keySet()));
         }
-        OutputTarget target = targets.get(request.getBindingId(), request.getSettings(), request.getSecrets());
-        Timing timing = Timing.of(request.getSettings());
-        Instant now = clock.instant();
-        Optional<OkfEntry> entry = entry(connector, request.getBindingId(), request.getChange(), now);
-        if (entry.isEmpty()) {
-            return DeliveryAck.newBuilder().setReceipt(key(target, new Bundle(request.getBindingId(),
-                    ref.getConnectorId(), ref.getConnectionId()))).build();
-        }
-        entries.put(request.getBindingId(), ref, entry.get());
-        Bundle bundle = new Bundle(request.getBindingId(), ref.getConnectorId(), ref.getConnectionId());
-        synchronized (pending) {
-            Pending before = pending.get(bundle);
-            pending.put(bundle, new Pending(before == null ? now : before.first(), now, timing,
-                    request.getSettings(), request.getSecrets()));
-        }
-        return DeliveryAck.newBuilder().setReceipt(key(target, bundle)).build();
-    }
-
-    /** Writes the bundles that are due; a bundle that fails to write is tried again once quiet. */
-    void writeDue() {
-        Instant now = clock.instant();
-        Map<Bundle, Pending> due = new LinkedHashMap<>();
-        synchronized (pending) {
-            pending.entrySet().removeIf(entry -> {
-                if (entry.getValue().due(now)) {
-                    due.put(entry.getKey(), entry.getValue());
-                    return true;
-                }
-                return false;
-            });
-        }
-        due.forEach((bundle, waiting) -> {
-            try {
-                write(bundle, waiting, now);
-            } catch (SinkFailure | IOException | RuntimeException e) {
-                LOG.log(System.Logger.Level.WARNING, "writing the OKF bundle of {0} failed; trying again: {1}",
-                        bundle, e.toString());
-                synchronized (pending) {
-                    pending.putIfAbsent(bundle, new Pending(waiting.first(), now, waiting.timing(),
-                            waiting.settings(), waiting.secrets()));
-                }
+        Bound bound = bindings.get(request.getBindingId(), request.getSettings(), request.getSecrets());
+        OkfBundleId bundle = OkfBundleId.of(request.getBindingId(), ref);
+        try {
+            if (keep(connector, bound, bundle, request.getChange())) {
+                schedule.changed(bundle, bound.binding(), bound.timing(), clock.instant());
             }
-        });
-    }
-
-    private void write(Bundle bundle, Pending waiting, Instant now) throws SinkFailure, IOException {
-        Map<String, CatalogEntry> written = new LinkedHashMap<>();
-        for (OkfEntry entry : entries.connection(bundle.bindingId(), bundle.connectorId(), bundle.connectionId())) {
-            written.put(entry.getPath(), OkfEntries.catalogEntry(entry));
+        } catch (IOException e) {
+            throw new SinkFailure(Status.UNAVAILABLE.withDescription(e.getMessage()).withCause(e));
         }
-        if (written.isEmpty()) {
-            return;
-        }
-        OkfRules connector = rules.get(bundle.connectorId());
-        OkfBundleInfo info = connector.mapping().getBundle();
-        OutputTarget target = targets.get(bundle.bindingId(), waiting.settings(), waiting.secrets());
-        KnowledgeBundle.assemble(info.getTitle(), info.getDescription(), connector.mapping().getActor(), now,
-                info.getSoftware(), List.copyOf(written.values())).write(target.store(), key(target, bundle));
+        return DeliveryAck.newBuilder().setReceipt(place(bound.target(), bundle)).build();
     }
 
     /**
-     * The entry to keep for a change: the rules' entry of its entity, deprecated on a delete. A
-     * delete without a payload deprecates the entry kept before.
+     * Keeps the entry of a changed entity. A delete deprecates the entry kept
+     * before, or the entry of its payload when none is; without either there
+     * is nothing to keep.
      */
-    private Optional<OkfEntry> entry(OkfRules connector, String bindingId, Change change, Instant now)
-            throws SinkFailure {
+    private boolean keep(OkfRules connector, Bound bound, OkfBundleId bundle, Change change)
+            throws SinkFailure, IOException {
         Entity entity = change.getEntity();
-        boolean delete = change.getOperation() == ChangeOperation.CHANGE_OPERATION_DELETE;
-        Optional<OkfEntry> entry;
-        if (entity.hasPayload()) {
-            entry = mapped(connector, entity, connector.readsContent(entity.getRef().getKind())
-                    ? content.read(entity) : ByteString.EMPTY, now);
-        } else if (delete) {
-            entry = entries.get(bindingId, entity.getRef());
-        } else {
-            entry = Optional.empty();
+        boolean deleted = change.getOperation() == ChangeOperation.CHANGE_OPERATION_DELETE;
+        if (deleted && state.delete(bundle, bound.binding(), entity.getRef())) {
+            return true;
         }
-        if (!delete) {
-            return entry;
+        if (!entity.hasPayload()) {
+            return false;
         }
-        return entry.map(live -> live.toBuilder().setConcept(live.getConcept().toBuilder()
-                .setStatus(OkfStatus.OKF_STATUS_DEPRECATED)).build());
+        try (OkfStateContent bytes = state.content(); OkfStateContent body = state.content()) {
+            boolean read = !deleted && connector.readsContent(entity.getRef().getKind())
+                    && content.read(entity, bytes);
+            Optional<OkfEntry> mapped = map(connector, entity, read ? bytes.measured()
+                    : OkfContent.getDefaultInstance());
+            if (mapped.isEmpty()) {
+                return false;
+            }
+            OkfEntry entry = deleted ? OkfState.deprecated(mapped.get()) : mapped.get();
+            require(entity.getRef(), entry, bound.target().store(), place(bound.target(), bundle));
+            OkfStateContent resource = read && entry.hasResourceContent() ? bytes : null;
+            if (entry.hasResourceBody()) {
+                entry.getResourceBody().writeTo(body);
+                entry = entry.toBuilder().setResourceContent(body.measured()).build();
+                resource = body;
+            }
+            boolean kept = state.keep(bundle, bound.binding(), entity.getRef(), entry, deleted, resource);
+            if (kept && resource != null) {
+                resource.kept();
+            }
+            return kept;
+        }
     }
 
-    private static Optional<OkfEntry> mapped(OkfRules connector, Entity entity, ByteString bytes, Instant now)
-            throws SinkFailure {
+    private Optional<OkfEntry> map(OkfRules connector, Entity entity, OkfContent bytes) throws SinkFailure {
+        Instant now = clock.instant();
         try {
-            Optional<OkfEntry> entry = connector.entry(entity, bytes, Timestamp.newBuilder()
-                    .setSeconds(now.getEpochSecond()).setNanos(now.getNano()).build());
-            entry.ifPresent(OkfEntries::catalogEntry);
-            return entry;
+            return connector.entry(entity, bytes, Timestamp.newBuilder().setSeconds(now.getEpochSecond())
+                    .setNanos(now.getNano()).build());
         } catch (IllegalArgumentException e) {
-            throw SinkFailure.invalid("the OKF rules of " + connector.connectorId() + " cannot map "
-                    + entity.getRef().getKind() + " " + entity.getRef().getNativeId() + ": " + e.getMessage());
+            throw refused(entity.getRef(), e);
         }
     }
 
-    private static String key(OutputTarget target, Bundle bundle) {
-        return ObjectKeys.under(target.prefix(), ObjectKeys.join(ObjectKeys.segment(bundle.connectorId()),
-                ObjectKeys.segment(bundle.connectionId())));
-    }
-
-    private static OutputTarget open(Any settings, Any secrets) throws SinkFailure {
-        OkfSinkSettings config = okfSettings(settings);
-        OkfSinkSecrets keys;
+    /** Refuses an entry the bundle or its store could not hold, so that what is kept can be written. */
+    private static void require(EntityRef ref, OkfEntry entry, OutputStore store, String place) throws SinkFailure {
         try {
-            keys = secrets.equals(Any.getDefaultInstance()) ? OkfSinkSecrets.getDefaultInstance()
-                    : secrets.unpack(OkfSinkSecrets.class);
-        } catch (InvalidProtocolBufferException e) {
-            throw SinkFailure.invalid("secrets are not an " + OkfSinkSecrets.getDescriptor().getFullName());
+            OkfEntries.require(entry);
+            store.requireKey(ObjectKeys.join(place, KnowledgeBundle.TREE, entry.getPath()));
+        } catch (IllegalArgumentException e) {
+            throw refused(ref, e);
         }
-        return switch (config.getStoreCase()) {
-            case FILESYSTEM -> new FilesystemTargets().open(Any.pack(config.getFilesystem()), Any.getDefaultInstance());
-            case S3 -> new S3Targets().open(Any.pack(config.getS3()),
-                    keys.hasS3() ? Any.pack(keys.getS3()) : Any.getDefaultInstance());
-            case STORE_NOT_SET -> throw SinkFailure.invalid("settings.store is required");
-        };
     }
 
-    private static OkfSinkSettings okfSettings(Any settings) throws SinkFailure {
+    private static SinkFailure refused(EntityRef ref, IllegalArgumentException e) {
+        return SinkFailure.invalid("the OKF rules of " + ref.getConnectorId() + " cannot map " + ref.getKind() + " "
+                + ref.getNativeId() + ": " + e.getMessage());
+    }
+
+    /** Hands the bundles that are due to the writers; one that fails to write waits for its next try. */
+    void writeDue() {
+        for (OkfBundleId bundle : schedule.take(clock.instant())) {
+            try {
+                writers.execute(() -> write(bundle));
+            } catch (RuntimeException | Error e) {
+                failed(bundle, e);
+            }
+        }
+    }
+
+    private void write(OkfBundleId bundle) {
         try {
-            return settings.unpack(OkfSinkSettings.class);
-        } catch (InvalidProtocolBufferException e) {
-            throw SinkFailure.invalid("settings are not an " + OkfSinkSettings.getDescriptor().getFullName());
+            update(bundle);
+        } catch (SinkFailure | IOException | RuntimeException | Error e) {
+            failed(bundle, e);
+            return;
+        }
+        schedule.written(bundle);
+    }
+
+    private void failed(OkfBundleId bundle, Throwable failure) {
+        Duration wait = schedule.failed(bundle, clock.instant());
+        LOG.log(System.Logger.Level.WARNING, "writing the OKF bundle of " + bundle + " failed; trying again in "
+                + wait, failure);
+    }
+
+    /** Brings the bundle up to what is kept of it now: first the tree, then the archives. */
+    private void update(OkfBundleId bundle) throws SinkFailure, IOException {
+        try (OkfSnapshot snapshot = state.snapshot(bundle)) {
+            if (!snapshot.behind()) {
+                return;
+            }
+            OkfRules connector = rules.get(bundle.connectorId());
+            if (connector == null) {
+                throw new IllegalStateException("this OKF sink has no mapping for connector " + bundle.connectorId()
+                        + " any more");
+            }
+            KnowledgeBundle written = new KnowledgeBundle(connector.mapping().getBundle(),
+                    connector.mapping().getActor(), clock.instant(), snapshot);
+            try (OutputTarget target = snapshot.binding().open()) {
+                String place = place(target, bundle);
+                if (snapshot.treeBehind()) {
+                    written.writeTree(target.store(), place);
+                    state.treeWritten(snapshot);
+                }
+                written.writeArchives(target.store(), place);
+                state.written(snapshot);
+            }
         }
     }
 
-    private static Duration duration(com.google.protobuf.Duration value) throws SinkFailure {
-        Duration duration = Duration.ofSeconds(value.getSeconds(), value.getNanos());
-        if (duration.isNegative()) {
-            throw SinkFailure.invalid("settings.quiet and settings.max_delay may not be negative");
-        }
-        return duration;
+    private static String place(OutputTarget target, OkfBundleId bundle) {
+        return SinkRecords.place(target.prefix(), bundle.connectorId(), bundle.connectionId());
     }
 
     @Override
     public void close() {
-        writes.shutdownNow();
-        deliveries.shutdownNow();
-        targets.close();
-        entries.close();
+        owned.forEach(OkfSink::stop);
+        stop(deliveries);
+        bindings.close();
         content.close();
+        state.close();
+    }
+
+    /** Interrupts what runs and waits for it, so that nothing uses what is closed next. */
+    private static void stop(ExecutorService executor) {
+        executor.shutdownNow();
+        try {
+            if (!executor.awaitTermination(STOP_WAIT.toMillis(), TimeUnit.MILLISECONDS)) {
+                LOG.log(System.Logger.Level.WARNING, "the OKF sink stops while work runs that did not end in {0}",
+                        STOP_WAIT);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 }

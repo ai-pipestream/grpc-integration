@@ -19,6 +19,11 @@ import io.grpc.stub.StreamObserver;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardWatchEventKinds;
+import java.nio.file.WatchKey;
+import java.nio.file.WatchService;
+import java.time.Instant;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -36,8 +41,9 @@ class SinkServerTest {
     @Test
     void eachSinkIdServesThatSink() throws Exception {
         for (String sinkId : new String[] {"filesystem", "s3", "kafka", "okf"}) {
-            try (SinkServer server = SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, sinkId,
-                    SinkServer.ENV_GRPC_PORT, "0", SinkServer.ENV_PLUGIN_DIR, plugins().toString()))) {
+            Map<String, String> env = new HashMap<>(okf(plugins()));
+            env.put(SinkServer.ENV_SINK_ID, sinkId);
+            try (SinkServer server = SinkServer.start(env)) {
                 ManagedChannel channel = channel(server);
                 try {
                     assertThat(SinkServiceGrpc.newBlockingStub(channel)
@@ -60,10 +66,75 @@ class SinkServerTest {
         return plugins;
     }
 
+    /** The environment of an OKF sink that starts. */
+    private Map<String, String> okf(Path plugins) {
+        return Map.of(SinkServer.ENV_SINK_ID, "okf", SinkServer.ENV_GRPC_PORT, "0", SinkServer.ENV_PLUGIN_DIR,
+                plugins.toString(), SinkServer.ENV_STATE_JDBC_URL, "jdbc:sqlite:" + root.resolve("okf.db"),
+                SinkServer.ENV_SECRET_KEY, SinkTestSupport.SECRET_KEY);
+    }
+
+    private void refused(String variable, String value, String message) throws Exception {
+        Map<String, String> env = new HashMap<>(okf(plugins()));
+        env.put(variable, value);
+        assertThatThrownBy(() -> SinkServer.start(env)).as("%s=%s", variable, value)
+                .isInstanceOf(IllegalArgumentException.class).hasMessageStartingWith(variable)
+                .hasMessageContaining(message);
+    }
+
+    @Test
+    void theOkfSinkNeedsADatabaseFileAndAKeyThatOpensIt() throws Exception {
+        refused(SinkServer.ENV_STATE_JDBC_URL, "", "is required for the okf sink");
+        refused(SinkServer.ENV_STATE_JDBC_URL, "jdbc:sqlite::memory:", "not a file");
+        refused(SinkServer.ENV_STATE_JDBC_URL, "jdbc:sqlite:" + root.resolve("missing/okf.db"), "cannot be used");
+        refused(SinkServer.ENV_STATE_JDBC_URL, "/var/lib/okf.db", "cannot be used");
+        refused(SinkServer.ENV_SECRET_KEY, "", "is required for the okf sink");
+        refused(SinkServer.ENV_SECRET_KEY, "c2hvcnQ=", "32 bytes");
+        refused(SinkServer.ENV_SECRET_KEY, "not base64!", "32 bytes");
+        assertThat(deliver(okf(plugins()), "fake").hasAck()).isTrue();
+        refused(SinkServer.ENV_SECRET_KEY, Base64.getEncoder().encodeToString("x".repeat(32).getBytes(
+                StandardCharsets.UTF_8)), "does not open the secrets");
+    }
+
+    @Test
+    void theOkfSinksWritersAreAWholeNumber() throws Exception {
+        for (String value : new String[] {"many", "1.5", "4s"}) {
+            refused(SinkServer.ENV_OKF_WRITERS, value, "must be a whole number");
+        }
+        refused(SinkServer.ENV_OKF_WRITERS, "0", "must be 1 or more");
+        Map<String, String> env = new HashMap<>(okf(plugins()));
+        env.put(SinkServer.ENV_OKF_WRITERS, "2");
+        assertThat(deliver(env, "fake").hasAck()).isTrue();
+    }
+
+    /** The process stops before the bundle is due; the next one writes it with no delivery. */
+    @Test
+    void theOkfSinkWritesWhatItAcceptedBeforeItStopped() throws Exception {
+        Map<String, String> env = okf(plugins());
+        assertThat(deliver(env, "fake").hasAck()).isTrue();
+        Path zip = root.resolve("fake/c/bundle.zip");
+        assertThat(zip).doesNotExist();
+
+        try (SinkServer server = SinkServer.start(env); WatchService changes = root.getFileSystem()
+                .newWatchService()) {
+            assertThat(server.sinkId()).isEqualTo("okf");
+            Path directory = Files.createDirectories(zip.getParent());
+            directory.register(changes, StandardWatchEventKinds.ENTRY_CREATE);
+            Instant end = Instant.now().plusSeconds(30);
+            while (!Files.exists(directory.resolve("bundle.warc.gz")) && Instant.now().isBefore(end)) {
+                WatchKey change = changes.poll(1, TimeUnit.SECONDS);
+                if (change != null) {
+                    change.reset();
+                }
+            }
+        }
+
+        assertThat(zip).isNotEmptyFile();
+        assertThat(root.resolve("fake/c/okf/pages/p1.md")).isNotEmptyFile();
+    }
+
     @Test
     void theOkfSinkMapsWithTheRulesOfThePluginDirectory() throws Exception {
-        Map<String, String> env = Map.of(SinkServer.ENV_SINK_ID, "okf", SinkServer.ENV_GRPC_PORT, "0",
-                SinkServer.ENV_PLUGIN_DIR, plugins().toString());
+        Map<String, String> env = okf(plugins());
 
         assertThat(deliver(env, "fake").hasAck()).isTrue();
         assertThat(deliver(env, "other").getError().getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION.value());
@@ -71,27 +142,22 @@ class SinkServerTest {
 
     @Test
     void theOkfSinkNeedsRuleFilesThatCompile(@TempDir Path empty) throws Exception {
-        assertThatThrownBy(() -> SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, "okf")))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("SINK_PLUGIN_DIR is required");
-        assertThatThrownBy(() -> SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, "okf",
-                SinkServer.ENV_PLUGIN_DIR, empty.toString())))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("no *.okf.txtpb file");
+        refused(SinkServer.ENV_PLUGIN_DIR, "", "is required");
+        refused(SinkServer.ENV_PLUGIN_DIR, empty.toString(), "no *.okf.txtpb file");
         Path plugins = plugins();
         Files.writeString(plugins.resolve("fake.okf.txtpb"), OkfTestRules.FAKE.replace("entity.ref.kind",
                 "entity.ref.nope"), StandardCharsets.UTF_8);
-        assertThatThrownBy(() -> SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, "okf",
-                SinkServer.ENV_PLUGIN_DIR, plugins.toString())))
+        assertThatThrownBy(() -> SinkServer.start(okf(plugins)))
                 .isInstanceOf(OkfRuleException.class).hasMessageContaining("does not compile");
         Files.delete(plugins.resolve("fake.okf.binpb"));
-        assertThatThrownBy(() -> SinkServer.start(Map.of(SinkServer.ENV_SINK_ID, "okf",
-                SinkServer.ENV_PLUGIN_DIR, plugins.toString())))
+        assertThatThrownBy(() -> SinkServer.start(okf(plugins)))
                 .isInstanceOf(OkfRuleException.class).hasMessageContaining("fake.okf.binpb");
     }
 
     @Test
     void aDeliveryOverTheMessageLimitOfTheProcessIsRefused() throws Exception {
-        Map<String, String> env = new HashMap<>(Map.of(SinkServer.ENV_SINK_ID, "okf", SinkServer.ENV_GRPC_PORT, "0",
-                SinkServer.ENV_PLUGIN_DIR, plugins().toString(), GrpcTransport.ENV_MAX_MESSAGE_BYTES, "10000"));
+        Map<String, String> env = new HashMap<>(okf(plugins()));
+        env.put(GrpcTransport.ENV_MAX_MESSAGE_BYTES, "10000");
         assertThat(deliver(env, "fake").hasAck()).isTrue();
 
         env.put(GrpcTransport.ENV_MAX_MESSAGE_BYTES, "100");

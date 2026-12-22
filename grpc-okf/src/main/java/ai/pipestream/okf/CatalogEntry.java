@@ -1,6 +1,5 @@
 package ai.pipestream.okf;
 
-import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 
 /**
@@ -30,7 +29,7 @@ public record CatalogEntry(
         OkfConcept concept,
         String targetUri,
         String mediaType,
-        byte[] resourceBody,
+        MeasuredContent resourceBody,
         String kind,
         Capture capture) {
 
@@ -61,7 +60,7 @@ public record CatalogEntry(
     }
 
     /**
-     * Copies the resource body.
+     * Checks the entry.
      *
      * @param path markdown path
      * @param concept concept
@@ -82,14 +81,22 @@ public record CatalogEntry(
         if (targetUri.isBlank()) {
             throw new IllegalArgumentException("targetUri is required");
         }
+        requireOneLine("targetUri", targetUri);
+        requireOneLine("mediaType", mediaType);
         if (capture == Capture.NOT_FETCHED) {
-            if (resourceBody.length != 0) {
+            if (resourceBody.size() != 0) {
                 throw new IllegalArgumentException(
                         "an entry whose resource was not fetched has no resource body");
             }
             concept = concept.toBuilder().extra(CAPTURE_KEY, capture.wire()).build();
         }
-        resourceBody = resourceBody.clone();
+    }
+
+    /** WARC writes the value on one header line. */
+    private static void requireOneLine(String field, String value) {
+        if (value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0) {
+            throw new IllegalArgumentException(field + " has a line break");
+        }
     }
 
     /**
@@ -103,7 +110,7 @@ public record CatalogEntry(
      * @param kind collection-page kind
      */
     public CatalogEntry(String path, OkfConcept concept, String targetUri, String mediaType,
-            byte[] resourceBody, String kind) {
+            MeasuredContent resourceBody, String kind) {
         this(path, concept, targetUri, mediaType, resourceBody, kind, Capture.CAPTURED);
     }
 
@@ -120,7 +127,7 @@ public record CatalogEntry(
      */
     public static CatalogEntry notFetched(String path, OkfConcept concept, String targetUri,
             String mediaType, String kind) {
-        return new CatalogEntry(path, concept, targetUri, mediaType, new byte[0], kind,
+        return new CatalogEntry(path, concept, targetUri, mediaType, MeasuredContent.EMPTY, kind,
                 Capture.NOT_FETCHED);
     }
 
@@ -140,22 +147,5 @@ public record CatalogEntry(
      */
     public String title() {
         return concept.title().orElse(path);
-    }
-
-    /**
-     * UTF-8 helper when the resource body is text.
-     *
-     * @param path markdown path
-     * @param concept concept
-     * @param targetUri live URI
-     * @param mediaType MIME type
-     * @param text resource text
-     * @param kind kind
-     * @return the entry
-     */
-    public static CatalogEntry text(String path, OkfConcept concept, String targetUri,
-            String mediaType, String text, String kind) {
-        byte[] bytes = text == null ? new byte[0] : text.getBytes(StandardCharsets.UTF_8);
-        return new CatalogEntry(path, concept, targetUri, mediaType, bytes, kind);
     }
 }

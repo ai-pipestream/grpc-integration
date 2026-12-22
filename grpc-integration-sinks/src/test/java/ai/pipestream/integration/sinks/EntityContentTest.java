@@ -15,10 +15,18 @@ import io.grpc.Server;
 import io.grpc.Status;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
+import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -29,8 +37,10 @@ class EntityContentTest {
     private final List<ReadContentRequest> requests = new CopyOnWriteArrayList<>();
     private Server server;
     private EntityContent content;
+    private final CountDownLatch cancelled = new CountDownLatch(1);
+    private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
 
-    /** A core whose content is the six bytes "abcdef", in two chunks. */
+    /** A core whose content is the six bytes "abcdef", in two chunks; the read of "endless" sends one byte and never ends. */
     private final class Core extends EntityServiceGrpc.EntityServiceImplBase {
 
         @Override
@@ -38,6 +48,11 @@ class EntityContentTest {
             requests.add(request);
             if (request.getRevision().getRef().getNativeId().equals("gone")) {
                 out.onError(Status.NOT_FOUND.withDescription("no such revision").asRuntimeException());
+                return;
+            }
+            if (request.getRevision().getRef().getNativeId().equals("endless")) {
+                ((ServerCallStreamObserver<ReadContentResponse>) out).setOnCancelHandler(cancelled::countDown);
+                out.onNext(ReadContentResponse.newBuilder().setChunk(ByteString.copyFromUtf8("a")).build());
                 return;
             }
             out.onNext(ReadContentResponse.newBuilder().setHeader(Content.newBuilder().setSizeBytes(6)).build());
@@ -67,9 +82,22 @@ class EntityContentTest {
 
     @Test
     void referencedBytesAreReadAtTheDeliveredRevision() throws Exception {
-        ByteString bytes = content.read(entity("f1", Content.newBuilder().setReference("claim").build()));
+        List<String> writes = new ArrayList<>();
+        boolean read = content.read(entity("f1", Content.newBuilder().setReference("claim").build()),
+                new OutputStream() {
+                    @Override
+                    public void write(int b) {
+                        writes.add(String.valueOf((char) b));
+                    }
 
-        assertThat(bytes.toStringUtf8()).isEqualTo("abcdef");
+                    @Override
+                    public void write(byte[] chunk, int offset, int length) {
+                        writes.add(new String(chunk, offset, length, StandardCharsets.UTF_8));
+                    }
+                });
+
+        assertThat(read).isTrue();
+        assertThat(writes).as("each chunk as it came").containsExactly("abc", "def");
         assertThat(requests).singleElement().satisfies(request -> {
             assertThat(request.getRevision().getRef().getNativeId()).isEqualTo("f1");
             assertThat(request.getRevision().getRevisionId()).isEqualTo("r7");
@@ -78,15 +106,34 @@ class EntityContentTest {
 
     @Test
     void inlineBytesAndNoBytesNeedNoRead() throws Exception {
-        assertThat(content.read(entity("f1", Content.newBuilder().setInline(ByteString.copyFromUtf8("x")).build()))
-                .toStringUtf8()).isEqualTo("x");
-        assertThat(content.read(entity("f1", Content.newBuilder().setMediaType("text/plain").build()))).isEmpty();
+        assertThat(content.read(entity("f1", Content.newBuilder().setMediaType("text/plain").build()), bytes))
+                .isFalse();
+        assertThat(bytes.toString(StandardCharsets.UTF_8)).isEmpty();
+        assertThat(content.read(entity("f1", Content.newBuilder().setInline(ByteString.copyFromUtf8("x")).build()),
+                bytes)).isTrue();
+        assertThat(bytes.toString(StandardCharsets.UTF_8)).isEqualTo("x");
         assertThat(requests).isEmpty();
     }
 
     @Test
+    void aReadWhoseBytesAreNotTakenIsCancelled() throws Exception {
+        OutputStream full = new OutputStream() {
+            @Override
+            public void write(int b) throws IOException {
+                throw new IOException("disk full");
+            }
+        };
+
+        assertThatThrownBy(() -> content.read(entity("endless", Content.newBuilder().setReference("claim").build()),
+                full)).isInstanceOf(IOException.class).hasMessage("disk full");
+
+        assertThat(cancelled.await(10, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
     void aRefusedReadFailsTheDeliveryWithTheCoresStatus() {
-        assertThatThrownBy(() -> content.read(entity("gone", Content.newBuilder().setReference("claim").build())))
+        assertThatThrownBy(() -> content.read(entity("gone", Content.newBuilder().setReference("claim").build()),
+                bytes))
                 .isInstanceOfSatisfying(SinkFailure.class, failure -> {
                     assertThat(failure.status().getCode()).isEqualTo(Status.Code.NOT_FOUND);
                     assertThat(failure).hasMessageContaining("file gone").hasMessageContaining("no such revision");
@@ -98,7 +145,8 @@ class EntityContentTest {
         Server remote = GrpcTransport.from(Map.of()).server(0).addService(new Core()).build().start();
         try (EntityContent limited = EntityContent.through(GrpcTransport.from(
                 Map.of(GrpcTransport.ENV_MAX_MESSAGE_BYTES, "4")).channel("localhost:" + remote.getPort()).build())) {
-            assertThatThrownBy(() -> limited.read(entity("f1", Content.newBuilder().setReference("claim").build())))
+            assertThatThrownBy(() -> limited.read(entity("f1", Content.newBuilder().setReference("claim").build()),
+                    bytes))
                     .isInstanceOfSatisfying(SinkFailure.class, failure -> {
                         assertThat(failure.status().getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
                         assertThat(failure).hasMessageContaining("gRPC message exceeds maximum size 4: 5");

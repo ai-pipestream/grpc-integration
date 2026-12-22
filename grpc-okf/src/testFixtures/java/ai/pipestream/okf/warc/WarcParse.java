@@ -52,7 +52,7 @@ public final class WarcParse {
             if (headerEnd < 0) {
                 throw new AssertionError("truncated WARC headers at offset " + i);
             }
-            String headerText = new String(warc, i, headerEnd - i, StandardCharsets.US_ASCII);
+            String headerText = new String(warc, i, headerEnd - i, StandardCharsets.UTF_8);
             List<String> lines = crlfLines(headerText);
             if (lines.isEmpty() || !lines.get(0).startsWith("WARC/")) {
                 throw new AssertionError("expected WARC version line, got: " + headerText);

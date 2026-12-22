@@ -2,12 +2,11 @@ package ai.pipestream.okf.warc;
 
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.HexFormat;
 import java.util.Locale;
 
 /**
  * WARC digest helpers. IIPC/IA use {@code WARC-Block-Digest: sha1:} plus RFC 4648
- * base32 without padding. We also emit hex SHA-256 in OKF extras.
+ * base32 without padding.
  */
 public final class WarcDigest {
 
@@ -15,43 +14,26 @@ public final class WarcDigest {
     }
 
     /**
-     * SHA-1 of {@code payload}.
+     * A new SHA-1 digest.
      *
-     * @param payload bytes
-     * @return 20-byte digest
+     * @return the digest
      */
-    public static byte[] sha1(byte[] payload) {
-        return digest("SHA-1", payload);
-    }
-
-    /**
-     * SHA-256 of {@code payload}.
-     *
-     * @param payload bytes
-     * @return 32-byte digest
-     */
-    public static byte[] sha256(byte[] payload) {
-        return digest("SHA-256", payload);
+    public static MessageDigest sha1() {
+        try {
+            return MessageDigest.getInstance("SHA-1");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-1 is required", e);
+        }
     }
 
     /**
      * {@code sha1:} plus RFC 4648 base32, no padding, uppercase.
      *
-     * @param payload bytes
+     * @param sha1 a finished SHA-1 digest
      * @return WARC digest token
      */
-    public static String sha1Base32(byte[] payload) {
-        return "sha1:" + base32NoPad(sha1(payload));
-    }
-
-    /**
-     * {@code sha256:} plus lowercase hex.
-     *
-     * @param payload bytes
-     * @return digest token
-     */
-    public static String sha256Hex(byte[] payload) {
-        return "sha256:" + HexFormat.of().formatHex(sha256(payload));
+    public static String sha1Label(byte[] sha1) {
+        return "sha1:" + base32NoPad(sha1);
     }
 
     /**
@@ -63,14 +45,6 @@ public final class WarcDigest {
     public static String base32NoPad(byte[] data) {
         String encoded = new Base32().encodeToString(data).replace("=", "");
         return encoded.toUpperCase(Locale.ROOT);
-    }
-
-    private static byte[] digest(String algorithm, byte[] payload) {
-        try {
-            return MessageDigest.getInstance(algorithm).digest(payload);
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException(algorithm + " is required", e);
-        }
     }
 
     /** Minimal RFC 4648 base32 encoder. */

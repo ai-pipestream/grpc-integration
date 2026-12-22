@@ -1,6 +1,7 @@
 package ai.pipestream.okf;
 
 import ai.pipestream.integration.v1.Entity;
+import ai.pipestream.okf.v1.OkfContent;
 import ai.pipestream.okf.v1.OkfEntry;
 import ai.pipestream.okf.v1.OkfKindMapping;
 import ai.pipestream.okf.v1.OkfMapping;
@@ -13,7 +14,6 @@ import ai.protomolt.proto.mapper.ProtoFieldMapper;
 import ai.protomolt.proto.mapper.ProtoFieldMapperImpl;
 import ai.protomolt.proto.mapper.cel.CelMappingRule;
 import ai.protomolt.proto.mapper.cel.CelProtoMapper;
-import com.google.protobuf.ByteString;
 import com.google.protobuf.Descriptors.Descriptor;
 import com.google.protobuf.DynamicMessage;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -36,7 +36,7 @@ public final class OkfRules {
 
     /** The variable each rule reads the entry built so far from. */
     static final String ENTRY = "entry";
-    /** The variable holding the entity's content bytes, for kinds that read them. */
+    /** The variable holding the length and digest of the entity's content, for kinds that read it. */
     static final String CONTENT = "content";
 
     private record Kind(CelEvaluator evaluator, List<CelMappingRule> rules, Descriptor payload,
@@ -95,7 +95,7 @@ public final class OkfRules {
                 .addMessageVar(ENTRY, OkfEntry.getDescriptor())
                 .addVar("actor", SimpleType.STRING)
                 .addVar("now", SimpleType.TIMESTAMP)
-                .addVar(CONTENT, SimpleType.BYTES)
+                .addMessageVar(CONTENT, OkfContent.getDescriptor())
                 .addFunctions(OkfFunctions.declarations(), OkfFunctions.bindings());
         OkfEntry.getDescriptor().getFile().getMessageTypes().forEach(environment::addMessageType);
         if (payload != null) {
@@ -164,7 +164,7 @@ public final class OkfRules {
     }
 
     /**
-     * Whether the rules of a kind read the entity's content bytes.
+     * Whether the rules of a kind read the entity's content.
      *
      * @param kind the entity kind
      * @return true when the kind's mapping sets {@code reads_content}
@@ -175,7 +175,7 @@ public final class OkfRules {
     }
 
     /**
-     * Maps an entity without its content bytes.
+     * Maps an entity without its content.
      *
      * @param entity the entity
      * @param now the time a missing timestamp stands for
@@ -183,19 +183,20 @@ public final class OkfRules {
      * @throws OkfRuleException when the payload does not parse or a rule fails
      */
     public Optional<OkfEntry> entry(Entity entity, Timestamp now) {
-        return entry(entity, ByteString.EMPTY, now);
+        return entry(entity, OkfContent.getDefaultInstance(), now);
     }
 
     /**
      * Maps an entity.
      *
      * @param entity the entity
-     * @param content the entity's content bytes; empty when they were not read
+     * @param content the length and digest of the entity's content; the default instance when it was not read
      * @param now the time a missing timestamp stands for
      * @return the entry, or empty when the rules write no entry for the entity's kind
-     * @throws OkfRuleException when the payload does not parse or a rule fails
+     * @throws OkfRuleException when the payload does not parse, a rule fails, or the rules set a
+     *     {@code resource_content} that is not {@code content}
      */
-    public Optional<OkfEntry> entry(Entity entity, ByteString content, Timestamp now) {
+    public Optional<OkfEntry> entry(Entity entity, OkfContent content, Timestamp now) {
         Kind kind = kinds.get(entity.getRef().getKind());
         if (kind == null) {
             return Optional.empty();
@@ -214,6 +215,10 @@ public final class OkfRules {
         } catch (MappingException | RuntimeException e) {
             throw new OkfRuleException("OKF rules failed on " + entity.getRef().getKind() + " "
                     + entity.getRef().getNativeId() + ": " + e.getMessage(), e);
+        }
+        if (entry.hasResourceContent() && !entry.getResourceContent().equals(content)) {
+            throw new OkfRuleException("the OKF rules set resource_content of " + entity.getRef().getKind() + " "
+                    + entity.getRef().getNativeId() + " to something other than its content");
         }
         return Optional.of(entry.build());
     }

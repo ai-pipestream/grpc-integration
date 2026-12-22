@@ -47,6 +47,7 @@ import io.grpc.ManagedChannel;
 import io.grpc.Server;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
+import java.io.OutputStream;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -176,7 +177,9 @@ class EntityContentThroughCoreTest {
         Entity delivered = delivered();
 
         assertThat(delivered.getContent().hasReference()).isTrue();
-        assertThat(content.read(delivered)).isEqualTo(bytes);
+        ByteString.Output read = ByteString.newOutput();
+        assertThat(content.read(delivered, read)).isTrue();
+        assertThat(read.toByteString()).isEqualTo(bytes);
     }
 
     @Test
@@ -184,7 +187,8 @@ class EntityContentThroughCoreTest {
         Entity delivered = delivered();
         payloadSeconds = 2;
 
-        assertThatThrownBy(() -> content.read(delivered)).isInstanceOfSatisfying(SinkFailure.class, failure -> {
+        assertThatThrownBy(() -> content.read(delivered, OutputStream.nullOutputStream()))
+                .isInstanceOfSatisfying(SinkFailure.class, failure -> {
             assertThat(failure.status().getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
             assertThat(failure).hasMessageContaining("file F1");
         });

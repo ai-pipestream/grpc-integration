@@ -1,21 +1,31 @@
 package ai.pipestream.output;
 
-import org.junit.jupiter.api.Test;
-
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.io.ByteArrayOutputStream;
+import org.junit.jupiter.api.Test;
 
 class OutputObjectTest {
 
     @Test
-    void copiesBytesAndRejectsTraversal() {
+    void copiesBytesHeldInMemory() throws Exception {
         byte[] payload = {1, 2};
         OutputObject object = OutputObject.of("ENG/pages/200.pb", payload, "application/x-protobuf");
         payload[0] = 9;
-        assertThat(object.content()[0]).isEqualTo((byte) 1);
-        assertThatThrownBy(() -> OutputObject.of("../escape", new byte[0], "text/plain"))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> OutputObject.of("/abs", new byte[0], "text/plain"))
-                .isInstanceOf(IllegalArgumentException.class);
+
+        ByteArrayOutputStream written = new ByteArrayOutputStream();
+        object.content().writeTo(written);
+
+        assertThat(written.toByteArray()).containsExactly(1, 2);
+    }
+
+    @Test
+    void refusesKeysThatLeaveTheStoreOrNameNothing() {
+        for (String key : new String[] {"../escape", "a/../b", "a/.", "/abs", "a//b", "a/", " ", ""}) {
+            assertThatThrownBy(() -> OutputObject.of(key, new byte[0], "text/plain")).as("key \"%s\"", key)
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(OutputObject.of("v1..2/a..b.md", new byte[0], "text/plain").key()).isEqualTo("v1..2/a..b.md");
     }
 }

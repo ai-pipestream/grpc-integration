@@ -42,8 +42,9 @@ message OkfKindMapping {
   // Rules, in order.
   repeated OkfRule rules = 3;
   // True: the sink reads the entity's content bytes (inline, or through
-  // EntityService.ReadContent) and the rules see them as `content`. False:
-  // `content` is empty.
+  // EntityService.ReadContent) and the rules see their length and SHA-256 as
+  // `content` (an OkfContent), which a rule may set as `resource_content`.
+  // False: `content` is empty.
   bool reads_content = 4;
 }
 

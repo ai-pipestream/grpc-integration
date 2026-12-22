@@ -11,6 +11,8 @@
  * <p>{@link ai.pipestream.okf.OkfRules} maps connector entities to
  * {@code ai.pipestream.okf.v1.OkfEntry} values with CEL rules read by
  * {@link ai.pipestream.okf.OkfRuleFiles}; {@link ai.pipestream.okf.OkfEntries}
- * turns an entry into the {@link ai.pipestream.okf.CatalogEntry} the writer saves.
+ * turns an entry into the {@link ai.pipestream.okf.CatalogEntry} that is
+ * written. {@link ai.pipestream.okf.KnowledgeBundle} streams the
+ * {@link ai.pipestream.okf.BundleEntries} of a bundle to an output store.
  */
 package ai.pipestream.okf;
