@@ -19,16 +19,23 @@ import com.google.protobuf.Message;
 import com.google.protobuf.Timestamp;
 import io.grpc.BindableService;
 import io.grpc.ManagedChannel;
+import io.grpc.Metadata;
 import io.grpc.Server;
 import io.grpc.ServerBuilder;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
 import io.grpc.ServerInterceptors;
+import io.grpc.Status;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import java.io.IOException;
 import java.security.SecureRandom;
 import java.sql.SQLException;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Function;
@@ -57,6 +64,10 @@ final class CoreFixture implements AutoCloseable {
     final LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite;
     final RunStore runs = new MemoryRunStore();
     final PayloadStore payloads = new MemoryPayloadStore();
+    /** The name of every LedgerWriteService call made, in order. */
+    final List<String> ledgerWrites = new CopyOnWriteArrayList<>();
+    /** The LedgerWriteService call that fails with INTERNAL, by name; empty = none. */
+    volatile String failingLedgerWrite = "";
 
     /**
      * Starts the core around a connector, which it reaches in process, as it does every hook and sink.
@@ -85,7 +96,8 @@ final class CoreFixture implements AutoCloseable {
         String ledgerName = InProcessServerBuilder.generateName();
         store = new Ledger();
         ledgerServer = InProcessServerBuilder.forName(ledgerName).executor(executor)
-                .addService(new LedgerGrpcService(store)).addService(new LedgerWriteGrpcService(store))
+                .addService(new LedgerGrpcService(store))
+                .addService(ServerInterceptors.intercept(new LedgerWriteGrpcService(store), ledgerWriteCalls()))
                 .build().start();
         ledgerChannel = InProcessChannelBuilder.forName(ledgerName).build();
         ledger = LedgerServiceGrpc.newBlockingStub(ledgerChannel);
@@ -114,6 +126,24 @@ final class CoreFixture implements AutoCloseable {
                 .addService(ServerInterceptors.intercept(service, new HookChain())).build().start();
         channel = InProcessChannelBuilder.forName(name).build();
         stub = EntityServiceGrpc.newBlockingStub(channel);
+    }
+
+    /** Keeps the name of every call and fails the one a test names. */
+    private ServerInterceptor ledgerWriteCalls() {
+        return new ServerInterceptor() {
+            @Override
+            public <Q, R> ServerCall.Listener<Q> interceptCall(ServerCall<Q, R> call, Metadata headers,
+                    ServerCallHandler<Q, R> next) {
+                String name = call.getMethodDescriptor().getBareMethodName();
+                ledgerWrites.add(name);
+                if (name.equals(failingLedgerWrite)) {
+                    call.close(Status.INTERNAL.withDescription("ledger refused " + name), new Metadata());
+                    return new ServerCall.Listener<>() {
+                    };
+                }
+                return next.startCall(call, headers);
+            }
+        };
     }
 
     /**

@@ -13,7 +13,6 @@ import ai.pipestream.integration.v1.PassCompleted;
 import ai.pipestream.integration.v1.Run;
 import ai.pipestream.integration.v1.RunKind;
 import ai.pipestream.integration.v1.RunState;
-import ai.pipestream.integration.v1.ScopeCursor;
 import ai.pipestream.integration.v1.StartExtractRequest;
 import ai.pipestream.integration.v1.StartWatchRequest;
 import ai.pipestream.integration.v1.WatchRunResponse;
@@ -46,9 +45,11 @@ import java.util.concurrent.TimeoutException;
  * to the run's log before anything reads it. A connection has at most one
  * RUNNING run per scope. A run the process stopped under stays RUNNING in
  * the store and starts again when the store is opened by the next process:
- * an Extract run reads its pass again, a watch run opens its feed from the
- * stored checkpoint. When a sink binding with resolve_access delivers the
- * connection, its stale access is refreshed before the run reads anything.
+ * an Extract run reads its pass again and a watch run opens its feed again,
+ * both from the stored cursors of the scopes the run had finished
+ * ({@link PassSteps#since}). When a sink binding with resolve_access
+ * delivers the connection, its stale access is refreshed before the run
+ * reads anything.
  */
 final class Runs implements AutoCloseable {
 
@@ -328,10 +329,12 @@ final class Runs implements AutoCloseable {
         PassSteps.Pass pass = steps.begin(run, new EntityRecorder.Source(connection.registration(),
                 started.getConnectionId(), started.getRunId(),
                 request.hasOptions() ? request.getOptions() : Any.getDefaultInstance()),
-                new PostHooks.Trigger(Action.ACTION_EXTRACT, request));
+                new PostHooks.Trigger(Action.ACTION_EXTRACT, request), request.getReconcile()
+                        ? PassSteps.Reconciling.EVERY_MARKER : PassSteps.Reconciling.RESWEPT_SCOPES_ONLY);
         ExtractRequest.Builder extract = ExtractRequest.newBuilder().setConnection(connection.context())
                 .addAllScope(request.getScopeList()).addAllKinds(request.getKindsList())
-                .addAllSince(since(request)).setMetadataOnly(request.getMetadataOnly())
+                .addAllSince(steps.since(started, request.getScopeList(), request.getSinceList(),
+                        request.getResume())).setMetadataOnly(request.getMetadataOnly())
                 .setRunId(started.getRunId()).setIncludeSecurity(request.getIncludeSecurity())
                 .setOnExpiredCursor(request.getOnExpiredCursor());
         if (request.hasOptions()) {
@@ -358,23 +361,9 @@ final class Runs implements AutoCloseable {
             throw Status.INTERNAL.withDescription("connector " + connection.connectorId()
                     + " ended the Extract stream with no PassCompleted").asRuntimeException();
         }
-        int reconciled = steps.reconcile(pass, request.getReconcile());
-        List<ScopeCursor> cursors = completed.getCursorsList();
-        run.update(builder -> builder.setReconciled(reconciled).clearCursors().addAllCursors(cursors));
-        steps.checkpoint(pass, cursors);
+        steps.complete(pass, completed);
         run.update(builder -> builder.setCheckpointStored(true));
         finish(run, RunState.RUN_STATE_COMPLETED, null);
-    }
-
-    /** The cursors an Extract pass starts from: the request's, the stored checkpoint's when resuming, or none. */
-    private List<ScopeCursor> since(StartExtractRequest request) {
-        if (request.getSinceCount() > 0) {
-            return request.getSinceList();
-        }
-        if (!request.getResume()) {
-            return List.of();
-        }
-        return steps.stored(request.getConnectionId(), request.getScopeList());
     }
 
     /**

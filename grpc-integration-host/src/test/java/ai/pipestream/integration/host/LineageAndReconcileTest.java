@@ -23,10 +23,12 @@ import ai.pipestream.integration.v1.EntityKind;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.EntityRevision;
 import ai.pipestream.integration.v1.EntityServiceGrpc;
+import ai.pipestream.integration.v1.ExtractCompleted;
 import ai.pipestream.integration.v1.ExtractEvent;
 import ai.pipestream.integration.v1.ExtractRequest;
 import ai.pipestream.integration.v1.ExtractResponse;
 import ai.pipestream.integration.v1.GetAssetRequest;
+import ai.pipestream.integration.v1.GetCheckpointRequest;
 import ai.pipestream.integration.v1.GetLineageRequest;
 import ai.pipestream.integration.v1.HookCompleted;
 import ai.pipestream.integration.v1.HookPhase;
@@ -44,6 +46,7 @@ import ai.pipestream.integration.v1.RegisterConnectorRequest;
 import ai.pipestream.integration.v1.RegisterHookRequest;
 import ai.pipestream.integration.v1.RunState;
 import ai.pipestream.integration.v1.ScopeCompleted;
+import ai.pipestream.integration.v1.ScopeCursor;
 import ai.pipestream.integration.v1.StartExtractRequest;
 import ai.pipestream.integration.v1.WatchRunRequest;
 import ai.pipestream.integration.v1.WatchRunResponse;
@@ -60,8 +63,11 @@ import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -69,8 +75,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * GetLineage and the reconcile rpcs of the core process, over its SQLite
- * stores, with a connector and a hook reached over the network.
+ * GetLineage, the reconcile rpcs and the cursors of scope markers in the core
+ * process, over its SQLite stores, with a connector and a hook reached over
+ * the network.
  */
 class LineageAndReconcileTest {
 
@@ -86,6 +93,9 @@ class LineageAndReconcileTest {
 
     private final String key = randomKey();
     private volatile List<ExtractEvent> frames = List.of();
+    /** When true, Extract stays open after its frames until the call is cancelled. */
+    private volatile boolean waits;
+    private final BlockingQueue<ExtractRequest> extracts = new LinkedBlockingQueue<>();
     private Server source;
     private IntegrationHost host;
     private ManagedChannel channel;
@@ -110,8 +120,12 @@ class LineageAndReconcileTest {
 
             @Override
             public void extract(ExtractRequest request, StreamObserver<ExtractResponse> observer) {
+                extracts.add(request);
+                boolean open = waits;
                 frames.forEach(frame -> observer.onNext(ExtractResponse.newBuilder().setEvent(frame).build()));
-                observer.onCompleted();
+                if (!open) {
+                    observer.onCompleted();
+                }
             }
         }).addService(new HookServiceGrpc.HookServiceImplBase() {
             @Override
@@ -200,6 +214,61 @@ class LineageAndReconcileTest {
                 .build()).forEachRemaining(log::add);
         assertThat(log.getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
         return run;
+    }
+
+    /** The marker of a space's sweep with its cursor and the kinds it listed in full. */
+    private static ExtractEvent marker(String space, String cursor, String... kinds) {
+        return ExtractEvent.newBuilder().setScopeCompleted(ScopeCompleted.newBuilder().setScope(ref("space", space))
+                .setCursor(cursor).addAllEnumeratedKinds(List.of(kinds))).build();
+    }
+
+    private static ScopeCursor cursor(String space, String cursor) {
+        return ScopeCursor.newBuilder().setScope(ref("space", space)).setCursor(cursor).build();
+    }
+
+    private List<ScopeCursor> checkpoint() {
+        return LedgerServiceGrpc.newBlockingStub(channel).getCheckpoint(GetCheckpointRequest.newBuilder()
+                .setConnectionId("conn-1").build()).getCheckpoint().getCursorsList();
+    }
+
+    @Test
+    void aFullRunTheProcessStoppedUnderGoesOnFromTheScopeItFinishedAndReadsTheRestInFull() throws Exception {
+        extract(change(ref("page", "P1"), "S1"), change(ref("page", "P2"), "S1"), change(ref("page", "P8"), "S2"),
+                change(ref("page", "P9"), "S2"), marker("S2", "b0"));
+        extracts.clear();
+        frames = List.of(change(ref("page", "P1"), "S1"), marker("S1", "a1", "page"), change(ref("page", "P8"), "S2"));
+        waits = true;
+        String run = entities().startExtract(StartExtractRequest.newBuilder().setConnectionId("conn-1")
+                .setReconcile(true).build()).getRun().getRunId();
+        WatchRunResponse reached = null;
+        Iterator<WatchRunResponse> log = entities().withDeadlineAfter(30, TimeUnit.SECONDS)
+                .watchRun(WatchRunRequest.newBuilder().setRunId(run).build());
+        while (reached == null || !reached.getConnector().getChange().getEntity().getRef()
+                .equals(ref("page", "P8"))) {
+            reached = log.next();
+        }
+
+        waits = false;
+        frames = List.of(marker("S1", "a2"), change(ref("page", "P8"), "S2"), marker("S2", "b1", "page"),
+                ExtractEvent.newBuilder().setPassCompleted(PassCompleted.getDefaultInstance()).build());
+        stopHost();
+        startHost();
+        List<WatchRunResponse> rest = new ArrayList<>();
+        entities().withDeadlineAfter(30, TimeUnit.SECONDS).watchRun(WatchRunRequest.newBuilder().setRunId(run)
+                .setAfterSequence(reached.getSequence()).build()).forEachRemaining(rest::add);
+
+        assertThat(extracts.poll(30, TimeUnit.SECONDS).getSinceList()).isEmpty();
+        assertThat(extracts.poll(30, TimeUnit.SECONDS).getSinceList()).as("not the older cursor of S2")
+                .containsExactly(cursor("S1", "a1"));
+        ExtractCompleted completed = rest.getLast().getCompleted();
+        assertThat(completed.getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+        assertThat(completed.getReconciled()).as("P2 and P9 with their summaries, across the restart").isEqualTo(4);
+        assertThat(completed.getCursorsList()).containsExactly(cursor("S1", "a2"), cursor("S2", "b1"));
+        assertThat(checkpoint()).containsExactly(cursor("S1", "a2"), cursor("S2", "b1"));
+        assertThat(row("page", "P1").hasDeletedAt()).isFalse();
+        assertThat(row("page", "P2").hasDeletedAt()).isTrue();
+        assertThat(row("page", "P8").hasDeletedAt()).isFalse();
+        assertThat(row("page", "P9").hasDeletedAt()).isTrue();
     }
 
     private Asset row(String kind, String nativeId) {

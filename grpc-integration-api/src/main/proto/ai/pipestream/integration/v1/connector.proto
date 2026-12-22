@@ -149,15 +149,16 @@ service ConnectorService {
 
   // A continuous change feed: a pass at start, then a pass each poll
   // interval, and between passes the changes of upstream events the
-  // connector resolves at once. Every pass ends with a pass_completed
-  // carrying its cursors; the stream itself ends only when the caller
-  // cancels or it fails. The caller sends one `open` frame, then an `ack`
-  // as it finishes with what it received. Delivery is at least once:
-  // resuming from the cursors of the last pass_completed replays the pass
-  // changes that came after it, and the connector acknowledges a source
-  // event upstream (removes it from its queue) only once the frames it
-  // produced are acked. When the stream ends, events not acked go back to
-  // the queue and are delivered on the next stream.
+  // connector resolves at once. Every pass ends with a pass_completed; the
+  // stream itself ends only when the caller cancels or it fails. A scope's
+  // cursor comes with its marker or with the pass_completed. The caller
+  // sends one `open` frame, then an `ack` as it finishes with what it
+  // received. Delivery is at least once: resuming from the cursors stored
+  // replays the pass changes of a scope that came after its cursor, and the
+  // connector acknowledges a source event upstream (removes it from its
+  // queue) only once the frames it produced are acked. When the stream
+  // ends, events not acked go back to the queue and are delivered on the
+  // next stream.
   // How upstream events reach the connector (a webhook receiver, a queue
   // it drains, vendor subscriptions it keeps alive) is the connector's own
   // configuration and vendor contract. UNIMPLEMENTED / ACTION_UNSUPPORTED
@@ -241,9 +242,11 @@ message ExtractRequest {
   repeated EntityRef scope = 2;
   // Kinds to emit; empty = every kind.
   repeated string kinds = 3;
-  // Cursors a previous pass ended with: the stored checkpoint entries for the
-  // requested scopes (or the connection-wide entry). Empty = full pass. A
-  // cursor the source no longer accepts is handled by on_expired_cursor.
+  // Cursors to resume from: the stored checkpoint entries for the requested
+  // scopes (or the connection-wide entry). A scope no entry covers is swept
+  // in full, as after a pass that ended before it finished the scope. Empty
+  // = full pass. A cursor the source no longer accepts is handled by
+  // on_expired_cursor.
   repeated ScopeCursor since = 4;
   // When true, large text bodies may be left out of payloads and every
   // emitted entity is marked partial. Content bytes are never inlined on
@@ -302,6 +305,18 @@ message ScopeCompleted {
   // (EXPIRED_CURSOR_POLICY_RESWEEP). The core then always reconciles the
   // marker's enumerated_kinds.
   bool reswept = 8;
+  // Position the next pass resumes this scope from: the same kind of value
+  // as ScopeCursor.cursor, for `scope` (unset = the connection-wide
+  // cursor). It covers only what the stream sent before this marker. Once
+  // that is recorded and its POST hooks have ended, the core reconciles the
+  // marker when the pass is one that reconciles, then merges the cursor
+  // into the stored checkpoint, so a pass that fails or is cancelled later
+  // keeps it. When the reconcile fails, the pass fails and the cursor is
+  // not merged. On a watch run that reconciles only its full passes, a
+  // marker with enumerated_kinds waits for PassCompleted.full, and its
+  // cursor with it. Empty = the scope's cursor comes with
+  // PassCompleted.cursors.
+  string cursor = 9;
   // Extensible key-value metadata (extension-metadata map - see convention).
   map<string, string> attributes = 99;
 }
@@ -335,7 +350,9 @@ message SourceEvent {
 // Last frame of a connector Extract stream, and the end of each pass of a
 // WatchChanges stream.
 message PassCompleted {
-  // One cursor per scope the pass covered, or one connection-wide cursor.
+  // The cursors not sent yet: one per scope the pass covered whose marker
+  // carried none (ScopeCompleted.cursor), or one connection-wide cursor. A
+  // cursor listed here for a scope replaces the one its marker carried.
   // The core merges them into the stored checkpoint by scope: only the
   // scopes listed here are replaced, other scopes keep their cursors.
   repeated ScopeCursor cursors = 1;
@@ -450,7 +467,8 @@ message WatchOpen {
   // Kinds to emit; empty = every kind.
   repeated string kinds = 3;
   // Cursors to start from: the stored checkpoint entries for the requested
-  // scopes. Empty = the first pass is a full pass.
+  // scopes. The first pass sweeps a scope no entry covers in full. Empty =
+  // the first pass is a full pass.
   repeated ScopeCursor since = 4;
   // Same meaning as ExtractRequest.metadata_only, for every pass.
   bool metadata_only = 5;

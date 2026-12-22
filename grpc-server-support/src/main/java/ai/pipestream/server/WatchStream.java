@@ -4,6 +4,7 @@ import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.ExpiredCursorPolicy;
 import ai.pipestream.integration.v1.ExtractEvent;
 import ai.pipestream.integration.v1.PassCompleted;
+import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.ScopeCursor;
 import ai.pipestream.integration.v1.WatchChangesRequest;
 import ai.pipestream.integration.v1.WatchChangesResponse;
@@ -17,6 +18,7 @@ import java.time.InstantSource;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
@@ -269,11 +271,22 @@ public final class WatchStream implements StreamObserver<WatchChangesRequest> {
         }
     }
 
-    /** Runs one pass, sends its frames and keeps its cursors for the next. */
+    /** Runs one pass, sends its frames and keeps the cursors of its markers and its end for the next. */
     private PassCompleted pass(WatchSource source, List<ScopeCursor> since, long number, WatchSource.Trigger trigger)
             throws Exception {
-        PassCompleted completed = source.pass(since, trigger, this::send, () -> ended).toBuilder()
-                .setPass(number).build();
+        Map<EntityRef, ScopeCursor> finished = new ConcurrentHashMap<>();
+        PassCompleted completed = source.pass(since, trigger, event -> {
+            send(event);
+            ScopeCompleted marker = event.getScopeCompleted();
+            if (!marker.getCursor().isEmpty()) {
+                ScopeCursor.Builder cursor = ScopeCursor.newBuilder().setCursor(marker.getCursor());
+                if (marker.hasScope()) {
+                    cursor.setScope(marker.getScope());
+                }
+                finished.put(marker.getScope(), cursor.build());
+            }
+        }, () -> ended).toBuilder().setPass(number).build();
+        cursors.putAll(finished);
         for (ScopeCursor cursor : completed.getCursorsList()) {
             cursors.put(cursor.getScope(), cursor);
         }

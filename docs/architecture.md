@@ -78,8 +78,13 @@ The ledger keeps one row per asset, keyed by connector, connection, kind
 and native id, with its revision, access and deliveries. A pass that
 lists a scope in full reconciles it, so rows not seen become `DELETED`;
 reconcile is scoped to the connection and to the scope listed, and can
-be asked for later by the run's id. The rows
-a sink binding has still to receive are read by row version
+be asked for later by the run's id. The checkpoint holds one resume cursor
+per scope. A scope marker that carries a cursor ends its scope there and
+then: once every change before it is recorded and its POST hooks have ended,
+the scope is reconciled if the pass reconciles, and then the cursor is
+stored. Cursors of the other scopes are stored at the end of the pass. A
+pass that fails or is cancelled therefore keeps the scopes it finished. The
+rows a sink binding has still to receive are read by row version
 (`ListUndelivered`), a bounded number per call, from the position up to
 which the ledger last found none due for the binding. The core delivers
 each binding on a worker of its own and cancels a delivery its sink does

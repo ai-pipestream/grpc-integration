@@ -239,8 +239,8 @@ message Asset {
 message Checkpoint {
   // Connection the cursors belong to.
   string connection_id = 1;
-  // Current cursor per scope, each from the last pass over that scope whose
-  // FAIL_ACTION POST hooks succeeded.
+  // Current cursor per scope, each from the last sweep of that scope that
+  // was recorded to its end and whose FAIL_ACTION POST hooks succeeded.
   repeated ScopeCursor cursors = 2;
   // Run that last merged into it.
   string run_id = 3;
@@ -380,11 +380,12 @@ service LedgerWriteService {
   // Streams every row it marked deleted, cascades included.
   rpc ReconcileScope(ReconcileScopeRequest) returns (stream ReconcileScopeResponse);
 
-  // Merge a pass's cursors into the connection checkpoint by scope. The
-  // cursor of a scope whose row was deleted after the pass began
-  // (deleted_position greater than begin_position) is left out, whether or
-  // not the row lives again: the pass read that container from a cursor
-  // that no longer covers it, so the next pass sweeps it in full.
+  // Merge cursors of a pass into the connection checkpoint by scope: the
+  // one a scope marker carried, or those the pass ended with. The cursor of
+  // a scope whose row was deleted after the pass began (deleted_position
+  // greater than begin_position) is left out, whether or not the row lives
+  // again: the pass read that container from a cursor that no longer covers
+  // it, so the next pass sweeps it in full.
   rpc PutCheckpoint(PutCheckpointRequest) returns (PutCheckpointResponse);
 
   // Record the outcome of one sink delivery in the row's entry for the

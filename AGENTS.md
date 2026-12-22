@@ -206,7 +206,9 @@ if it works.
 - No silent failure. A refused or failed vendor call, ledger write or
   output write must surface as a gRPC status or a typed in-band result, not
   only a log line. A pass must not hand out a resume cursor past data it
-  failed to record. Fixes are made for real: no skipped tests, no loosened
+  failed to record, and a scope marker's cursor (`ScopeCompleted.cursor`)
+  not past anything sent after the marker. The core stores no cursor before
+  the data is recorded and the scope reconciled. Fixes are made for real: no skipped tests, no loosened
   assertions.
 - ACL reads are all or nothing per owner. A partial read is marked
   `ACL_COMPLETENESS_UNAVAILABLE` and consumers deny by default.
@@ -255,7 +257,11 @@ real tenants, and some change tenant permissions.
 resolves from the catalog, records each change on the ledger and delivers
 the recorded rows to the sinks bound in the catalog (filesystem, S3,
 Kafka, OKF bundle with sibling WARC). After a scope is listed in full the
-core reconciles it, so rows not seen become `DELETED`.
+core reconciles it, so rows not seen become `DELETED`. A connector sends a
+scope's resume cursor on its marker (`ScopeCompleted.cursor`) as soon as the
+scope is done: the core reconciles the scope and stores the cursor there, and
+a run that fails, is cancelled or is interrupted goes on from it. Cursors
+sent only in `PassCompleted` are stored at the end of the pass.
 
 **Change streams (PoC, open PRs grpc-confluence #29 and grpc-microsoft #4).**
 - Confluence: a Forge app with no UI stores product events in Forge KVS

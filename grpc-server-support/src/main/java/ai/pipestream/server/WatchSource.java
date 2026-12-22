@@ -27,9 +27,10 @@ public interface WatchSource {
     }
 
     /**
-     * Runs one pass.
+     * Runs one pass. The next pass of the stream starts from the cursors its
+     * scope markers and its {@code pass_completed} carry.
      *
-     * @param since the cursors to start from; empty for a full pass
+     * @param since the cursors to start from; a scope with none is swept in full; empty for a full pass
      * @param trigger why the pass runs
      * @param send takes every event of the pass but its {@code pass_completed}
      * @param ended true once the stream has ended and the pass should stop

@@ -34,6 +34,7 @@ import ai.pipestream.integration.v1.ProducerKind;
 import ai.pipestream.integration.v1.RegisterHookRequest;
 import ai.pipestream.integration.v1.Run;
 import ai.pipestream.integration.v1.RunState;
+import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.ScopeCursor;
 import ai.pipestream.integration.v1.StartExtractRequest;
 import ai.pipestream.integration.v1.WatchRunRequest;
@@ -62,13 +63,15 @@ class PostHookTest {
 
         private final List<InvokeRequest> calls = new CopyOnWriteArrayList<>();
         private volatile Status failure;
+        private volatile String failingPage = "";
         private volatile String emittedKind = "summary";
         private volatile String suffix = "/summary";
 
         @Override
         public void invoke(InvokeRequest request, StreamObserver<InvokeResponse> observer) {
             calls.add(request);
-            if (failure != null) {
+            if (failure != null && (failingPage.isEmpty()
+                    || failingPage.equals(request.getSubject().getRef().getNativeId()))) {
                 observer.onError(failure.asRuntimeException());
                 return;
             }
@@ -240,6 +243,27 @@ class PostHookTest {
         assertThat(core.ledger.getCheckpoint(GetCheckpointRequest.newBuilder()
                 .setConnectionId(CoreFixture.CONNECTION).build()).getCheckpoint().getCursorsList()).isEmpty();
         assertThat(row("page", "P1").getHookRunsList()).isEmpty();
+    }
+
+    private static ExtractEvent marker(String space, String cursor) {
+        return ExtractEvent.newBuilder().setScopeCompleted(ScopeCompleted.newBuilder().setScope(ref("space", space))
+                .setCursor(cursor)).build();
+    }
+
+    @Test
+    void aFailedHookStoresNoCursorOfItsScopeAndKeepsThoseOfTheScopesBefore() {
+        register(HookFailurePolicy.HOOK_FAILURE_POLICY_FAIL_ACTION);
+        summaries.failure = Status.INTERNAL.withDescription("parser crashed");
+        summaries.failingPage = "P2";
+
+        List<WatchRunResponse> log = extract(change(page("P1", "v1", 5)), marker("S1", "a1"),
+                change(page("P2", "v1", 5).toBuilder().setScope(ref("space", "S2")).build()), marker("S2", "b1"),
+                passCompleted());
+
+        assertThat(log.getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_FAILED);
+        assertThat(core.ledger.getCheckpoint(GetCheckpointRequest.newBuilder()
+                .setConnectionId(CoreFixture.CONNECTION).build()).getCheckpoint().getCursorsList())
+                .containsExactly(ScopeCursor.newBuilder().setScope(ref("space", "S1")).setCursor("a1").build());
     }
 
     @Test

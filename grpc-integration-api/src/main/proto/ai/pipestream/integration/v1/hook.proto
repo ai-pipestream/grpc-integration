@@ -38,11 +38,12 @@ option java_package = "ai.pipestream.integration.v1";
 //   another revision meanwhile, the outputs go to the history only and
 //   the completion is not recorded, so a slow invocation never replaces
 //   what a newer one made.
-// - A pass's checkpoint and a WatchAck wait until every POST hook
-//   invocation on the changes has ended, whatever its failure_policy. So
-//   a hook that had not ended when the core stopped runs when the pass or
-//   the event is read again. A CONTINUE hook that failed is tried again
-//   the next time the row is read.
+// - A cursor's merge into the checkpoint and a WatchAck wait until every
+//   POST hook invocation on the changes before the cursor or the acked
+//   frame has ended, whatever its failure_policy. So a hook that had not
+//   ended when the core stopped runs when the scope or the event is read
+//   again. A CONTINUE hook that failed is tried again the next time the
+//   row is read.
 // - An invocation carries a chain token. Any call a hook makes back to the
 //   core must forward it as gRPC metadata "x-integration-hook-chain". The
 //   core refuses actions carrying one (FAILED_PRECONDITION / HOOK_REENTRANT)
@@ -81,7 +82,7 @@ enum HookPhase {
 enum HookFailurePolicy {
   // Zero value; treated as HOOK_FAILURE_POLICY_FAIL_ACTION.
   HOOK_FAILURE_POLICY_UNSPECIFIED = 0;
-  // The action fails. For Extract, the checkpoint is not stored.
+  // The action fails. For Extract, no cursor is stored after the failure.
   HOOK_FAILURE_POLICY_FAIL_ACTION = 1;
   // The action continues; the failure is reported as a HookOutcome.
   HOOK_FAILURE_POLICY_CONTINUE = 2;
