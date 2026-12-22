@@ -333,8 +333,8 @@ final class Runs implements AutoCloseable {
                         ? PassSteps.Reconciling.EVERY_MARKER : PassSteps.Reconciling.RESWEPT_SCOPES_ONLY);
         ExtractRequest.Builder extract = ExtractRequest.newBuilder().setConnection(connection.context())
                 .addAllScope(request.getScopeList()).addAllKinds(request.getKindsList())
-                .addAllSince(steps.since(started, request.getScopeList(), request.getSinceList(),
-                        request.getResume())).setMetadataOnly(request.getMetadataOnly())
+                .addAllSince(steps.since(started, request.getSinceList(), request.getResume()))
+                .setMetadataOnly(request.getMetadataOnly())
                 .setRunId(started.getRunId()).setIncludeSecurity(request.getIncludeSecurity())
                 .setOnExpiredCursor(request.getOnExpiredCursor());
         if (request.hasOptions()) {

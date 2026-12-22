@@ -170,48 +170,45 @@ final class PassSteps {
 
     /**
      * The cursors a run that has recorded no whole pass opens its connector
-     * stream from: those its start asked for and, for each scope the run has
+     * stream from: those its start asked for, or with {@code resume} every
+     * stored cursor of the connection, and, for each scope the run has
      * merged a cursor of, what the checkpoint holds now, which is nothing
      * once the scope's row was deleted.
      *
      * @param run the run
-     * @param scopes the scopes it covers; empty = every scope
      * @param asked the cursors of its request, which override {@code resume}
      * @param resume whether the request starts from the stored checkpoint
      * @return the cursors; empty = in full
      */
-    List<ScopeCursor> since(Run run, List<EntityRef> scopes, List<ScopeCursor> asked, boolean resume) {
-        List<ScopeCursor> start = asked.isEmpty() && resume ? stored(run.getConnectionId(), scopes) : asked;
+    List<ScopeCursor> since(Run run, List<ScopeCursor> asked, boolean resume) {
+        List<ScopeCursor> stored = stored(run.getConnectionId());
+        List<ScopeCursor> start = asked.isEmpty() && resume ? stored : asked;
         if (run.getCursorsCount() == 0) {
             return start;
         }
         Map<EntityRef, ScopeCursor> since = byScope(start);
-        Map<EntityRef, ScopeCursor> stored = byScope(stored(run.getConnectionId(), List.of()));
+        Map<EntityRef, ScopeCursor> now = byScope(stored);
         for (ScopeCursor merged : run.getCursorsList()) {
-            ScopeCursor now = stored.get(merged.getScope());
-            if (now == null) {
+            ScopeCursor held = now.get(merged.getScope());
+            if (held == null) {
                 since.remove(merged.getScope());
             } else {
-                since.put(merged.getScope(), now);
+                since.put(merged.getScope(), held);
             }
         }
         return List.copyOf(since.values());
     }
 
     /**
-     * The stored cursors of a connection, those of the given scopes only when any are given.
+     * The stored cursors of a connection, whatever scopes a run names: the
+     * connector uses those of what it reads.
      *
      * @param connectionId the connection
-     * @param scopes the scopes asked for; empty = every scope
      * @return the cursors
      */
-    List<ScopeCursor> stored(String connectionId, List<EntityRef> scopes) {
-        List<ScopeCursor> stored = ledger.getCheckpoint(GetCheckpointRequest.newBuilder()
+    List<ScopeCursor> stored(String connectionId) {
+        return ledger.getCheckpoint(GetCheckpointRequest.newBuilder()
                 .setConnectionId(connectionId).build()).getCheckpoint().getCursorsList();
-        if (scopes.isEmpty()) {
-            return stored;
-        }
-        return stored.stream().filter(cursor -> scopes.contains(cursor.getScope())).toList();
     }
 
     /**

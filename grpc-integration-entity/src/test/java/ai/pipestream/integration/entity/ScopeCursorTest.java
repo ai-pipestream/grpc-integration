@@ -293,6 +293,30 @@ class ScopeCursorTest {
     }
 
     @Test
+    void aResumeOverOneScopeIsSentEveryStoredCursorOfTheConnection() {
+        ScopeCursor wide = ScopeCursor.newBuilder().setCursor("w1").build();
+        seed(wide, cursor("S1", "a1"), cursor("S2", "b1"));
+
+        Run resumed = run(extract().addScope(ref("space", "S1")).setResume(true), marker("S1", "a2"),
+                passCompleted(false));
+
+        assertThat(resumed.getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+        assertThat(extractedFrom()).containsExactlyInAnyOrder(wide, cursor("S1", "a1"), cursor("S2", "b1"));
+        assertThat(checkpoint()).containsExactlyInAnyOrder(wide, cursor("S1", "a2"), cursor("S2", "b1"));
+    }
+
+    @Test
+    void aWatchOverOneScopeOpensFromEveryStoredCursorOfTheConnection() throws Exception {
+        seed(cursor("S1", "a1"), cursor("S2", "b1"));
+        connector.watchScripts.add(waiting());
+
+        String runId = startWatch(watch().addScope(ref("space", "S1")).setResume(true));
+
+        assertThat(openedFrom(1)).containsExactlyInAnyOrder(cursor("S1", "a1"), cursor("S2", "b1"));
+        cancel(runId);
+    }
+
+    @Test
     void theCursorOfTheConnectionLevelMarkerIsConnectionWide() {
         ExtractEvent marker = ExtractEvent.newBuilder().setScopeCompleted(ScopeCompleted.newBuilder()
                 .setCursor("w1").addEnumeratedKinds("space")).build();

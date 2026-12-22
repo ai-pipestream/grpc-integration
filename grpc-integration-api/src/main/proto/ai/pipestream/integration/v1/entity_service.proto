@@ -444,6 +444,8 @@ message StartExtractRequest {
   // Kinds to emit; empty = every kind.
   repeated string kinds = 3;
   // When true, start from the stored checkpoint; when false, a full pass.
+  // The connector is sent every stored cursor of the connection and uses
+  // those of what `scope` has it read.
   bool resume = 4;
   // When true, large bodies may be left out of payloads.
   bool metadata_only = 5;

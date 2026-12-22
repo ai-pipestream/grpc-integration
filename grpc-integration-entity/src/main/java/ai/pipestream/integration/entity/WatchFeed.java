@@ -241,8 +241,8 @@ final class WatchFeed {
     /** The cursors a stream opens from: the stored checkpoint once a pass was recorded, else as the run started. */
     private List<ScopeCursor> since(Run run) {
         StartWatchRequest request = run.getWatchRequest();
-        return run.getPasses() > 0 ? steps.stored(run.getConnectionId(), request.getScopeList())
-                : steps.since(run, request.getScopeList(), request.getSinceList(), request.getResume());
+        return run.getPasses() > 0 ? steps.stored(run.getConnectionId())
+                : steps.since(run, request.getSinceList(), request.getResume());
     }
 
     /** Begins a pass of the run under its own id. */

@@ -245,10 +245,12 @@ message ExtractRequest {
   repeated EntityRef scope = 2;
   // Kinds to emit; empty = every kind.
   repeated string kinds = 3;
-  // Cursors to resume from: the stored checkpoint entries for the requested
-  // scopes (or the connection-wide entry). A scope no entry covers is swept
-  // in full, as after a pass that ended before it finished the scope. Empty
-  // = full pass. A cursor the source no longer accepts is handled by
+  // Cursors to resume from. On a resume these are all the stored checkpoint
+  // entries of the connection, whatever `scope` names: the connector uses
+  // those of what it reads, such as the entry of a drive below a requested
+  // site, and ignores the others. A scope no entry covers is swept in full,
+  // as after a pass that ended before it finished the scope. Empty = full
+  // pass. A cursor the source no longer accepts is handled by
   // on_expired_cursor.
   repeated ScopeCursor since = 4;
   // When true, large text bodies may be left out of payloads and every
@@ -469,9 +471,8 @@ message WatchOpen {
   repeated EntityRef scope = 2;
   // Kinds to emit; empty = every kind.
   repeated string kinds = 3;
-  // Cursors to start from: the stored checkpoint entries for the requested
-  // scopes. The first pass sweeps a scope no entry covers in full. Empty =
-  // the first pass is a full pass.
+  // Cursors to start from, as ExtractRequest.since. The first pass sweeps a
+  // scope no entry covers in full. Empty = the first pass is a full pass.
   repeated ScopeCursor since = 4;
   // Same meaning as ExtractRequest.metadata_only, for every pass.
   bool metadata_only = 5;
