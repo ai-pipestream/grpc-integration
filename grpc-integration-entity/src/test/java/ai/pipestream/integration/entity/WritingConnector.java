@@ -58,7 +58,8 @@ import java.util.concurrent.locks.LockSupport;
  * answers a receipt with revision {@code w<seconds>}; a patch of 13 seconds
  * is refused with WRITE_CONFLICT. Extract streams {@link #extractFrames};
  * WatchChanges plays {@link #watchScripts} and keeps the acks. Fetch answers
- * {@link #fetched}, or NOT_FOUND when it is unset.
+ * {@link #fetched}, or NOT_FOUND when it is unset, unless {@link #fetchFailure}
+ * is set.
  */
 final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBase {
 
@@ -81,6 +82,8 @@ final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBa
     final List<Long> acks = new CopyOnWriteArrayList<>();
     /** What Fetch answers; unset = NOT_FOUND. */
     volatile Entity fetched;
+    /** When set, Fetch fails with it. */
+    volatile StatusRuntimeException fetchFailure;
 
     /**
      * One WatchChanges stream: its frames, numbered from 1 (a null entry waits there until the
@@ -166,6 +169,10 @@ final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBa
     @Override
     public void fetch(FetchRequest request, StreamObserver<FetchResponse> observer) {
         calls.add(request);
+        if (fetchFailure != null) {
+            observer.onError(fetchFailure);
+            return;
+        }
         Entity entity = fetched;
         if (entity == null) {
             observer.onError(Status.NOT_FOUND.withDescription("no such entity").asRuntimeException());

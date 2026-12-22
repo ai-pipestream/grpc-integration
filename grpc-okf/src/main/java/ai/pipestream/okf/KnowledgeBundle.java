@@ -1,173 +1,174 @@
 package ai.pipestream.okf;
 
+import ai.pipestream.okf.v1.OkfBundleInfo;
 import ai.pipestream.okf.warc.WarcArchive;
-import ai.pipestream.okf.warc.WarcRecord;
-import ai.pipestream.okf.warc.WarcWriter;
 import ai.pipestream.output.ObjectKeys;
+import ai.pipestream.output.OutputContent;
 import ai.pipestream.output.OutputObject;
 import ai.pipestream.output.OutputStore;
-
+import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
-import java.util.TreeMap;
+import java.util.zip.GZIPOutputStream;
 
 /**
- * Assembles catalog entries into a conformant OKF bundle plus a sibling WARC
- * 1.1 file, and writes the tree, zip and {@code .warc.gz} to an output store.
+ * Writes the entries of a bundle to an output store: the OKF tree under
+ * {@code okf/}, the tree as {@code bundle.zip}, and the sibling WARC 1.1
+ * archive {@code bundle.warc.gz}. Entries are read one at a time and every
+ * file is streamed, so what is held in memory does not grow with the number
+ * of entries or the size of a resource.
  */
 public final class KnowledgeBundle {
 
-    private final OkfBundle bundle;
-    private final List<WarcRecord> warcRecords;
-    private final String collectionHtml;
+    /** Directory of the OKF tree. */
+    public static final String TREE = "okf";
+    /** The tree as one archive. */
+    public static final String ZIP = "bundle.zip";
+    /** The resources and their markdown as one archive. */
+    public static final String WARC = "bundle.warc.gz";
+    /** The collection page, in the tree and in the WARC. */
+    static final String COLLECTION = "collection.html";
 
-    private KnowledgeBundle(OkfBundle bundle, List<WarcRecord> warcRecords, String collectionHtml) {
-        this.bundle = bundle;
-        this.warcRecords = List.copyOf(warcRecords);
-        this.collectionHtml = collectionHtml;
+    private static final String MARKDOWN = "text/markdown; charset=utf-8";
+    private static final String HTML = "text/html; charset=utf-8";
+
+    private final OkfBundleInfo info;
+    private final String generatedBy;
+    private final Instant at;
+    private final BundleEntries entries;
+
+    /** A file of the tree that belongs to no single entry. */
+    private record NavFile(String path, OutputContent content, String mediaType) {
+    }
+
+    /** Text written through a {@link Writer}. */
+    @FunctionalInterface
+    private interface Text {
+        void writeTo(Writer out) throws IOException;
     }
 
     /**
-     * Builds a bundle from catalog entries.
+     * A bundle of entries.
      *
-     * @param title root index title
-     * @param description root index and collection intro
+     * @param info title, description and producing software
      * @param generatedBy actor string
      * @param at generation instant
-     * @param software warcinfo software token
-     * @param entries captured entities
-     * @return the assembled bundle (already §11-checked)
+     * @param entries the entries
      */
-    public static KnowledgeBundle assemble(String title, String description, String generatedBy,
-            Instant at, String software, List<CatalogEntry> entries) {
-        Objects.requireNonNull(title, "title");
-        Objects.requireNonNull(generatedBy, "generatedBy");
-        Objects.requireNonNull(at, "at");
-        Objects.requireNonNull(software, "software");
-        List<CatalogEntry> copy = List.copyOf(Objects.requireNonNull(entries, "entries"));
-        OkfBundle bundle = new OkfBundle();
-        Map<String, String> titles = new LinkedHashMap<>();
-        Map<String, String> descriptions = new LinkedHashMap<>();
-        List<String> markdownPaths = new ArrayList<>();
-        List<CollectionPage.Link> links = new ArrayList<>();
-        for (CatalogEntry entry : copy) {
-            bundle.putConcept(entry.path(), entry.concept());
-            markdownPaths.add(entry.path());
-            titles.put(entry.path(), entry.title());
-            descriptions.put(entry.path(), entry.concept().description().orElse(""));
-            links.add(new CollectionPage.Link(
-                    entry.targetUri(), entry.title(), entry.kind(), entry.path()));
-        }
-        bundle.putConcept(OkfSkills.COMPUTATION_PATH, OkfSkills.computation(generatedBy, at));
-        bundle.putConcept(OkfSkills.EXECUTOR_PATH, OkfSkills.executorSkill(generatedBy, at));
-        bundle.putConcept(OkfSkills.ATTESTER_PATH, OkfSkills.attester(generatedBy, at));
-        markdownPaths.add(OkfSkills.COMPUTATION_PATH);
-        titles.put(OkfSkills.COMPUTATION_PATH, OkfSkills.COMPUTATION_TITLE);
-        descriptions.put(OkfSkills.COMPUTATION_PATH, "Attested Computation contract");
-        Map<String, List<OkfNav.IndexEntry>> sections =
-                OkfNav.groupByDirectory(markdownPaths, titles, descriptions);
-        bundle.putText("index.md", OkfNav.rootIndex(title, description, sections));
-        putNestedIndexes(bundle, copy);
-        bundle.putText("log.md", OkfNav.log(title, at, List.of(
-                "* **Creation**: Generated " + copy.size()
-                        + " concepts through the OKF sink as " + generatedBy + ".")));
-        String collectionHtml = CollectionPage.render(title, description, links);
-        bundle.putBytes("collection.html", collectionHtml.getBytes(StandardCharsets.UTF_8));
-        OkfConformance.require(bundle);
-        List<WarcRecord> warc = WarcArchive.records(at, software, title, description, copy,
-                collectionHtml);
-        return new KnowledgeBundle(bundle, warc, collectionHtml);
+    public KnowledgeBundle(OkfBundleInfo info, String generatedBy, Instant at, BundleEntries entries) {
+        this.info = Objects.requireNonNull(info, "info");
+        this.generatedBy = Objects.requireNonNull(generatedBy, "generatedBy");
+        this.at = Objects.requireNonNull(at, "at");
+        this.entries = Objects.requireNonNull(entries, "entries");
     }
 
     /**
-     * The OKF files.
-     *
-     * @return the bundle
-     */
-    public OkfBundle okf() {
-        return bundle;
-    }
-
-    /**
-     * WARC records (warcinfo first).
-     *
-     * @return records
-     */
-    public List<WarcRecord> warcRecords() {
-        return warcRecords;
-    }
-
-    /**
-     * Collection HTML (same bytes as {@code collection.html} and the WARC
-     * collection resource).
-     *
-     * @return HTML
-     */
-    public String collectionHtml() {
-        return collectionHtml;
-    }
-
-    /**
-     * Writes the OKF tree, zip, and sibling WARC through {@code store}.
-     * Tree files land under {@code {prefix}/okf/}; zip and warc sit beside
-     * that directory as {@code bundle.zip} / {@code bundle.warc.gz}.
+     * Brings the tree at {@code {prefix}/okf/} up to date: writes the
+     * changed concept files, then the nested indexes, skills, collection
+     * page and log, then the root index, and removes the files of no entry
+     * last. No index names a file that is not there.
      *
      * @param store destination
      * @param prefix store prefix, or blank
-     * @return this bundle
      * @throws IOException if a write fails
      */
-    public KnowledgeBundle write(OutputStore store, String prefix) throws IOException {
-        Objects.requireNonNull(store, "store");
-        String root = prefix == null ? "" : prefix;
-        for (Map.Entry<String, byte[]> entry : bundle.files().entrySet()) {
-            String key = ObjectKeys.under(root, ObjectKeys.join("okf", entry.getKey()));
-            store.put(OutputObject.of(key, entry.getValue(), mime(entry.getKey())));
-        }
-        store.put(OutputObject.of(ObjectKeys.under(root, "bundle.zip"),
-                OkfZip.toBytes(bundle), "application/zip"));
-        store.put(OutputObject.of(ObjectKeys.under(root, "bundle.warc.gz"),
-                WarcWriter.toGzipBytes(warcRecords), "application/gzip"));
-        return this;
+    public void writeTree(OutputStore store, String prefix) throws IOException {
+        String tree = ObjectKeys.under(prefix, TREE);
+        entries.changed(entry -> store.put(OutputObject.of(ObjectKeys.join(tree, entry.path()),
+                markdown(entry.concept()), MARKDOWN)));
+        navigation(file -> store.put(new OutputObject(ObjectKeys.join(tree, file.path()), file.content(),
+                file.mediaType())));
+        entries.removed(path -> store.delete(ObjectKeys.join(tree, path)));
     }
 
-    private static String mime(String path) {
-        String lower = path.toLowerCase(java.util.Locale.ROOT);
-        if (lower.endsWith(".md")) {
-            return "text/markdown; charset=utf-8";
-        }
-        if (lower.endsWith(".html")) {
-            return "text/html; charset=utf-8";
-        }
-        return "application/octet-stream";
+    /**
+     * Writes the zip and the WARC of every entry at {@code {prefix}/bundle.zip}
+     * and {@code {prefix}/bundle.warc.gz}, each replaced as a whole.
+     *
+     * @param store destination
+     * @param prefix store prefix, or blank
+     * @throws IOException if a write fails
+     */
+    public void writeArchives(OutputStore store, String prefix) throws IOException {
+        store.put(new OutputObject(ObjectKeys.under(prefix, ZIP), this::zip, "application/zip"));
+        store.put(new OutputObject(ObjectKeys.under(prefix, WARC), this::warc, "application/gzip"));
     }
 
-    private static void putNestedIndexes(OkfBundle bundle, List<CatalogEntry> entries) {
-        Map<String, List<OkfNav.IndexEntry>> byDir = new TreeMap<>();
-        for (CatalogEntry entry : entries) {
-            int slash = entry.path().indexOf('/');
-            if (slash < 0) {
-                continue;
-            }
-            String dir = entry.path().substring(0, slash);
-            String href = entry.path().substring(slash + 1);
-            byDir.computeIfAbsent(dir, k -> new ArrayList<>())
-                    .add(new OkfNav.IndexEntry(href, entry.title(),
-                            entry.concept().description().orElse("")));
+    private void zip(OutputStream out) throws IOException {
+        try (OkfZip zip = new OkfZip(out, at)) {
+            navigation(file -> zip.add(file.path(), MeasuredContent.measure(file.content())));
+            entries.entries(entry -> zip.add(entry.path(), MeasuredContent.of(markdown(entry.concept()))));
+            zip.finish();
         }
-        for (Map.Entry<String, List<OkfNav.IndexEntry>> dir : byDir.entrySet()) {
-            String indexPath = dir.getKey() + "/index.md";
-            if (!bundle.contains(indexPath)) {
-                bundle.putText(indexPath, OkfNav.nestedIndex(dir.getKey(),
-                        Map.of(dir.getKey(), dir.getValue())));
+    }
+
+    private void warc(OutputStream out) throws IOException {
+        GZIPOutputStream gzip = new GZIPOutputStream(out);
+        WarcArchive.write(gzip, at, info.getSoftware(), entries, MeasuredContent.measure(text(this::collection)));
+        gzip.finish();
+    }
+
+    /** Hands out the files of the tree that belong to no single entry, the root index last. */
+    private void navigation(BundleEntries.Visitor<NavFile> visitor) throws IOException {
+        entries.directories(directory -> {
+            if (!directory.isEmpty()) {
+                visitor.accept(new NavFile(directory + "/index.md", text(out -> nestedIndex(out, directory)),
+                        MARKDOWN));
             }
-        }
+        });
+        visitor.accept(skill(OkfSkills.COMPUTATION_PATH, OkfSkills.computation(generatedBy, at)));
+        visitor.accept(skill(OkfSkills.EXECUTOR_PATH, OkfSkills.executorSkill(generatedBy, at)));
+        visitor.accept(skill(OkfSkills.ATTESTER_PATH, OkfSkills.attester(generatedBy, at)));
+        visitor.accept(new NavFile(COLLECTION, text(this::collection), HTML));
+        visitor.accept(new NavFile("log.md", text(out -> out.write(OkfNav.log(info.getTitle(), at, List.of(
+                "* **Creation**: Generated " + entries.count() + " concepts through the OKF sink as "
+                        + generatedBy + ".")))), MARKDOWN));
+        visitor.accept(new NavFile("index.md", text(this::rootIndex), MARKDOWN));
+    }
+
+    private static NavFile skill(String path, OkfConcept concept) {
+        return new NavFile(path, OutputContent.of(markdown(concept)), MARKDOWN);
+    }
+
+    private void rootIndex(Writer out) throws IOException {
+        OkfNav.rootHeading(out, info.getTitle(), info.getDescription());
+        entries.directories(directory -> {
+            OkfNav.section(out, directory.isEmpty() ? "Concepts" : directory);
+            entries.listings(directory, listing -> OkfNav.item(out, listing.title(), listing.path(),
+                    listing.description()));
+            out.write('\n');
+        });
+        OkfNav.section(out, OkfSkills.COMPUTATION_SECTION);
+        OkfNav.item(out, OkfSkills.COMPUTATION_TITLE, OkfSkills.COMPUTATION_PATH, OkfSkills.COMPUTATION_DESCRIPTION);
+    }
+
+    private void nestedIndex(Writer out, String directory) throws IOException {
+        OkfNav.section(out, directory);
+        entries.listings(directory, listing -> OkfNav.item(out, listing.title(),
+                listing.path().substring(directory.length() + 1), listing.description()));
+    }
+
+    private void collection(Writer out) throws IOException {
+        CollectionPage.open(out, info.getTitle(), info.getDescription());
+        entries.directories(directory -> entries.listings(directory, listing -> CollectionPage.link(out, listing)));
+        CollectionPage.close(out);
+    }
+
+    private static OutputContent text(Text text) {
+        return out -> {
+            Writer writer = new BufferedWriter(new OutputStreamWriter(out, StandardCharsets.UTF_8));
+            text.writeTo(writer);
+            writer.flush();
+        };
+    }
+
+    private static byte[] markdown(OkfConcept concept) {
+        return OkfYaml.render(concept).getBytes(StandardCharsets.UTF_8);
     }
 }

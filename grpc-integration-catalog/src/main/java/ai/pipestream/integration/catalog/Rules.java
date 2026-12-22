@@ -184,6 +184,17 @@ final class Rules {
      */
     static Types transform(Transform transform) {
         id(transform.getTransformId(), "transform_id");
+        return definition(transform);
+    }
+
+    /**
+     * Checks the definition of a transform: that it holds one, and its
+     * required fields.
+     *
+     * @param transform the transform
+     * @return the types of the definition's own descriptor set
+     */
+    static Types definition(Transform transform) {
         return switch (transform.getDefinitionCase()) {
             case MAPPING -> {
                 if (transform.getMapping().getId().isEmpty()) {

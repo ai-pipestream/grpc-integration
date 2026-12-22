@@ -40,6 +40,7 @@ final class S3Targets implements OutputTargets {
         if (config.getBucket().isBlank()) {
             throw SinkFailure.invalid("settings.bucket is required");
         }
+        int partBytes = partBytes(config.getPartSizeBytes());
         S3ClientBuilder client = S3Client.builder().forcePathStyle(config.getPathStyle());
         if (!config.getRegion().isBlank()) {
             client.region(Region.of(config.getRegion()));
@@ -51,10 +52,22 @@ final class S3Targets implements OutputTargets {
             client.credentialsProvider(StaticCredentialsProvider.create(credentials(keys)));
         }
         try {
-            return new OutputTarget(new S3OutputStore(client.build(), config.getBucket(), ""), config.getPrefix());
+            return new OutputTarget(new S3OutputStore(client.build(), config.getBucket(), "", partBytes),
+                    config.getPrefix());
         } catch (SdkClientException e) {
             throw SinkFailure.invalid("the S3 client cannot be built: " + e.getMessage());
         }
+    }
+
+    private static int partBytes(long value) throws SinkFailure {
+        if (value == 0) {
+            return S3OutputStore.DEFAULT_PART_BYTES;
+        }
+        if (value < S3OutputStore.MIN_PART_BYTES || value > Integer.MAX_VALUE) {
+            throw SinkFailure.invalid("settings.part_size_bytes must be from " + S3OutputStore.MIN_PART_BYTES + " to "
+                    + Integer.MAX_VALUE);
+        }
+        return (int) value;
     }
 
     private static <T extends Message> T unpack(Any any, Class<T> type, String field)

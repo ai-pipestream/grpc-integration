@@ -1,6 +1,7 @@
 package ai.pipestream.integration.entity;
 
 import ai.pipestream.integration.v1.Run;
+import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.WatchRunResponse;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -20,6 +21,7 @@ final class MemoryRunStore implements RunStore {
 
     private final Map<String, Run> runs = new HashMap<>();
     private final Map<String, List<WatchRunResponse>> logs = new HashMap<>();
+    private final Map<String, Pass> passes = new HashMap<>();
 
     @Override
     public synchronized void put(Run run) {
@@ -58,6 +60,22 @@ final class MemoryRunStore implements RunStore {
         List<WatchRunResponse> log = logs.getOrDefault(runId, List.of());
         int from = (int) Math.min(Math.max(afterSequence, 0), log.size());
         return List.copyOf(log.subList(from, Math.min(log.size(), from + limit)));
+    }
+
+    @Override
+    public synchronized void beginPass(String passRunId, String connectionId, long beginPosition) {
+        passes.put(passRunId, new Pass(passRunId, connectionId, beginPosition, new ArrayList<>()));
+    }
+
+    @Override
+    public synchronized void addMarker(String passRunId, ScopeCompleted marker) {
+        passes.get(passRunId).markers().add(marker);
+    }
+
+    @Override
+    public synchronized Optional<Pass> pass(String passRunId) {
+        return Optional.ofNullable(passes.get(passRunId)).map(kept -> new Pass(kept.passRunId(),
+                kept.connectionId(), kept.beginPosition(), List.copyOf(kept.markers())));
     }
 
     @Override

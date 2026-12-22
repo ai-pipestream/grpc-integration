@@ -10,7 +10,6 @@ import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.HookRun;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.SinkDelivery;
-import ai.pipestream.integration.v1.UndeliveredFilter;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.AfterEach;
@@ -77,12 +76,8 @@ class LedgerDeliveryTest {
     }
 
     private List<EntityRef> due(String bindingId, long afterPosition, boolean resolveAccess) {
-        return ledger.list(ListAssetsRequest.newBuilder()
-                .setUndelivered(UndeliveredFilter.newBuilder()
-                        .setBindingId(bindingId)
-                        .setAfterPosition(afterPosition)
-                        .setResolveAccess(resolveAccess))
-                .build()).assets().stream().map(Asset::getRef).toList();
+        return ledger.undelivered("c1", bindingId, List.of(), afterPosition, resolveAccess, 0, "")
+                .assets().stream().map(Asset::getRef).toList();
     }
 
     // ---- RefreshAccess ---------------------------------------------------------
@@ -356,7 +351,7 @@ class LedgerDeliveryTest {
                 () -> acked(ref, bindingId, rowVersion)).getStatus().getCode();
     }
 
-    // ---- UndeliveredFilter -----------------------------------------------------
+    // ---- ListUndelivered -------------------------------------------------------
 
     @Test
     void aRowIsDueUntilTheBindingAcknowledgesItsVersion() {

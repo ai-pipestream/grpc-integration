@@ -15,6 +15,7 @@ import io.grpc.netty.shaded.io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.grpc.netty.shaded.io.netty.handler.codec.http.FullHttpRequest;
 import io.grpc.netty.shaded.io.netty.handler.codec.http.HttpObjectAggregator;
 import io.grpc.netty.shaded.io.netty.handler.codec.http.HttpServerCodec;
+import io.grpc.netty.shaded.io.netty.handler.ssl.SslHandler;
 import io.grpc.netty.shaded.io.netty.util.concurrent.GlobalEventExecutor;
 import io.modelcontextprotocol.server.McpServer;
 import io.modelcontextprotocol.server.McpServerFeatures;
@@ -25,11 +26,15 @@ import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import javax.net.ssl.SSLEngine;
 
 /**
  * Streamable HTTP MCP at {@code /mcp}, hosted on the same shaded Netty used
- * for gRPC. Request handling runs on virtual threads. Protocol handlers are
- * the official MCP Java SDK 2.0 {@link McpServer#sync} API.
+ * for gRPC. It listens on the address of its {@link McpHttpSettings}, over
+ * HTTPS when they hold a TLS context, and answers 401 to every request that
+ * carries none of their bearer tokens when they hold any. Request handling
+ * runs on virtual threads. Protocol handlers are the official MCP Java SDK
+ * 2.0 {@link McpServer#sync} API.
  */
 public final class McpHttpServer implements AutoCloseable {
 
@@ -67,20 +72,30 @@ public final class McpHttpServer implements AutoCloseable {
         return port;
     }
 
+    /** The address Netty bound. */
+    InetSocketAddress address() {
+        return (InetSocketAddress) channel.localAddress();
+    }
+
     /**
-     * Starts Netty HTTP on {@code 0.0.0.0:port} and registers {@code tools}
+     * Starts Netty HTTP as {@code settings} say and registers {@code tools}
      * under {@link #ENDPOINT} using the MCP Java SDK {@code sync} API.
      *
-     * @param port listen port; {@code 0} selects an ephemeral port
+     * @param settings the address, the TLS context and the accepted tokens
      * @param name MCP {@code serverInfo} name
      * @param tools MCP tool specifications to expose
      * @return a running server whose {@link #port()} is the bound port
+     * @throws IllegalArgumentException when the host of the settings does not resolve
      * @throws Exception if Netty fails to bind
      */
-    public static McpHttpServer start(int port, String name,
+    public static McpHttpServer start(McpHttpSettings settings, String name,
             List<McpServerFeatures.SyncToolSpecification> tools) throws Exception {
         Objects.requireNonNull(name, "name");
         Objects.requireNonNull(tools, "tools");
+        InetSocketAddress address = new InetSocketAddress(settings.host(), settings.port());
+        if (address.isUnresolved()) {
+            throw new IllegalArgumentException(McpHttpSettings.ENV_HOST + " does not resolve: " + settings.host());
+        }
         NettyStreamableServerTransportProvider transport =
                 new NettyStreamableServerTransportProvider(ENDPOINT);
         var builder = McpServer.sync(transport)
@@ -102,13 +117,20 @@ public final class McpHttpServer implements AutoCloseable {
                         @Override
                         protected void initChannel(SocketChannel ch) {
                             connections.add(ch);
+                            settings.https().ifPresent(tls -> {
+                                SSLEngine engine = tls.createSSLEngine();
+                                engine.setUseClientMode(false);
+                                ch.pipeline().addLast(new SslHandler(engine));
+                            });
                             ch.pipeline().addLast(new HttpServerCodec());
+                            if (!settings.tokens().isEmpty()) {
+                                ch.pipeline().addLast(new BearerTokenHandler(settings.tokens()));
+                            }
                             ch.pipeline().addLast(new HttpObjectAggregator(16 * 1024 * 1024));
                             ch.pipeline().addLast(new McpChannelHandler(transport));
                         }
                     });
-            Channel channel = bootstrap.bind(new InetSocketAddress("0.0.0.0", port)).sync()
-                    .channel();
+            Channel channel = bootstrap.bind(address).sync().channel();
             int bound = ((InetSocketAddress) channel.localAddress()).getPort();
             return new McpHttpServer(channel, connections, boss, workers, mcp, bound);
         } catch (Exception e) {

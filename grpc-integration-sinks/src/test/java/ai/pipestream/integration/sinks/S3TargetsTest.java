@@ -37,6 +37,24 @@ class S3TargetsTest {
         assertThatThrownBy(() -> targets.open(Any.pack(settings),
                 Any.pack(S3SinkSecrets.newBuilder().setAccessKeyId("id").build())))
                 .isInstanceOf(SinkFailure.class).hasMessageContaining("secret_access_key");
+        for (long part : new long[] {-1, S3OutputStore.MIN_PART_BYTES - 1L, Integer.MAX_VALUE + 1L}) {
+            assertThatThrownBy(() -> targets.open(Any.pack(settings.toBuilder().setPartSizeBytes(part).build()),
+                    Any.getDefaultInstance())).as("%s bytes per part", part)
+                    .isInstanceOfSatisfying(SinkFailure.class, failure -> assertThat(failure.status().getCode())
+                            .isEqualTo(Status.Code.INVALID_ARGUMENT)).hasMessageContaining("part_size_bytes");
+        }
+    }
+
+    @Test
+    void partsHaveTheSizeTheSettingsName() throws Exception {
+        assertThat(partBytes(settings)).isEqualTo(S3OutputStore.DEFAULT_PART_BYTES);
+        assertThat(partBytes(settings.toBuilder().setPartSizeBytes(64L << 20).build())).isEqualTo(64 << 20);
+    }
+
+    private int partBytes(S3SinkSettings config) throws Exception {
+        try (OutputTarget target = targets.open(Any.pack(config), Any.getDefaultInstance())) {
+            return ((S3OutputStore) target.store()).partBytes();
+        }
     }
 
     @Test

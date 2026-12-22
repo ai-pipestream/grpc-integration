@@ -8,7 +8,6 @@ import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.HookRun;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.ScopeCursor;
-import ai.pipestream.integration.v1.UndeliveredFilter;
 import com.google.protobuf.Timestamp;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -232,8 +231,7 @@ class LedgerDeleteTest {
         assertThat(row.getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_DELETED);
         assertThat(row.getRevisionId()).isEmpty();
         assertThat(row.getObservedAt()).isEqualTo(time(200));
-        assertThat(ledger.list(ListAssetsRequest.newBuilder()
-                .setUndelivered(UndeliveredFilter.newBuilder().setBindingId("b")).build()).assets())
+        assertThat(ledger.undelivered(SITE.getConnectionId(), "b", List.of(), 0, false, 0, "").assets())
                 .isEmpty();
         List<Ledger.SnapshotPage> snapshot = new ArrayList<>();
         ledger.snapshot("", ListAssetsRequest.getDefaultInstance(), 10, snapshot::add);

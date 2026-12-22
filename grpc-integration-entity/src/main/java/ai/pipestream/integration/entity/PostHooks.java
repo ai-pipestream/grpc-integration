@@ -11,7 +11,6 @@ import ai.pipestream.integration.v1.EntityAccess;
 import ai.pipestream.integration.v1.EntityKind;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.EntityRevision;
-import ai.pipestream.integration.v1.GetAssetRequest;
 import ai.pipestream.integration.v1.HookFailurePolicy;
 import ai.pipestream.integration.v1.HookOutcome;
 import ai.pipestream.integration.v1.HookPhase;
@@ -24,8 +23,6 @@ import ai.pipestream.integration.v1.InvokeResponse;
 import ai.pipestream.integration.v1.LedgerServiceGrpc;
 import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
 import ai.pipestream.integration.v1.Lineage;
-import ai.pipestream.integration.v1.ListAssetsRequest;
-import ai.pipestream.integration.v1.ListAssetsResponse;
 import ai.pipestream.integration.v1.ProducerKind;
 import ai.pipestream.integration.v1.RecordHookRunRequest;
 import ai.pipestream.integration.v1.SourceGuard;
@@ -58,7 +55,8 @@ import java.util.function.Function;
  * same content revision for a content_keyed hook). Each derived change is
  * checked against the hook's emitted kinds, given its lineage, access,
  * fingerprints and revision, and recorded under a guard on the source as it
- * was when the hook started; the completed run is then recorded on the
+ * was when the hook started; its content is inline, or by the claim check
+ * of the source. The completed run is then recorded on the
  * source row. A hook that fails stops the action unless its failure policy
  * is CONTINUE.
  */
@@ -85,7 +83,7 @@ final class PostHooks {
     private final Catalog catalog;
     private final EntityRecorder recorder;
     private final LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite;
-    private final LedgerServiceGrpc.LedgerServiceBlockingStub ledger;
+    private final Supersedes supersedes;
     private final Function<String, ManagedChannel> channels;
     private final Duration defaultTimeout;
 
@@ -106,7 +104,7 @@ final class PostHooks {
         this.catalog = catalog;
         this.recorder = recorder;
         this.ledgerWrite = ledgerWrite;
-        this.ledger = ledger;
+        this.supersedes = new Supersedes(ledger, recorder);
         this.channels = channels;
         this.defaultTimeout = defaultTimeout;
     }
@@ -265,10 +263,10 @@ final class PostHooks {
          * on the source row, unless the source moved on.
          */
         private void completed() {
-            if (stale || !sourceCurrent()) {
+            if (stale || !supersedes.current(guard)) {
                 return;
             }
-            supersede();
+            supersedes.run(source.runId(), produced(), emittedIds, derived);
             ledgerWrite.recordHookRun(RecordHookRunRequest.newBuilder().setRef(subject.getRef())
                     .setHookRun(HookRun.newBuilder().setHookId(hook.getHookId()).setHookVersion(hook.getVersion())
                             .setRevisionId(guard.getRevisionId())
@@ -276,40 +274,12 @@ final class PostHooks {
                     .setDeletedPosition(guard.getDeletedPosition()).build());
         }
 
-        /** True while the source row is live at the revision the hook ran on. */
-        private boolean sourceCurrent() {
-            Asset row = ledger.getAsset(GetAssetRequest.newBuilder().setRef(subject.getRef()).build()).getAsset();
-            return !row.hasDeletedAt() && row.getRevisionId().equals(guard.getRevisionId());
-        }
-
-        /** Tombstones the live outputs of the hook derived from the source entity that this run did not emit. */
-        private void supersede() {
-            String token = "";
-            do {
-                ListAssetsResponse page = ledger.listAssets(ListAssetsRequest.newBuilder()
-                        .setConnectionId(subject.getRef().getConnectionId()).setDerivedFrom(subject.getRef())
-                        .setProducerId(hook.getHookId()).setPageToken(token).build());
-                for (Asset row : page.getAssetsList()) {
-                    if (!row.hasDeletedAt() && !emittedIds.contains(row.getAssetId())) {
-                        tombstone(row);
-                    }
-                }
-                token = page.getNextPageToken();
-            } while (!token.isEmpty());
-        }
-
-        private void tombstone(Asset row) {
-            Timestamp at = now();
-            Change tombstone = Change.newBuilder().setChangeId(source.runId() + "/supersede/" + row.getAssetId())
-                    .setOperation(ChangeOperation.CHANGE_OPERATION_DELETE).setSource(ChangeSource.CHANGE_SOURCE_DERIVED)
-                    .setOccurredAt(at).setEntity(Entity.newBuilder().setRef(row.getRef())
-                            .setLineage(Lineage.newBuilder().addDerivedFrom(EntityRevision.newBuilder()
-                                            .setRef(subject.getRef()).setRevisionId(subject.getRevisionId()))
-                                    .setProducedBy(trigger.action()).setProducerKind(ProducerKind.PRODUCER_KIND_HOOK)
-                                    .setProducerId(hook.getHookId()).setProducerVersion(hook.getVersion())
-                                    .setProducedAt(at).setDepth(row.getLineage().getDepth())))
-                    .build();
-            recorder.supersede(source.runId(), tombstone).forEach(marked -> derived.accept(marked.change()));
+        /** The lineage of what this invocation emits, without the time and the depth. */
+        private Lineage produced() {
+            return Lineage.newBuilder().addDerivedFrom(EntityRevision.newBuilder()
+                            .setRef(subject.getRef()).setRevisionId(subject.getRevisionId()))
+                    .setProducedBy(trigger.action()).setProducerKind(ProducerKind.PRODUCER_KIND_HOOK)
+                    .setProducerId(hook.getHookId()).setProducerVersion(hook.getVersion()).build();
         }
 
         /** Checks a derived change and fills what the core sets on it. */
@@ -330,17 +300,18 @@ final class PostHooks {
                 throw new InvalidOutput("the payload is " + payloadType + ", but kind " + kind.getKind()
                         + " carries " + kind.getPayloadType());
             }
+            if (entity.getContent().hasReference() && !(subject.getContent().hasReference()
+                    && entity.getContent().getReference().equals(subject.getContent().getReference()))) {
+                throw new InvalidOutput("the content.reference of derived " + kind.getKind() + " " + ref.getNativeId()
+                        + " is not the claim check of its source; a hook emits content of its own inline");
+            }
             String schema = schemaFingerprint(kind.getPayloadType());
             Function<String, Descriptor> types = name -> catalog.messageType(schema, name)
                     .or(() -> catalog.messageType(source.registration().getSchemaFingerprint(), name)).orElse(null);
             Entity.Builder completed = entity.toBuilder()
                     .setRef(ref.toBuilder().setConnectorId(subject.getRef().getConnectorId())
                             .setConnectionId(subject.getRef().getConnectionId()))
-                    .setLineage(Lineage.newBuilder().addDerivedFrom(EntityRevision.newBuilder()
-                                    .setRef(subject.getRef()).setRevisionId(subject.getRevisionId()))
-                            .setProducedBy(trigger.action()).setProducerKind(ProducerKind.PRODUCER_KIND_HOOK)
-                            .setProducerId(hook.getHookId()).setProducerVersion(hook.getVersion())
-                            .setProducedAt(now()).setDepth(1))
+                    .setLineage(produced().toBuilder().setProducedAt(now()).setDepth(1))
                     .setSchemaFingerprint(schema).clearFingerprint().clearOptionsFingerprint().clearAccess();
             if (subject.hasAccess()) {
                 completed.setAccess(EntityAccess.newBuilder().addAllOf(subject.getAccess()));

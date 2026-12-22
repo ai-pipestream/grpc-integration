@@ -13,9 +13,10 @@ import java.util.List;
  * ({@link java.util.ServiceLoader}). A deployment picks its tools by putting provider
  * jars on the classpath; the server itself imports no source API.
  *
- * <p>The server dials one plaintext channel per provider, to
- * {@link #targetEnvironmentVariable()} or {@link #defaultTarget()}, and
- * owns that channel's lifecycle. Tools must call gRPC only through it.</p>
+ * <p>The server dials one channel per provider, to
+ * {@link #targetEnvironmentVariable()} or {@link #defaultTarget()}, secured
+ * as the process is configured, and owns that channel's lifecycle. Tools must
+ * call gRPC only through it.</p>
  */
 public interface McpToolProvider {
 

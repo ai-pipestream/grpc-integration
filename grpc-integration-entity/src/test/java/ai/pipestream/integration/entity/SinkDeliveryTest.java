@@ -46,6 +46,7 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -57,18 +58,40 @@ class SinkDeliveryTest {
     private static final Any SETTINGS = Any.pack(Duration.newBuilder().setSeconds(7).build());
     private static final Any SECRETS = Any.pack(Timestamp.newBuilder().setSeconds(9).build());
 
-    /** A sink that acks every delivery with an accession of the row version, unless a test queues an answer. */
+    /**
+     * A sink that acks every delivery with an accession of the row version,
+     * unless a test queues an answer or makes it silent.
+     */
     static final class FakeSink extends SinkServiceGrpc.SinkServiceImplBase {
 
         /** Every delivery received, in order. */
         final List<DeliverRequest> received = new CopyOnWriteArrayList<>();
         /** The answers of the next deliveries; with none left, an ack. */
         final Queue<Function<DeliverRequest, DeliverResponse>> answers = new ConcurrentLinkedQueue<>();
+        /** The Deliver streams the core cancelled. */
+        final AtomicInteger cancelled = new AtomicInteger();
+        /** While true, a delivery is received and never answered. */
+        volatile boolean silent;
+        private final String sinkId;
+
+        /** A sink registered as "fake-sink". */
+        FakeSink() {
+            this("fake-sink");
+        }
+
+        /**
+         * A sink registered under an id.
+         *
+         * @param sinkId the sink id it describes itself with
+         */
+        FakeSink(String sinkId) {
+            this.sinkId = sinkId;
+        }
 
         @Override
         public void describeSink(DescribeSinkRequest request, StreamObserver<DescribeSinkResponse> observer) {
             observer.onNext(DescribeSinkResponse.newBuilder().setSink(SinkDescriptor.newBuilder()
-                    .setSinkId("fake-sink").setDisplayName("Fake sink").setVersion("1")
+                    .setSinkId(sinkId).setDisplayName("Fake sink").setVersion("1")
                     .setSettingsType("google.protobuf.Duration").setSecretsType("google.protobuf.Timestamp")
                     .setTypes(WritingConnector.TYPES)).build());
             observer.onCompleted();
@@ -80,13 +103,16 @@ class SinkDeliveryTest {
                 @Override
                 public void onNext(DeliverRequest request) {
                     received.add(request);
+                    if (silent) {
+                        return;
+                    }
                     Function<DeliverRequest, DeliverResponse> answer = answers.poll();
                     observer.onNext(answer == null ? ack(request) : answer.apply(request));
                 }
 
                 @Override
                 public void onError(Throwable failure) {
-                    // the core cancelled the stream
+                    cancelled.incrementAndGet();
                 }
 
                 @Override
@@ -123,7 +149,13 @@ class SinkDeliveryTest {
         sinkServer.shutdownNow();
     }
 
-    private static DeliverResponse ack(DeliverRequest request) {
+    /**
+     * The ack of a delivery: an accession of the entity's native id at the row version.
+     *
+     * @param request the delivery
+     * @return the answer
+     */
+    static DeliverResponse ack(DeliverRequest request) {
         return DeliverResponse.newBuilder().setDeliveryId(request.getDeliveryId()).setAck(DeliveryAck.newBuilder()
                 .setAccession(DocumentAccession.newBuilder()
                         .setDocId(request.getChange().getEntity().getRef().getNativeId())
@@ -228,10 +260,10 @@ class SinkDeliveryTest {
     @Test
     void aDerivedRowWaitsForItsSourceAndCarriesTheSourceAccession() {
         bind("b1", false);
-        recorder.record(source, upsert("c1", page("P1", "r1", 5)));
         EntityRevision subject = EntityRevision.newBuilder().setRef(ref("page", "P1")).setRevisionId("r1").build();
         derived("D1", subject, true);
         derived("D2", subject, false);
+        recorder.record(source, upsert("c1", page("P1", "r1", 5)));
 
         deliveries.deliverDue();
         assertThat(sink.received).extracting(request -> request.getChange().getEntity().getRef().getNativeId())

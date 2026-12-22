@@ -10,6 +10,7 @@ import ai.pipestream.okf.v1.OkfSource;
 import ai.pipestream.okf.v1.OkfTable;
 import com.google.protobuf.Timestamp;
 import java.time.Instant;
+import java.util.List;
 
 /** Renders {@link OkfEntry} values as the bundle writer's catalog entries. */
 public final class OkfEntries {
@@ -18,20 +19,50 @@ public final class OkfEntries {
     }
 
     /**
-     * The catalog entry of an entry.
+     * Refuses an entry a bundle cannot hold, so that one kept can always be written.
+     *
+     * @param entry the entry
+     * @throws IllegalArgumentException when its path is not that of a concept file ({@link
+     *     OkfPaths#requireConcept}), a field breaks an OKF rule, such as a concept without a type, or the
+     *     rendered concept is not conformant
+     */
+    public static void require(OkfEntry entry) {
+        OkfPaths.requireConcept(entry.getPath());
+        CatalogEntry catalog = catalogEntry(entry, null);
+        List<String> violations = OkfConformance.check(catalog.path(), OkfYaml.render(catalog.concept()));
+        if (!violations.isEmpty()) {
+            throw new IllegalArgumentException(String.join("; ", violations));
+        }
+    }
+
+    /**
+     * The catalog entry of an entry whose resource, if it has one, is its {@code resource_body}.
      *
      * @param entry the entry
      * @return the catalog entry
      * @throws IllegalArgumentException when the entry breaks an OKF rule, such as a concept without a type
      */
     public static CatalogEntry catalogEntry(OkfEntry entry) {
+        return catalogEntry(entry, entry.hasResourceBody()
+                ? MeasuredContent.of(entry.getResourceBody().toByteArray()) : null);
+    }
+
+    /**
+     * The catalog entry of an entry whose resource is held elsewhere.
+     *
+     * @param entry the entry; its own {@code resource} is not read
+     * @param resource the resource's bytes, or {@code null} when they were not read
+     * @return the catalog entry
+     * @throws IllegalArgumentException when the entry breaks an OKF rule, such as a concept without a type
+     */
+    public static CatalogEntry catalogEntry(OkfEntry entry, MeasuredContent resource) {
         ai.pipestream.okf.OkfConcept concept = concept(entry.getConcept());
-        if (!entry.hasResourceBody()) {
+        if (resource == null) {
             return CatalogEntry.notFetched(entry.getPath(), concept, entry.getTargetUri(), entry.getMediaType(),
                     entry.getKind());
         }
-        return new CatalogEntry(entry.getPath(), concept, entry.getTargetUri(), entry.getMediaType(),
-                entry.getResourceBody().toByteArray(), entry.getKind());
+        return new CatalogEntry(entry.getPath(), concept, entry.getTargetUri(), entry.getMediaType(), resource,
+                entry.getKind());
     }
 
     private static ai.pipestream.okf.OkfConcept concept(OkfConcept concept) {

@@ -1,0 +1,339 @@
+package ai.pipestream.integration.entity;
+
+import static ai.pipestream.integration.entity.WritingConnector.READ_AT;
+import static ai.pipestream.integration.entity.WritingConnector.page;
+import static ai.pipestream.integration.entity.WritingConnector.ref;
+import static ai.pipestream.integration.entity.WritingConnector.upsert;
+import static org.assertj.core.api.Assertions.assertThat;
+
+import ai.pipestream.integration.entity.SinkDeliveryTest.FakeSink;
+import ai.pipestream.integration.v1.Action;
+import ai.pipestream.integration.v1.Asset;
+import ai.pipestream.integration.v1.Connection;
+import ai.pipestream.integration.v1.ConnectorRegistration;
+import ai.pipestream.integration.v1.CreateConnectionRequest;
+import ai.pipestream.integration.v1.DeleteSinkBindingRequest;
+import ai.pipestream.integration.v1.DeliverRequest;
+import ai.pipestream.integration.v1.Entity;
+import ai.pipestream.integration.v1.EntityRef;
+import ai.pipestream.integration.v1.EntityRevision;
+import ai.pipestream.integration.v1.Lineage;
+import ai.pipestream.integration.v1.ListAssetsRequest;
+import ai.pipestream.integration.v1.ListAssetsResponse;
+import ai.pipestream.integration.v1.ListUndeliveredRequest;
+import ai.pipestream.integration.v1.ProducerKind;
+import ai.pipestream.integration.v1.PutSinkBindingRequest;
+import ai.pipestream.integration.v1.RecordAssetRequest;
+import ai.pipestream.integration.v1.RegisterSinkRequest;
+import ai.pipestream.integration.v1.SinkBinding;
+import com.google.protobuf.Any;
+import com.google.protobuf.Duration;
+import com.google.protobuf.Timestamp;
+import io.grpc.Server;
+import io.grpc.inprocess.InProcessServerBuilder;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+/** The per-binding delivery workers over a real catalog, ledger and payload store, to two fake sinks. */
+class SinkDeliveryWorkersTest {
+
+    private static final String SILENT = "a-silent";
+    private static final String ANSWERING = "b-answering";
+
+    private final WritingConnector connector = new WritingConnector();
+    private final FakeSink sink = new FakeSink();
+    private final FakeSink other = new FakeSink("other-sink");
+    private final List<Server> sinkServers = new ArrayList<>();
+    private CoreFixture core;
+    private EntityRecorder recorder;
+    private EntityRecorder.Source source;
+    private SinkDeliveries deliveries;
+
+    @BeforeEach
+    void start() throws Exception {
+        core = new CoreFixture(connector, Timestamp.getDefaultInstance(), java.time.Duration.ofSeconds(5));
+        for (FakeSink one : List.of(sink, other)) {
+            String name = InProcessServerBuilder.generateName();
+            sinkServers.add(InProcessServerBuilder.forName(name).addService(one).build().start());
+            core.catalog.registerSink(RegisterSinkRequest.newBuilder().setEndpoint(name).build());
+        }
+        recorder = new EntityRecorder(core.catalog, core.ledgerWrite, core.payloads);
+        source = source(CoreFixture.CONNECTION);
+        deliveries = core.service.deliveries();
+    }
+
+    @AfterEach
+    void stop() {
+        core.close();
+        sinkServers.forEach(Server::shutdownNow);
+    }
+
+    private EntityRecorder.Source source(String connectionId) {
+        ConnectorRegistration registration = core.catalog.listConnectors().getConnectors(0);
+        return new EntityRecorder.Source(registration, connectionId, "run-1", Any.getDefaultInstance());
+    }
+
+    private SinkBinding bind(String bindingId, String sinkId, Consumer<SinkBinding.Builder> more) {
+        SinkBinding.Builder binding = SinkBinding.newBuilder().setBindingId(bindingId).setSinkId(sinkId)
+                .setConnectionId(CoreFixture.CONNECTION);
+        more.accept(binding);
+        return core.catalog.putSinkBinding(PutSinkBindingRequest.newBuilder().setBinding(binding).build())
+                .getBinding();
+    }
+
+    private void bind(String bindingId, String sinkId) {
+        bind(bindingId, sinkId, binding -> { });
+    }
+
+    /** The rows of the test's connection. */
+    private List<Asset> rows() {
+        List<Asset> rows = new ArrayList<>();
+        String token = "";
+        do {
+            ListAssetsResponse page = core.ledger.listAssets(ListAssetsRequest.newBuilder()
+                    .setConnectionId(CoreFixture.CONNECTION).setPageToken(token).build());
+            rows.addAll(page.getAssetsList());
+            token = page.getNextPageToken();
+        } while (!token.isEmpty());
+        return rows;
+    }
+
+    /** How many rows a binding has acknowledged at their current row version. */
+    private long delivered(String bindingId) {
+        return rows().stream().filter(row -> row.getDeliveriesList().stream()
+                .anyMatch(entry -> entry.getBindingId().equals(bindingId)
+                        && entry.getDeliveredRowVersion() == row.getRowVersion())).count();
+    }
+
+    /** The rows the ledger lists as still to deliver to a binding. */
+    private List<Asset> undelivered(SinkBinding binding) {
+        List<Asset> rows = new ArrayList<>();
+        String token = "";
+        do {
+            var page = core.ledger.listUndelivered(ListUndeliveredRequest.newBuilder()
+                    .setConnectionId(CoreFixture.CONNECTION).setBindingId(binding.getBindingId())
+                    .addAllKinds(binding.getKindsList()).setAfterPosition(binding.getStartPosition())
+                    .setResolveAccess(binding.getResolveAccess()).setPageToken(token).build());
+            rows.addAll(page.getAssetsList());
+            token = page.getNextPageToken();
+        } while (!token.isEmpty());
+        return rows;
+    }
+
+    private static List<String> nativeIds(List<DeliverRequest> requests) {
+        return requests.stream().map(request -> request.getChange().getEntity().getRef().getNativeId()).toList();
+    }
+
+    /** Waits until a condition holds, failing after 30 seconds. */
+    private static void await(String what, BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.nanoTime() + java.time.Duration.ofSeconds(30).toNanos();
+        while (!condition.getAsBoolean()) {
+            assertThat(System.nanoTime()).as("waiting for " + what).isLessThan(deadline);
+            Thread.sleep(10);
+        }
+    }
+
+    @Test
+    void aSinkThatNeverAnswersDelaysOnlyItsOwnBindingWhichIsPausedAndKeepsItsRowsDue() throws Exception {
+        int count = 40;
+        sink.silent = true;
+        SinkBinding silent = bind(SILENT, "fake-sink",
+                binding -> binding.setDeliveryTimeout(Duration.newBuilder().setNanos(300_000_000)));
+        bind(ANSWERING, "other-sink");
+        for (int i = 0; i < count; i++) {
+            recorder.record(source, upsert("c" + i, page("P" + i, "r1", i)));
+        }
+
+        core.service.startDeliveries();
+
+        await("every row delivered to the answering binding", () -> delivered(ANSWERING) == count);
+        assertThat(other.received).hasSize(count);
+        assertThat(delivered(SILENT)).isZero();
+
+        await("the silent binding paused", () -> deliveries.backoff(SILENT).isPresent());
+        await("the unanswered stream cancelled", () -> sink.cancelled.get() >= 1);
+        await("the unanswered delivery sent again", () -> sink.received.size() >= 2);
+        assertThat(sink.received.get(1).getChange().getChangeId())
+                .isEqualTo(sink.received.get(0).getChange().getChangeId());
+        await("a longer pause after the second unanswered delivery",
+                () -> deliveries.backoff(SILENT).equals(Optional.of(java.time.Duration.ofSeconds(4))));
+        assertThat(deliveries.backoff(ANSWERING)).isEmpty();
+        assertThat(delivered(SILENT)).isZero();
+        assertThat(undelivered(silent)).hasSize(count);
+        assertThat(rows()).allSatisfy(row -> assertThat(row.getDeliveriesList())
+                .extracting(entry -> entry.getBindingId()).containsExactly(ANSWERING));
+
+        sink.silent = false;
+
+        await("every row delivered once the sink answers", () -> delivered(SILENT) == count);
+        await("the pause lifted", () -> deliveries.backoff(SILENT).isEmpty());
+        assertThat(undelivered(silent)).isEmpty();
+    }
+
+    @Test
+    void closingStopsAWorkerThatWaitsForAnAnswerAndCancelsItsStream() throws Exception {
+        sink.silent = true;
+        bind("b1", "fake-sink");
+        recorder.record(source, upsert("c1", page("P1", "r1", 5)));
+        core.service.startDeliveries();
+        await("the delivery in flight", () -> sink.received.size() == 1);
+
+        long before = System.nanoTime();
+        deliveries.close();
+
+        assertThat(java.time.Duration.ofNanos(System.nanoTime() - before)).isLessThan(java.time.Duration.ofSeconds(5));
+        await("the stream cancelled", () -> sink.cancelled.get() == 1);
+        assertThat(delivered("b1")).isZero();
+    }
+
+    @Test
+    void rowsAreDeliveredOldestRowVersionFirst() {
+        bind("b1", "fake-sink");
+        recorder.record(source, upsert("c1", page("P2", "r1", 1)));
+        recorder.record(source, upsert("c2", page("P3", "r1", 2)));
+        recorder.record(source, upsert("c3", page("P1", "r1", 3)));
+        recorder.record(source, upsert("c4", page("P2", "r2", 4)));
+
+        deliveries.deliverDue();
+
+        assertThat(nativeIds(sink.received)).containsExactly("P3", "P1", "P2");
+        assertThat(sink.received.get(2).getChange().getEntity().getRevisionId()).isEqualTo("r2");
+        assertThat(sink.received).extracting(request -> request.getChange().getRowVersion()).isSorted();
+    }
+
+    @Test
+    void aBindingWhoseKindsChangeReceivesTheRowsItNowTakes() {
+        bind("b1", "fake-sink", binding -> binding.addKinds("page"));
+        recorder.record(source, upsert("g1", Entity.newBuilder().setRef(ref("group", "G1")).setRevisionId("g-r1")
+                .setObservedAt(READ_AT).setPayload(Any.pack(Timestamp.newBuilder().setSeconds(1).build())).build()));
+        recorder.record(source, upsert("c1", page("P1", "r1", 5)));
+
+        deliveries.deliverDue();
+        assertThat(nativeIds(sink.received)).containsExactly("P1");
+
+        bind("b1", "fake-sink");
+        deliveries.deliverDue();
+        assertThat(nativeIds(sink.received)).containsExactly("P1", "G1");
+
+        bind("b1", "fake-sink", binding -> binding.addKinds("group"));
+        recorder.record(source, upsert("c2", page("P1", "r2", 6)));
+        deliveries.deliverDue();
+        assertThat(nativeIds(sink.received)).containsExactly("P1", "G1");
+
+        bind("b1", "fake-sink");
+        deliveries.deliverDue();
+        assertThat(nativeIds(sink.received)).containsExactly("P1", "G1", "P1");
+    }
+
+    @Test
+    void aDeletedBindingReceivesNothingMoreAndIsNoLongerPaused() {
+        bind("b1", "fake-sink");
+        recorder.record(source, upsert("c1", page("P1", "r1", 5)));
+        recorder.record(source, upsert("c2", page("P2", "r1", 6)));
+        sink.answers.add(SinkDeliveryTest::ack);
+        sink.answers.add(request -> ai.pipestream.integration.v1.DeliverResponse.newBuilder()
+                .setDeliveryId(request.getDeliveryId()).setError(com.google.rpc.Status.newBuilder()
+                        .setCode(com.google.rpc.Code.UNAVAILABLE_VALUE).setMessage("busy")).build());
+
+        deliveries.deliverDue();
+        assertThat(sink.received).hasSize(2);
+        assertThat(deliveries.backoff("b1")).contains(java.time.Duration.ofSeconds(2));
+
+        core.catalog.deleteSinkBinding(DeleteSinkBindingRequest.newBuilder().setBindingId("b1").build());
+        deliveries.deliverDue();
+
+        assertThat(deliveries.backoff("b1")).isEmpty();
+        assertThat(sink.received).hasSize(2);
+    }
+
+    @Test
+    void workersStartAndStopWithTheirBindingsWhileDeliveriesRun() throws Exception {
+        bind("b1", "fake-sink");
+        core.service.startDeliveries();
+        recorder.record(source, upsert("c1", page("P1", "r1", 5)));
+        await("the row delivered to the first binding", () -> delivered("b1") == 1);
+
+        core.catalog.deleteSinkBinding(DeleteSinkBindingRequest.newBuilder().setBindingId("b1").build());
+        bind("b2", "other-sink", binding -> binding.setBackfill(true));
+        recorder.record(source, upsert("c2", page("P2", "r1", 6)));
+        await("both rows delivered to the binding put while running", () -> delivered("b2") == 2);
+        recorder.record(source, upsert("c3", page("P3", "r1", 7)));
+        await("the next row delivered to it", () -> delivered("b2") == 3);
+
+        assertThat(nativeIds(other.received)).containsExactly("P1", "P2", "P3");
+        assertThat(nativeIds(sink.received)).doesNotContain("P3");
+        assertThat(deliveries.backoff("b1")).isEmpty();
+    }
+
+    @Test
+    void aDerivedRowDoesNotWaitForASourceOfAConnectionItsBindingDoesNotDeliver() {
+        core.catalog.createConnection(CreateConnectionRequest.newBuilder().setConnection(Connection.newBuilder()
+                .setConnectionId("conn-2").setConnectorId("fake").setDisplayName("Two")
+                .setSettings(Any.pack(Duration.newBuilder().setSeconds(30).build()))
+                .setSecrets(Any.pack(Timestamp.getDefaultInstance()))).build());
+        bind("b1", "fake-sink");
+        EntityRef elsewhere = ref("page", "X1").toBuilder().setConnectionId("conn-2").build();
+        Entity far = page("X1", "x-r1", 5);
+        recorder.record(source("conn-2"), upsert("x1", far.toBuilder().setRef(elsewhere)
+                .setScope(far.getScope().toBuilder().setConnectionId("conn-2")).clearParents()
+                .addParents(far.getParents(0).toBuilder().setConnectionId("conn-2")).build()));
+        EntityRevision subject = EntityRevision.newBuilder().setRef(elsewhere).setRevisionId("x-r1").build();
+        Lineage lineage = Lineage.newBuilder().addDerivedFrom(subject).setProducedBy(Action.ACTION_EXTRACT)
+                .setProducerKind(ProducerKind.PRODUCER_KIND_HOOK).setProducerId("digester").setProducerVersion("1")
+                .setDepth(1).build();
+        Entity digest = Entity.newBuilder().setRef(ref("digest", "D1")).setRevisionId("d-D1").setFingerprint("f-D1")
+                .setObservedAt(READ_AT).setLineage(lineage)
+                .setPayload(Any.pack(Duration.newBuilder().setSeconds(3).build())).build();
+        Asset row = core.ledgerWrite.recordAsset(RecordAssetRequest.newBuilder().setAsset(Asset.newBuilder()
+                .setRef(digest.getRef()).setRevisionId(digest.getRevisionId()).setFingerprint(digest.getFingerprint())
+                .setRunId("run-1").setObservedAt(READ_AT).setLineage(lineage)).build()).getAsset();
+        core.payloads.put(row.getAssetId(), digest);
+
+        deliveries.deliverDue();
+
+        assertThat(nativeIds(sink.received)).containsExactly("D1");
+        assertThat(sink.received.getFirst().getSources(0).getRevision()).isEqualTo(subject);
+        assertThat(sink.received.getFirst().getSources(0).hasAccession()).isFalse();
+    }
+
+    @Test
+    void rowsRecordedWhileTwoBindingsDeliverReachEachBindingOnceInRowVersionOrder() throws Exception {
+        int writers = 4;
+        int each = 100;
+        bind("b1", "fake-sink");
+        bind("b2", "other-sink");
+        core.service.startDeliveries();
+
+        try (ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<?>> writing = new ArrayList<>();
+            for (int writer = 0; writer < writers; writer++) {
+                int w = writer;
+                writing.add(threads.submit(() -> {
+                    for (int i = 0; i < each; i++) {
+                        recorder.record(source, upsert("c" + w + "-" + i, page("P" + w + "-" + i, "r1", i)));
+                    }
+                }));
+            }
+            for (Future<?> one : writing) {
+                one.get();
+            }
+        }
+
+        await("every row delivered to both bindings",
+                () -> delivered("b1") == writers * each && delivered("b2") == writers * each);
+        for (FakeSink one : List.of(sink, other)) {
+            assertThat(one.received).hasSize(writers * each);
+            assertThat(one.received).extracting(request -> request.getChange().getRowVersion())
+                    .doesNotHaveDuplicates().isSorted();
+        }
+    }
+}

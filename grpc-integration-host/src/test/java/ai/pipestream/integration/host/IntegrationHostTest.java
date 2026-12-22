@@ -3,43 +3,77 @@ package ai.pipestream.integration.host;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import ai.pipestream.integration.v1.Action;
+import ai.pipestream.integration.v1.ActionSupport;
+import ai.pipestream.integration.v1.Asset;
 import ai.pipestream.integration.v1.CatalogServiceGrpc;
+import ai.pipestream.integration.v1.Change;
+import ai.pipestream.integration.v1.ChangeOperation;
+import ai.pipestream.integration.v1.ChangeSource;
 import ai.pipestream.integration.v1.Connection;
 import ai.pipestream.integration.v1.ConnectionStatus;
 import ai.pipestream.integration.v1.ConnectorDescriptor;
 import ai.pipestream.integration.v1.ConnectorServiceGrpc;
 import ai.pipestream.integration.v1.CreateConnectionRequest;
+import ai.pipestream.integration.v1.DeliverRequest;
+import ai.pipestream.integration.v1.DeliverResponse;
+import ai.pipestream.integration.v1.DeliveryAck;
 import ai.pipestream.integration.v1.DescribeRequest;
 import ai.pipestream.integration.v1.DescribeResponse;
 import ai.pipestream.integration.v1.DescribeSinkRequest;
 import ai.pipestream.integration.v1.DescribeSinkResponse;
+import ai.pipestream.integration.v1.Entity;
+import ai.pipestream.integration.v1.EntityError;
+import ai.pipestream.integration.v1.EntityKind;
+import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.EntityServiceGrpc;
+import ai.pipestream.integration.v1.ExtractEvent;
+import ai.pipestream.integration.v1.ExtractRequest;
+import ai.pipestream.integration.v1.ExtractResponse;
+import ai.pipestream.integration.v1.GetAssetRequest;
 import ai.pipestream.integration.v1.GetConnectionRequest;
+import ai.pipestream.integration.v1.GetRunRequest;
 import ai.pipestream.integration.v1.LedgerServiceGrpc;
 import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.ListConnectorsRequest;
+import ai.pipestream.integration.v1.PassCompleted;
 import ai.pipestream.integration.v1.ProbeConnectionRequest;
 import ai.pipestream.integration.v1.ProbeRequest;
 import ai.pipestream.integration.v1.ProbeResponse;
 import ai.pipestream.integration.v1.PutSinkBindingRequest;
 import ai.pipestream.integration.v1.RegisterConnectorRequest;
 import ai.pipestream.integration.v1.RegisterSinkRequest;
+import ai.pipestream.integration.v1.Run;
+import ai.pipestream.integration.v1.RunState;
 import ai.pipestream.integration.v1.SinkBinding;
 import ai.pipestream.integration.v1.SinkDescriptor;
 import ai.pipestream.integration.v1.SinkServiceGrpc;
+import ai.pipestream.integration.v1.StartExtractRequest;
 import ai.pipestream.integration.v1.TakePositionRequest;
+import ai.pipestream.integration.v1.WatchRunRequest;
+import ai.pipestream.server.EntitySizeGuard;
+import ai.pipestream.server.GrpcTransport;
 import com.google.protobuf.Any;
+import com.google.protobuf.ByteString;
+import com.google.protobuf.BytesValue;
 import com.google.protobuf.DescriptorProtos.FileDescriptorSet;
 import com.google.protobuf.Duration;
 import com.google.protobuf.Timestamp;
+import com.google.rpc.ErrorInfo;
+import io.grpc.CallOptions;
 import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
 import io.grpc.Server;
+import io.grpc.ServerInterceptors;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.health.v1.HealthCheckRequest;
 import io.grpc.health.v1.HealthCheckResponse;
 import io.grpc.health.v1.HealthGrpc;
-import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.reflection.v1.ServerReflectionGrpc;
+import io.grpc.reflection.v1.ServerReflectionRequest;
+import io.grpc.reflection.v1.ServiceResponse;
+import io.grpc.stub.ClientCalls;
 import io.grpc.stub.StreamObserver;
 import java.nio.file.Path;
 import java.security.SecureRandom;
@@ -47,40 +81,69 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-/** The core process serves the catalog, the entity facade and the ledger on one port; its stores survive a restart. */
+/**
+ * The core process serves the catalog, the entity facade and the ledger's
+ * reads on one port; its stores survive a restart.
+ */
 class IntegrationHostTest {
 
     private static final FileDescriptorSet TYPES = FileDescriptorSet.newBuilder()
+            .addFile(BytesValue.getDescriptor().getFile().toProto())
             .addFile(Duration.getDescriptor().getFile().toProto())
             .addFile(Timestamp.getDescriptor().getFile().toProto()).build();
+
+    private static final int MIB = 1024 * 1024;
+    private static final GrpcTransport TRANSPORT = GrpcTransport.from(
+            Map.of(GrpcTransport.ENV_SECURITY, "plaintext"));
 
     @TempDir
     Path dir;
 
     private final List<AutoCloseable> open = new ArrayList<>();
     private final List<ProbeRequest> probed = new CopyOnWriteArrayList<>();
+    private final BlockingQueue<DeliverRequest> delivered = new LinkedBlockingQueue<>();
+    private volatile List<ExtractEvent> extracted = List.of();
     private final String key = randomKey();
     private Server source;
     private String endpoint;
 
-    /** A connector and a sink that describe themselves with Duration settings and Timestamp secrets. */
+    /**
+     * A connector and a sink that describe themselves with Duration settings
+     * and Timestamp secrets. The connector's kind page carries a BytesValue;
+     * Extract streams {@link #extracted} through the size guard. The sink
+     * keeps every delivery and acks it.
+     */
     @BeforeEach
     void startSource() throws Exception {
-        source = NettyServerBuilder.forPort(0)
-                .addService(new ConnectorServiceGrpc.ConnectorServiceImplBase() {
+        source = TRANSPORT.server(0)
+                .addService(ServerInterceptors.intercept(new ConnectorServiceGrpc.ConnectorServiceImplBase() {
                     @Override
                     public void describe(DescribeRequest request, StreamObserver<DescribeResponse> observer) {
                         observer.onNext(DescribeResponse.newBuilder().setConnector(ConnectorDescriptor.newBuilder()
                                 .setConnectorId("fake").setDisplayName("Fake").setVersion("1")
                                 .setSettingsType("google.protobuf.Duration")
-                                .setSecretsType("google.protobuf.Timestamp").setTypes(TYPES)).build());
+                                .setSecretsType("google.protobuf.Timestamp").setTypes(TYPES)
+                                .addKinds(EntityKind.newBuilder().setKind("page").setTopLevel(true)
+                                        .setPayloadType("google.protobuf.BytesValue")
+                                        .addActions(ActionSupport.newBuilder().setAction(Action.ACTION_EXTRACT))))
+                                .build());
+                        observer.onCompleted();
+                    }
+
+                    @Override
+                    public void extract(ExtractRequest request, StreamObserver<ExtractResponse> observer) {
+                        extracted.forEach(event -> observer.onNext(
+                                ExtractResponse.newBuilder().setEvent(event).build()));
                         observer.onCompleted();
                     }
 
@@ -90,7 +153,7 @@ class IntegrationHostTest {
                         observer.onNext(ProbeResponse.newBuilder().setOk(true).setIdentity("fake-bot").build());
                         observer.onCompleted();
                     }
-                })
+                }, new EntitySizeGuard(TRANSPORT)))
                 .addService(new SinkServiceGrpc.SinkServiceImplBase() {
                     @Override
                     public void describeSink(DescribeSinkRequest request,
@@ -100,6 +163,28 @@ class IntegrationHostTest {
                                 .setSettingsType("google.protobuf.Duration")
                                 .setSecretsType("google.protobuf.Timestamp").setTypes(TYPES)).build());
                         observer.onCompleted();
+                    }
+
+                    @Override
+                    public StreamObserver<DeliverRequest> deliver(StreamObserver<DeliverResponse> observer) {
+                        return new StreamObserver<>() {
+                            @Override
+                            public void onNext(DeliverRequest request) {
+                                delivered.add(request);
+                                observer.onNext(DeliverResponse.newBuilder().setDeliveryId(request.getDeliveryId())
+                                        .setAck(DeliveryAck.newBuilder().setReceipt("kept")).build());
+                            }
+
+                            @Override
+                            public void onError(Throwable failure) {
+                                // the core closed the stream
+                            }
+
+                            @Override
+                            public void onCompleted() {
+                                observer.onCompleted();
+                            }
+                        };
                     }
                 }).build().start();
         endpoint = "localhost:" + source.getPort();
@@ -120,13 +205,17 @@ class IntegrationHostTest {
     }
 
     private IntegrationHost host(String ledger, String catalog, String runs) throws Exception {
-        IntegrationHost host = IntegrationHost.start(new HostSettings(0, ledger, catalog, runs, "", key));
+        return host(new HostSettings(0, ledger, catalog, runs, "", key, TRANSPORT));
+    }
+
+    private IntegrationHost host(HostSettings settings) throws Exception {
+        IntegrationHost host = IntegrationHost.start(settings);
         open.add(host);
         return host;
     }
 
     private ManagedChannel channel(IntegrationHost host) {
-        ManagedChannel channel = ManagedChannelBuilder.forAddress("localhost", host.port()).usePlaintext().build();
+        ManagedChannel channel = TRANSPORT.channel("localhost:" + host.port()).build();
         open.add(() -> channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS));
         return channel;
     }
@@ -175,18 +264,147 @@ class IntegrationHostTest {
     void theCatalogTakesItsSinkBindingPositionsFromTheSameLedger() throws Exception {
         ManagedChannel channel = channel(host("", "", ""));
         registerAndConnect(channel);
-        CatalogServiceGrpc.CatalogServiceBlockingStub catalog = CatalogServiceGrpc.newBlockingStub(channel);
-        LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledger = LedgerWriteServiceGrpc.newBlockingStub(channel);
-        long before = ledger.takePosition(TakePositionRequest.getDefaultInstance()).getPosition();
+        long before = recordedAt(channel, "P1");
 
-        catalog.registerSink(RegisterSinkRequest.newBuilder().setEndpoint(endpoint).build());
-        SinkBinding binding = catalog.putSinkBinding(PutSinkBindingRequest.newBuilder().setBinding(SinkBinding
-                .newBuilder().setBindingId("files-conn-1").setSinkId("files").setConnectionId("conn-1")
-                .setSettings(Any.pack(Duration.newBuilder().setSeconds(5).build()))).build()).getBinding();
+        SinkBinding binding = bindTheSink(channel);
 
         assertThat(binding.getStartPosition()).isGreaterThan(before);
-        assertThat(ledger.takePosition(TakePositionRequest.getDefaultInstance()).getPosition())
-                .isGreaterThan(binding.getStartPosition());
+        assertThat(recordedAt(channel, "P2")).isGreaterThan(binding.getStartPosition());
+    }
+
+    /** Records a page through a run and returns the ledger's position of its row. */
+    private long recordedAt(ManagedChannel channel, String nativeId) {
+        extracted = List.of(page(nativeId, 10), passCompleted(1));
+        String runId = startExtract(channel);
+        follow(channel, runId);
+        assertThat(run(channel, runId).getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+        return LedgerServiceGrpc.newBlockingStub(channel).getAsset(GetAssetRequest.newBuilder()
+                .setRef(pageRef(nativeId)).build()).getAsset().getRowVersion();
+    }
+
+    @Test
+    void theLedgersWriteServiceIsNotOnThePortWhileRunsRecordThroughIt() throws Exception {
+        ManagedChannel channel = channel(host("", "", ""));
+        registerAndConnect(channel);
+
+        assertThat(recordedAt(channel, "P1")).isPositive();
+
+        assertThatThrownBy(() -> LedgerWriteServiceGrpc.newBlockingStub(channel)
+                .takePosition(TakePositionRequest.getDefaultInstance()))
+                .isInstanceOfSatisfying(StatusRuntimeException.class, refused -> assertThat(refused.getStatus()
+                        .getCode()).isEqualTo(Status.Code.UNIMPLEMENTED));
+        assertThat(ClientCalls.blockingServerStreamingCall(channel, ServerReflectionGrpc
+                .getServerReflectionInfoMethod(), CallOptions.DEFAULT, ServerReflectionRequest.newBuilder()
+                .setListServices("").build()).next().getListServicesResponse().getServiceList())
+                .extracting(ServiceResponse::getName).containsExactlyInAnyOrder(CatalogServiceGrpc.SERVICE_NAME,
+                        EntityServiceGrpc.SERVICE_NAME, LedgerServiceGrpc.SERVICE_NAME, HealthGrpc.SERVICE_NAME,
+                        ServerReflectionGrpc.SERVICE_NAME);
+    }
+
+    private SinkBinding bindTheSink(ManagedChannel channel) {
+        CatalogServiceGrpc.CatalogServiceBlockingStub catalog = CatalogServiceGrpc.newBlockingStub(channel);
+        catalog.registerSink(RegisterSinkRequest.newBuilder().setEndpoint(endpoint).build());
+        return catalog.putSinkBinding(PutSinkBindingRequest.newBuilder().setBinding(SinkBinding
+                .newBuilder().setBindingId("files-conn-1").setSinkId("files").setConnectionId("conn-1")
+                .setSettings(Any.pack(Duration.newBuilder().setSeconds(5).build()))).build()).getBinding();
+    }
+
+    private static EntityRef pageRef(String nativeId) {
+        return EntityRef.newBuilder().setConnectorId("fake").setConnectionId("conn-1").setKind("page")
+                .setNativeId(nativeId).build();
+    }
+
+    /** An upsert of a page with a payload of {@code size} bytes. */
+    private static ExtractEvent page(String nativeId, int size) {
+        byte[] bytes = new byte[size];
+        new Random(size).nextBytes(bytes);
+        Timestamp at = Timestamp.newBuilder().setSeconds(1_800_000_000L).build();
+        return ExtractEvent.newBuilder().setChange(Change.newBuilder().setChangeId("c-" + nativeId)
+                .setOperation(ChangeOperation.CHANGE_OPERATION_UPSERT).setSource(ChangeSource.CHANGE_SOURCE_CRAWL)
+                .setOccurredAt(at).setEntity(Entity.newBuilder().setRef(pageRef(nativeId)).setRevisionId("r1")
+                        .setObservedAt(at).setPayload(Any.pack(BytesValue.of(ByteString.copyFrom(bytes))))))
+                .build();
+    }
+
+    private static ExtractEvent passCompleted(long pages) {
+        return ExtractEvent.newBuilder().setPassCompleted(PassCompleted.newBuilder()
+                .putEntityCounts("page", pages)).build();
+    }
+
+    /** Follows a run to its end and returns the connector frames of its log. */
+    private static List<ExtractEvent> follow(ManagedChannel channel, String runId) {
+        List<ExtractEvent> frames = new ArrayList<>();
+        EntityServiceGrpc.newBlockingStub(channel).withDeadlineAfter(30, TimeUnit.SECONDS)
+                .watchRun(WatchRunRequest.newBuilder().setRunId(runId).build())
+                .forEachRemaining(frame -> {
+                    if (frame.hasConnector()) {
+                        frames.add(frame.getConnector());
+                    }
+                });
+        return frames;
+    }
+
+    private static String startExtract(ManagedChannel channel) {
+        return EntityServiceGrpc.newBlockingStub(channel).startExtract(StartExtractRequest.newBuilder()
+                .setConnectionId("conn-1").build()).getRun().getRunId();
+    }
+
+    private static Run run(ManagedChannel channel, String runId) {
+        return EntityServiceGrpc.newBlockingStub(channel).getRun(GetRunRequest.newBuilder().setRunId(runId).build())
+                .getRun();
+    }
+
+    @Test
+    void anEntityOverGrpcsOwnDefaultSizeIsRecordedAndDeliveredWhole() throws Exception {
+        ManagedChannel channel = channel(host("", "", ""));
+        registerAndConnect(channel);
+        bindTheSink(channel);
+        Entity page = page("P1", 6 * MIB).getChange().getEntity();
+        extracted = List.of(page("P1", 6 * MIB), passCompleted(1));
+
+        String runId = startExtract(channel);
+        follow(channel, runId);
+
+        assertThat(run(channel, runId).getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+        assertThat(run(channel, runId).getErrors()).isZero();
+        Asset row = LedgerServiceGrpc.newBlockingStub(channel).getAsset(GetAssetRequest.newBuilder()
+                .setRef(pageRef("P1")).build()).getAsset();
+        assertThat(row.getRevisionId()).isEqualTo("r1");
+        DeliverRequest delivery = delivered.poll(30, TimeUnit.SECONDS);
+        assertThat(delivery).isNotNull();
+        assertThat(delivery.getSerializedSize()).isGreaterThan(6 * MIB);
+        assertThat(delivery.getChange().getEntity().getPayload().equals(page.getPayload())).isTrue();
+    }
+
+    @Test
+    void anEntityOverTheLimitOfTheCoreIsAnEntityErrorOfTheRunAndTheRestIsRecorded() throws Exception {
+        ManagedChannel channel = channel(host(HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
+                HostSettings.ENV_GRPC_PORT, "0", GrpcTransport.ENV_SECURITY, "plaintext",
+                GrpcTransport.ENV_MAX_MESSAGE_BYTES, Integer.toString(MIB)))));
+        registerAndConnect(channel);
+        extracted = List.of(page("P1", 10), page("P2", 2 * MIB), page("P3", 10), passCompleted(3));
+
+        String runId = startExtract(channel);
+        List<ExtractEvent> frames = follow(channel, runId);
+
+        Run run = run(channel, runId);
+        assertThat(run.getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+        assertThat(run.getErrors()).isEqualTo(1);
+        assertThat(run.getEntityCountsMap()).isEqualTo(Map.of("page", 2L));
+        assertThat(frames).extracting(ExtractEvent::getEventCase).containsExactly(ExtractEvent.EventCase.CHANGE,
+                ExtractEvent.EventCase.ENTITY_ERROR, ExtractEvent.EventCase.CHANGE,
+                ExtractEvent.EventCase.PASS_COMPLETED);
+        EntityError error = frames.get(1).getEntityError();
+        assertThat(error.getRef()).isEqualTo(pageRef("P2"));
+        ErrorInfo info = error.getStatus().getDetails(0).unpack(ErrorInfo.class);
+        assertThat(info.getReason()).isEqualTo("ENTITY_TOO_LARGE");
+        assertThat(info.getMetadataMap()).containsEntry("limit_bytes", Integer.toString(MIB));
+        assertThat(Integer.parseInt(info.getMetadataOrThrow("size_bytes"))).isGreaterThan(2 * MIB);
+        assertThat(frames.get(3).getPassCompleted().getErrors()).isEqualTo(1);
+        assertThat(frames.get(3).getPassCompleted().getEntityCountsMap()).isEqualTo(Map.of("page", 2L));
+        assertThat(LedgerServiceGrpc.newBlockingStub(channel).listAssets(ListAssetsRequest.newBuilder()
+                .setConnectionId("conn-1").build()).getAssetsList())
+                .extracting(asset -> asset.getRef().getNativeId()).containsExactly("P1", "P3");
     }
 
     @Test
@@ -197,8 +415,7 @@ class IntegrationHostTest {
         IntegrationHost first = host(ledgerUrl, catalogUrl, runUrl);
         ManagedChannel firstChannel = channel(first);
         registerAndConnect(firstChannel);
-        long taken = LedgerWriteServiceGrpc.newBlockingStub(firstChannel)
-                .takePosition(TakePositionRequest.getDefaultInstance()).getPosition();
+        long taken = recordedAt(firstChannel, "P1");
         firstChannel.shutdownNow();
         first.close();
 
@@ -209,13 +426,15 @@ class IntegrationHostTest {
                 .satisfies(connector -> assertThat(connector.getConnector().getConnectorId()).isEqualTo("fake"));
         assertThat(CatalogServiceGrpc.newBlockingStub(channel).getConnection(GetConnectionRequest.newBuilder()
                 .setConnectionId("conn-1").build()).getConnection().getStoredSecretsList()).isNotEmpty();
-        assertThat(LedgerWriteServiceGrpc.newBlockingStub(channel)
-                .takePosition(TakePositionRequest.getDefaultInstance()).getPosition()).isGreaterThan(taken);
+        assertThat(LedgerServiceGrpc.newBlockingStub(channel).getAsset(GetAssetRequest.newBuilder()
+                .setRef(pageRef("P1")).build()).getAsset().getRowVersion()).isEqualTo(taken);
+        assertThat(recordedAt(channel, "P2")).isGreaterThan(taken);
     }
 
     @Test
     void settingsComeFromTheEnvironment() {
         HostSettings settings = HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
+                GrpcTransport.ENV_AUTH_TOKENS, "accepted-token", GrpcTransport.ENV_CALL_TOKEN, "sent-token",
                 HostSettings.ENV_LEDGER_JDBC_URL, " jdbc:sqlite:/data/ledger.db ",
                 HostSettings.ENV_RUN_JDBC_URL, "jdbc:sqlite:/data/runs.db",
                 HostSettings.ENV_PAYLOAD_JDBC_URL, "jdbc:sqlite:/data/payloads.db"));
@@ -225,11 +444,13 @@ class IntegrationHostTest {
         assertThat(settings.catalogJdbcUrl()).isEmpty();
         assertThat(settings.runJdbcUrl()).isEqualTo("jdbc:sqlite:/data/runs.db");
         assertThat(settings.payloadJdbcUrl()).isEqualTo("jdbc:sqlite:/data/payloads.db");
-        assertThat(settings.toString()).doesNotContain(key);
+        assertThat(settings.transport().maxMessageBytes()).isEqualTo(Integer.MAX_VALUE);
+        assertThat(settings.toString()).doesNotContain(key, "accepted-token", "sent-token")
+                .contains("security=tls", "maxMessageBytes=2147483647");
     }
 
     @Test
-    void theProcessDoesNotStartWithoutAUsableKeyOrPort() {
+    void theProcessDoesNotStartWithoutAUsableKeyPortMessageLimitOrTransport() {
         assertThatThrownBy(() -> HostSettings.from(Map.of()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(HostSettings.ENV_SECRET_KEY);
         assertThatThrownBy(() -> HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
@@ -238,8 +459,15 @@ class IntegrationHostTest {
         assertThatThrownBy(() -> HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
                 HostSettings.ENV_GRPC_PORT, "70000")))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("65535");
+        assertThatThrownBy(() -> HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
+                GrpcTransport.ENV_MAX_MESSAGE_BYTES, "0")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("GRPC_MAX_MESSAGE_BYTES");
         assertThatThrownBy(() -> IntegrationHost.start(new HostSettings(0, "", "", "", "",
-                Base64.getEncoder().encodeToString(new byte[16]))))
+                Base64.getEncoder().encodeToString(new byte[16]), TRANSPORT)))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("32 bytes");
+        assertThatThrownBy(() -> IntegrationHost.start(HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
+                HostSettings.ENV_LEDGER_JDBC_URL, "jdbc:sqlite:" + dir.resolve("ledger.db")))))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("GRPC_TLS_CERT_FILE");
+        assertThat(dir).isEmptyDirectory();
     }
 }

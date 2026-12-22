@@ -2,6 +2,7 @@ package ai.pipestream.integration.entity;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 import ai.pipestream.integration.catalog.Catalog;
 import ai.pipestream.integration.v1.Action;
@@ -117,6 +118,7 @@ class EntityGrpcServiceTest {
                     .addKinds(EntityKind.newBuilder().setKind("space").setPayloadType("google.protobuf.Timestamp")
                             .addActions(ActionSupport.newBuilder().setAction(Action.ACTION_DISCOVER)))
                     .addKinds(EntityKind.newBuilder().setKind("page").setPayloadType("google.protobuf.Timestamp")
+                            .setScoped(true)
                             .addActions(ActionSupport.newBuilder().setAction(Action.ACTION_FETCH)
                                     .setOptionsType("google.protobuf.Duration"))))
                     .build());
@@ -373,13 +375,14 @@ class EntityGrpcServiceTest {
         assertThat(connectorCalls).isEmpty();
         assertThat(fromHook.listActions(ListActionsRequest.newBuilder()
                 .setKind(KindRef.newBuilder().setConnectorId("fake").setKind("page")).build()).getActionsCount())
-                .isEqualTo(2);
+                .isEqualTo(5);
     }
 
     @Test
     void listActionsNamesTheServedActionsOfAKindWithTheirHooks() {
         hook("audit", Action.ACTION_FETCH, 0, HookFailurePolicy.HOOK_FAILURE_POLICY_FAIL_ACTION, "page");
         hook("spaces-only", Action.ACTION_FETCH, 0, HookFailurePolicy.HOOK_FAILURE_POLICY_FAIL_ACTION, "space");
+        hook("keep", Action.ACTION_RECONCILE, 0, HookFailurePolicy.HOOK_FAILURE_POLICY_FAIL_ACTION, "page");
 
         List<ActionDescriptor> actions = stub.listActions(ListActionsRequest.newBuilder()
                 .setRef(ref("page", "P1")).build()).getActionsList();
@@ -391,11 +394,31 @@ class EntityGrpcServiceTest {
                 ActionDescriptor.newBuilder().setAction(Action.ACTION_FETCH)
                         .setScope(ActionScope.ACTION_SCOPE_ENTITY)
                         .setRpc("ai.pipestream.integration.v1.EntityService.FetchEntity")
-                        .setOptionsType("google.protobuf.Duration").setHookable(true).addHookIds("audit").build());
+                        .setOptionsType("google.protobuf.Duration").setHookable(true).addHookIds("audit").build(),
+                ActionDescriptor.newBuilder().setAction(Action.ACTION_RECONCILE)
+                        .setScope(ActionScope.ACTION_SCOPE_CONNECTION)
+                        .setRpc("ai.pipestream.integration.v1.EntityService.ReconcileEntityScope")
+                        .setCore(true).setHookable(true).addHookIds("keep").build(),
+                ActionDescriptor.newBuilder().setAction(Action.ACTION_MAP)
+                        .setScope(ActionScope.ACTION_SCOPE_ENTITY)
+                        .setRpc("ai.pipestream.integration.v1.EntityService.MapEntity")
+                        .setCore(true).setHookable(true).build(),
+                ActionDescriptor.newBuilder().setAction(Action.ACTION_PROJECT)
+                        .setScope(ActionScope.ACTION_SCOPE_ENTITY)
+                        .setRpc("ai.pipestream.integration.v1.EntityService.ProjectEntity")
+                        .setCore(true).setHookable(true).build());
         assertThat(stub.listActions(ListActionsRequest.newBuilder().setKind(KindRef.newBuilder()
                 .setConnectorId("fake").setKind("space")).build()).getActionsList())
-                .extracting(ActionDescriptor::getAction)
-                .containsExactly(Action.ACTION_PROBE, Action.ACTION_DISCOVER);
+                .extracting(ActionDescriptor::getAction, ActionDescriptor::getRpc)
+                .containsExactly(tuple(Action.ACTION_PROBE,
+                                "ai.pipestream.integration.v1.EntityService.ProbeConnection"),
+                        tuple(Action.ACTION_DISCOVER,
+                                "ai.pipestream.integration.v1.EntityService.DiscoverEntities"),
+                        tuple(Action.ACTION_RECONCILE,
+                                "ai.pipestream.integration.v1.EntityService.ReconcileEntities"),
+                        tuple(Action.ACTION_MAP, "ai.pipestream.integration.v1.EntityService.MapEntity"),
+                        tuple(Action.ACTION_PROJECT,
+                                "ai.pipestream.integration.v1.EntityService.ProjectEntity"));
         assertThatThrownBy(() -> stub.listActions(ListActionsRequest.newBuilder().setKind(KindRef.newBuilder()
                 .setConnectorId("fake").setKind("blog")).build()))
                 .isInstanceOfSatisfying(StatusRuntimeException.class, e ->

@@ -14,12 +14,16 @@ import ai.pipestream.integration.v1.CustomAction;
 import ai.pipestream.integration.v1.DiscoverEntitiesRequest;
 import ai.pipestream.integration.v1.DiscoverEntitiesResponse;
 import ai.pipestream.integration.v1.DiscoverRequest;
+import ai.pipestream.integration.v1.Entity;
 import ai.pipestream.integration.v1.EntityKind;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.EntityServiceGrpc;
 import ai.pipestream.integration.v1.FetchEntityRequest;
 import ai.pipestream.integration.v1.FetchEntityResponse;
+import ai.pipestream.integration.v1.FetchFrame;
 import ai.pipestream.integration.v1.FetchRequest;
+import ai.pipestream.integration.v1.GetLineageRequest;
+import ai.pipestream.integration.v1.GetLineageResponse;
 import ai.pipestream.integration.v1.GetRunRequest;
 import ai.pipestream.integration.v1.GetRunResponse;
 import ai.pipestream.integration.v1.HookRegistration;
@@ -35,10 +39,20 @@ import ai.pipestream.integration.v1.ListHooksRequest;
 import ai.pipestream.integration.v1.ListHooksResponse;
 import ai.pipestream.integration.v1.ListRunsRequest;
 import ai.pipestream.integration.v1.ListRunsResponse;
+import ai.pipestream.integration.v1.MapEntityRequest;
+import ai.pipestream.integration.v1.MapEntityResponse;
 import ai.pipestream.integration.v1.ProbeConnectionRequest;
 import ai.pipestream.integration.v1.ProbeConnectionResponse;
+import ai.pipestream.integration.v1.ProjectEntityRequest;
+import ai.pipestream.integration.v1.ProjectEntityResponse;
 import ai.pipestream.integration.v1.ProbeRequest;
 import ai.pipestream.integration.v1.ProbeResponse;
+import ai.pipestream.integration.v1.ReadContentRequest;
+import ai.pipestream.integration.v1.ReadContentResponse;
+import ai.pipestream.integration.v1.ReconcileEntitiesRequest;
+import ai.pipestream.integration.v1.ReconcileEntitiesResponse;
+import ai.pipestream.integration.v1.ReconcileEntityScopeRequest;
+import ai.pipestream.integration.v1.ReconcileEntityScopeResponse;
 import ai.pipestream.integration.v1.StartExtractRequest;
 import ai.pipestream.integration.v1.StartExtractResponse;
 import ai.pipestream.integration.v1.StartWatchRequest;
@@ -49,7 +63,6 @@ import ai.pipestream.integration.v1.WriteEntityRequest;
 import ai.pipestream.integration.v1.WriteEntityResponse;
 import io.grpc.Channel;
 import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
 import io.grpc.MethodDescriptor;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
@@ -68,24 +81,33 @@ import java.util.function.Function;
  * their receipts on the ledger, and the changes a custom action answers are
  * recorded there. Extract and watch runs record their passes on the ledger
  * and log every frame in a {@link RunStore}. POST hooks run on every
- * recorded connector change of a run or a custom action. {@code ListActions} lists the
- * actions whose rpc this service serves: probe, discover, extract, fetch,
- * write, watch and custom actions. The other rpcs answer UNIMPLEMENTED.
- * Once started, the recorded rows are delivered to the sinks bound in the
- * catalog.
+ * recorded connector change of a run or a custom action. What a pass listed
+ * in full can be reconciled after it, and the lineage of a recorded revision
+ * is read from the ledger. The entities a discover or a fetch passes on are
+ * not recorded and carry no Content.reference. {@code MapEntity} and
+ * {@code ProjectEntity} apply a transform of the catalog to one recorded
+ * revision and record what it derives, or answer it unrecorded as a dry run.
+ * {@code ListActions} lists the actions of a kind: probe, discover, extract,
+ * fetch, reconcile, map, project, write, watch and custom actions.
+ * {@code ReadContent} streams the content bytes of a recorded revision, named
+ * by the revision or by the claim check in its Content.reference; it runs no
+ * hook, and a hook may call it. Once started, the recorded rows are delivered
+ * to the sinks bound in the catalog.
  */
 public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImplBase implements AutoCloseable {
 
     /** Deadline of a hook that names no timeout of its own. */
     public static final Duration DEFAULT_HOOK_TIMEOUT = Duration.ofSeconds(30);
 
-    /** The connector actions this service runs, with the rpc that runs each. */
+    /** The actions one rpc runs for every kind, with that rpc. */
     private static final Map<Action, MethodDescriptor<?, ?>> SERVED = Map.of(
             Action.ACTION_PROBE, EntityServiceGrpc.getProbeConnectionMethod(),
             Action.ACTION_DISCOVER, EntityServiceGrpc.getDiscoverEntitiesMethod(),
             Action.ACTION_EXTRACT, EntityServiceGrpc.getStartExtractMethod(),
             Action.ACTION_WATCH, EntityServiceGrpc.getStartWatchMethod(),
             Action.ACTION_FETCH, EntityServiceGrpc.getFetchEntityMethod(),
+            Action.ACTION_MAP, EntityServiceGrpc.getMapEntityMethod(),
+            Action.ACTION_PROJECT, EntityServiceGrpc.getProjectEntityMethod(),
             Action.ACTION_WRITE, EntityServiceGrpc.getWriteEntityMethod(),
             Action.ACTION_CUSTOM, EntityServiceGrpc.getInvokeEntityActionMethod());
 
@@ -100,20 +122,11 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     private final WriteEntities writes;
     private final RunLog runLog;
     private final Runs runs;
+    private final Reconciles reconciles;
+    private final LineageWalk lineage;
     private final SinkDeliveries deliveries;
-
-    /**
-     * Creates the service on plaintext channels and {@link #DEFAULT_HOOK_TIMEOUT}.
-     *
-     * @param catalog the catalog the connections, connectors and hooks come from
-     * @param ledger a channel serving {@code LedgerService} and {@code LedgerWriteService}
-     * @param runs where the runs and their logs are kept; closed by the caller
-     * @param payloads where the envelopes of the rows written are kept; closed by the caller
-     */
-    public EntityGrpcService(Catalog catalog, Channel ledger, RunStore runs, PayloadStore payloads) {
-        this(catalog, ledger, runs, payloads,
-                target -> ManagedChannelBuilder.forTarget(target).usePlaintext().build(), DEFAULT_HOOK_TIMEOUT);
-    }
+    private final ContentReads contentReads;
+    private final Transforms transforms;
 
     /**
      * Creates the service.
@@ -122,7 +135,7 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
      * @param ledger a channel serving {@code LedgerService} and {@code LedgerWriteService}
      * @param runs where the runs and their logs are kept; closed by the caller
      * @param payloads where the envelopes of the rows written are kept; closed by the caller
-     * @param endpoints gives a channel for a connector's or a hook's gRPC target
+     * @param endpoints gives a channel for a connector's, a hook's or a sink's gRPC target
      * @param hookTimeout the deadline of a hook that names no timeout of its own
      */
     public EntityGrpcService(Catalog catalog, Channel ledger, RunStore runs, PayloadStore payloads,
@@ -137,10 +150,19 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
                 connectors::channel, hookTimeout);
         this.customActions = new CustomActions(connectors, hooks, postHooks, recorder);
         this.writes = new WriteEntities(connectors, hooks, recorder, LedgerServiceGrpc.newBlockingStub(ledger));
+        this.contentReads = new ContentReads(connectors, recorder, payloads,
+                LedgerServiceGrpc.newBlockingStub(ledger));
         this.runLog = new RunLog(runs);
         AccessRefresh accessRefresh = new AccessRefresh(catalog, LedgerWriteServiceGrpc.newBlockingStub(ledger));
         this.runs = new Runs(connectors, hooks, postHooks, recorder, LedgerWriteServiceGrpc.newBlockingStub(ledger),
                 LedgerServiceGrpc.newBlockingStub(ledger), LedgerServiceGrpc.newStub(ledger), runLog, accessRefresh);
+        this.reconciles = new Reconciles(connectors, hooks, runs,
+                new MarkerReconciler(LedgerWriteServiceGrpc.newBlockingStub(ledger), recorder));
+        this.lineage = new LineageWalk(LedgerServiceGrpc.newBlockingStub(ledger));
+        this.transforms = new Transforms(catalog, hooks, recorder,
+                new TransformInputs(connectors, recorder, payloads, LedgerServiceGrpc.newBlockingStub(ledger),
+                        lineage),
+                new Supersedes(LedgerServiceGrpc.newBlockingStub(ledger), recorder));
         this.deliveries = new SinkDeliveries(catalog, connectors, recorder, postHooks, payloads,
                 LedgerServiceGrpc.newBlockingStub(ledger), LedgerServiceGrpc.newStub(ledger),
                 LedgerWriteServiceGrpc.newBlockingStub(ledger), accessRefresh, SinkDeliveries.DEFAULT_POLL);
@@ -203,7 +225,18 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         actions.add(ActionDescriptor.newBuilder().setAction(Action.ACTION_PROBE)
                 .setScope(ActionScope.ACTION_SCOPE_CONNECTION).setRpc(rpc(Action.ACTION_PROBE)).build());
         for (Action action : List.of(Action.ACTION_DISCOVER, Action.ACTION_EXTRACT, Action.ACTION_FETCH,
-                Action.ACTION_WRITE, Action.ACTION_WATCH)) {
+                Action.ACTION_RECONCILE, Action.ACTION_MAP, Action.ACTION_PROJECT, Action.ACTION_WRITE,
+                Action.ACTION_WATCH)) {
+            if (action == Action.ACTION_RECONCILE) {
+                actions.add(reconcile(kind, subject));
+                continue;
+            }
+            if (action == Action.ACTION_MAP || action == Action.ACTION_PROJECT) {
+                actions.add(ActionDescriptor.newBuilder().setAction(action)
+                        .setScope(ActionScope.ACTION_SCOPE_ENTITY).setRpc(rpc(action)).setCore(true)
+                        .setHookable(true).addAllHookIds(hookIds(subject, action, "")).build());
+                continue;
+            }
             Optional<ActionSupport> support = kind.getActionsList().stream()
                     .filter(declared -> declared.getAction() == action).findFirst();
             if (support.isPresent()) {
@@ -231,8 +264,21 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         return actions;
     }
 
+    /** RECONCILE, which the core runs on every kind: by scope for a scoped kind, over the connection for any other. */
+    private ActionDescriptor reconcile(EntityKind kind, KindRef subject) {
+        return ActionDescriptor.newBuilder().setAction(Action.ACTION_RECONCILE)
+                .setScope(ActionScope.ACTION_SCOPE_CONNECTION)
+                .setRpc(rpc(kind.getScoped() ? EntityServiceGrpc.getReconcileEntityScopeMethod()
+                        : EntityServiceGrpc.getReconcileEntitiesMethod()))
+                .setCore(true).setHookable(true).addAllHookIds(hookIds(subject, Action.ACTION_RECONCILE, ""))
+                .build();
+    }
+
     private static String rpc(Action action) {
-        MethodDescriptor<?, ?> method = SERVED.get(action);
+        return rpc(SERVED.get(action));
+    }
+
+    private static String rpc(MethodDescriptor<?, ?> method) {
         return method.getServiceName() + "." + method.getBareMethodName();
     }
 
@@ -324,7 +370,7 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
                 discover.setOptions(request.getOptions());
             }
             connection.connector().discover(discover.build()).forEachRemaining(found -> observer.onNext(
-                    DiscoverEntitiesResponse.newBuilder().setEntity(found.getEntity()).build()));
+                    DiscoverEntitiesResponse.newBuilder().setEntity(withoutReference(found.getEntity())).build()));
             observer.onCompleted();
         } catch (RuntimeException e) {
             EntityErrors.fail(observer, e);
@@ -350,8 +396,27 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
             if (request.hasOptions()) {
                 fetch.setOptions(request.getOptions());
             }
-            connection.connector().fetch(fetch.build()).forEachRemaining(frame -> observer.onNext(
-                    FetchEntityResponse.newBuilder().setFrame(frame.getFrame()).build()));
+            connection.connector().fetch(fetch.build()).forEachRemaining(response -> {
+                FetchFrame frame = response.getFrame();
+                observer.onNext(FetchEntityResponse.newBuilder().setFrame(frame.hasEntity()
+                        ? frame.toBuilder().setEntity(withoutReference(frame.getEntity())).build() : frame).build());
+            });
+            observer.onCompleted();
+        } catch (RuntimeException e) {
+            EntityErrors.fail(observer, e);
+        }
+    }
+
+    /** A connector's entity as it is passed on when it is not recorded: without the reference of its content. */
+    private static Entity withoutReference(Entity entity) {
+        return entity.getContent().hasReference() ? entity.toBuilder()
+                .setContent(entity.getContent().toBuilder().clearReference()).build() : entity;
+    }
+
+    @Override
+    public void readContent(ReadContentRequest request, StreamObserver<ReadContentResponse> observer) {
+        try {
+            contentReads.read(request, observer);
             observer.onCompleted();
         } catch (RuntimeException e) {
             EntityErrors.fail(observer, e);
@@ -414,6 +479,62 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         try {
             HookChain.refuseReentry("CancelRun");
             observer.onNext(CancelRunResponse.newBuilder().setRun(runs.cancel(request.getRunId())).build());
+            observer.onCompleted();
+        } catch (RuntimeException e) {
+            EntityErrors.fail(observer, e);
+        }
+    }
+
+    @Override
+    public void reconcileEntities(ReconcileEntitiesRequest request,
+            StreamObserver<ReconcileEntitiesResponse> observer) {
+        try {
+            HookChain.refuseReentry("ReconcileEntities");
+            observer.onNext(reconciles.entities(request));
+            observer.onCompleted();
+        } catch (RuntimeException e) {
+            EntityErrors.fail(observer, e);
+        }
+    }
+
+    @Override
+    public void reconcileEntityScope(ReconcileEntityScopeRequest request,
+            StreamObserver<ReconcileEntityScopeResponse> observer) {
+        try {
+            HookChain.refuseReentry("ReconcileEntityScope");
+            observer.onNext(reconciles.scope(request));
+            observer.onCompleted();
+        } catch (RuntimeException e) {
+            EntityErrors.fail(observer, e);
+        }
+    }
+
+    @Override
+    public void getLineage(GetLineageRequest request, StreamObserver<GetLineageResponse> observer) {
+        try {
+            observer.onNext(lineage.walk(request));
+            observer.onCompleted();
+        } catch (RuntimeException e) {
+            EntityErrors.fail(observer, e);
+        }
+    }
+
+    @Override
+    public void mapEntity(MapEntityRequest request, StreamObserver<MapEntityResponse> observer) {
+        try {
+            HookChain.refuseReentry("MapEntity");
+            transforms.map(request, observer);
+            observer.onCompleted();
+        } catch (RuntimeException e) {
+            EntityErrors.fail(observer, e);
+        }
+    }
+
+    @Override
+    public void projectEntity(ProjectEntityRequest request, StreamObserver<ProjectEntityResponse> observer) {
+        try {
+            HookChain.refuseReentry("ProjectEntity");
+            transforms.project(request, observer);
             observer.onCompleted();
         } catch (RuntimeException e) {
             EntityErrors.fail(observer, e);

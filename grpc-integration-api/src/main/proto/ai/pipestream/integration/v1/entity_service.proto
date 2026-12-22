@@ -27,21 +27,30 @@ option java_package = "ai.pipestream.integration.v1";
 // reports hook outcomes on the same stream.
 //
 // Extract is a run resource (StartExtract / GetRun / WatchRun / CancelRun)
-// because crawls outlive a single call. The checkpoint is stored only after
-// the pass ended, every POST hook invocation on its changes has ended and
-// every FAIL_ACTION one succeeded. A change feed is the
-// same resource started with StartWatch: it runs pass after pass until
-// CancelRun, and the checkpoint is merged after each pass under the same
-// rule. One connection has at most one RUNNING run per scope: a start
-// whose scope overlaps a RUNNING run's is FAILED_PRECONDITION / RUN_ACTIVE.
+// because crawls outlive a single call. A change feed is the same resource
+// started with StartWatch: it runs pass after pass until CancelRun. One
+// connection has at most one RUNNING run per scope: a start whose scope
+// overlaps a RUNNING run's is FAILED_PRECONDITION / RUN_ACTIVE.
 //
-// A watch run and failures: when a FAIL_ACTION POST hook fails, the run
-// goes FAILED and keeps the checkpoint of its last recorded pass, so a
-// StartWatch with resume reads the failed pass again. When the connector
-// stream ends with UNAVAILABLE or RESOURCE_EXHAUSTED, the run stays
-// RUNNING: the core opens WatchChanges again from the stored checkpoint,
-// after RetryInfo's delay or a backoff. Any other stream failure fails the
-// run.
+// A cursor is merged into the checkpoint only after every change before it
+// on the stream was recorded, every POST hook invocation on those changes
+// has ended and every FAIL_ACTION one succeeded: the cursor a scope marker
+// carries (ScopeCompleted.cursor) at the marker, the others
+// (PassCompleted.cursors) once the pass has ended. So a run that fails or
+// is cancelled keeps the cursors of the scopes it finished, and a start
+// with resume goes on from them; the other scopes are read from their older
+// cursor, or in full when they have none.
+//
+// A run opens its connector stream again when the core stopped under it. So
+// does a watch run whose stream ended with UNAVAILABLE or
+// RESOURCE_EXHAUSTED: it stays RUNNING, and the core opens WatchChanges
+// again after RetryInfo's delay or a backoff. The new stream starts each
+// scope the run finished from its stored cursor and the others where the
+// run started them (`since`, the checkpoint with `resume`, or in full); on
+// a watch run that has recorded a pass it starts from the stored
+// checkpoint. Any other stream failure fails the run, and so do a
+// FAIL_ACTION POST hook that failed and a frame larger than the core
+// accepts.
 //
 // Reconcile covers only what a sweep listed in full. For every
 // ScopeCompleted of a pass that is reconciled, the core reconciles the
@@ -62,20 +71,25 @@ option java_package = "ai.pipestream.integration.v1";
 // a row any run saw since is left alone. A change between two passes is
 // recorded after the next pass's position, so that pass never deletes it.
 //
-// POST hooks run on each change as it is recorded. Order once a pass has
-// ended and every POST hook invocation on its changes has ended:
-// reconcile, then the checkpoint merge, then (watch runs) PassRecorded. A
-// core that stops in between reads the pass again from the checkpoint
-// stored before; what was recorded and not yet delivered is delivered
-// from the ledger (sink.proto).
+// POST hooks run on each change as it is recorded, and end before the next
+// frame is handled. At a marker with a cursor the core reconciles the
+// marker, when it is one of those above, and then merges the cursor. Once
+// the pass has ended it reconciles the markers it has not reconciled yet,
+// then merges the other cursors, then (watch runs) sends PassRecorded. A
+// reconcile that fails ends the pass, and no cursor is merged after it. A
+// marker that PassCompleted.full decides about (enumerated_kinds, on a
+// watch run with full_pass_interval, without `reconcile` and `reswept`)
+// waits for the end of the pass with its cursor. A core that stops in
+// between reads the pass again from the cursors stored before; what was
+// recorded and not yet delivered is delivered from the ledger (sink.proto).
 //
 // A scope deleted under a watch run: an open WatchChanges stream holds its
 // cursors itself and would go on reading the container from a cursor that
 // no longer covers it. So when the row of a scope a RUNNING watch run
 // covers is deleted, by that run or by anything else, or a checkpoint
 // merge reports skipped_scopes, the core ends the connector stream and
-// opens it again from the stored checkpoint, with a pass at start. The
-// pass that was cut short merges no cursors.
+// opens it again as above, with a pass at start. The pass that was cut
+// short merges no further cursors.
 //
 // Errors use the reason table in connector.proto plus:
 //   HOOK_VETOED        FAILED_PRECONDITION  metadata: hook_id
@@ -173,11 +187,12 @@ enum RunState {
   // EXTRACT only: the pass, its hooks and Reconcile finished; checkpoint
   // stored. A watch run never completes.
   RUN_STATE_COMPLETED = 2;
-  // The run failed; see error. The checkpoint of the failed pass is not
-  // stored; a watch run keeps the checkpoint of its last recorded pass.
+  // The run failed; see error. The checkpoint keeps the cursors merged
+  // before that: those of the scopes the failed pass had finished
+  // (ScopeCompleted.cursor), and of a watch run's recorded passes.
   RUN_STATE_FAILED = 3;
-  // Cancelled by CancelRun. The pass in progress stores no checkpoint; a
-  // watch run keeps the checkpoint of its last recorded pass.
+  // Cancelled by CancelRun. The checkpoint keeps the cursors merged before
+  // that, as for a run that failed.
   RUN_STATE_CANCELLED = 4;
 }
 
@@ -199,11 +214,16 @@ message Run {
   map<string, int64> entity_counts = 7;
   // Entity errors so far.
   int32 errors = 8;
-  // Cursor set the connector returned; empty until pass_completed.
+  // Cursors the run merged into the checkpoint, the last one per scope: a
+  // scope's at its marker, the others at the end of the pass. Of a watch
+  // run, those of its last recorded pass and of the pass in progress. A
+  // cursor the merge left out (PutCheckpointResponse.skipped_scopes) is
+  // not listed.
   repeated ScopeCursor cursors = 9;
-  // EXTRACT runs only: true once the checkpoint was stored.
+  // EXTRACT runs only: true once the pass ended and its last cursors were
+  // merged. False on a run that ended before, whatever `cursors` holds.
   bool checkpoint_stored = 10;
-  // Rows Reconcile deleted, when the run reconciled.
+  // Rows Reconcile deleted so far, when the run reconciles.
   int32 reconciled = 11;
   // Why the run failed; unset otherwise.
   google.rpc.Status error = 12;
@@ -236,13 +256,14 @@ message PassRecorded {
   // begin_position, and is recorded on the rows the pass's reconcile
   // deletes.
   string pass_run_id = 2;
-  // The cursors the pass ended with, now merged into the checkpoint.
+  // The cursors the pass merged into the checkpoint, the last one per
+  // scope: those of its markers and of its pass_completed.
   repeated ScopeCursor cursors = 3;
   // Changes recorded per kind in this pass.
   map<string, int64> entity_counts = 4;
   // Entity errors in this pass.
   int32 errors = 5;
-  // Rows reconciled after this pass.
+  // Rows the pass's reconciles deleted, at its markers and at its end.
   int32 reconciled = 6;
   // BeginPassResponse.position the pass began at.
   int64 begin_position = 7;
@@ -254,9 +275,9 @@ message PassRecorded {
 message ExtractCompleted {
   // The run.
   string run_id = 1;
-  // Final cursor set.
+  // Cursors the run merged into the checkpoint (Run.cursors).
   repeated ScopeCursor cursors = 2;
-  // True when the checkpoint was stored from these cursors.
+  // EXTRACT: Run.checkpoint_stored. WATCH: true when a pass was recorded.
   bool checkpoint_stored = 3;
   // Changes recorded per kind.
   map<string, int64> entity_counts = 4;
@@ -278,7 +299,8 @@ service EntityService {
   // Probe a saved or inline connection; a saved one has its status recorded.
   rpc ProbeConnection(ProbeConnectionRequest) returns (ProbeConnectionResponse);
 
-  // Discover containers through a saved connection.
+  // Discover containers through a saved connection. They are not recorded,
+  // so Entity.content carries no reference.
   rpc DiscoverEntities(DiscoverEntitiesRequest) returns (stream DiscoverEntitiesResponse);
 
   // Start an Extract run. Returns at once with the run id.
@@ -300,18 +322,24 @@ service EntityService {
   // called while the run is in progress or after it finished.
   rpc WatchRun(WatchRunRequest) returns (stream WatchRunResponse);
 
-  // Cancel a running run. The pass in progress stores no checkpoint.
+  // Cancel a running run. The checkpoint keeps the cursors merged so far,
+  // those of the scopes the pass in progress has finished included.
   rpc CancelRun(CancelRunRequest) returns (CancelRunResponse);
 
-  // Fetch one entity, bytes on request, streamed.
+  // Fetch one entity, bytes on request, streamed. It is not recorded, so
+  // Entity.content carries no reference: the bytes are the chunks that
+  // follow with include_content.
   rpc FetchEntity(FetchEntityRequest) returns (stream FetchEntityResponse);
 
-  // Read content bytes by claim check or revision, streamed. This is how
-  // hooks and sinks get bytes without credentials. Byte source: the core's
-  // stored copy when it holds one; otherwise it lazily calls the connector's
-  // Fetch through the saved connection (current revision always; a past
-  // revision only when the kind has supports_revision_fetch, else
-  // CONTENT_UNAVAILABLE) and may store the bytes under a claim check.
+  // Read the content bytes of a recorded revision, named by itself or by
+  // the claim check in its Content.reference, streamed. This is how hooks
+  // and sinks get bytes without credentials. Content recorded inline comes
+  // from the core's payload store. For any other content the core calls the
+  // connector's Fetch through the saved connection and streams what it
+  // answers, storing nothing: the current revision always, a past revision
+  // only when the kind has supports_revision_fetch. CONTENT_UNAVAILABLE
+  // when the source no longer serves the revision's bytes. A derived entity
+  // that carries the claim check of its source is read as that source.
   rpc ReadContent(ReadContentRequest) returns (stream ReadContentResponse);
 
   // Mark the depth-0 rows of a connection that have no scope, of kinds a
@@ -416,6 +444,8 @@ message StartExtractRequest {
   // Kinds to emit; empty = every kind.
   repeated string kinds = 3;
   // When true, start from the stored checkpoint; when false, a full pass.
+  // The connector is sent every stored cursor of the connection and uses
+  // those of what `scope` has it read.
   bool resume = 4;
   // When true, large bodies may be left out of payloads.
   bool metadata_only = 5;
@@ -429,8 +459,8 @@ message StartExtractRequest {
   // What to do with an expired cursor; unset = FAIL.
   ExpiredCursorPolicy on_expired_cursor = 9;
   // Cursors to start from, in place of the stored checkpoint ("everything
-  // since this point"); overrides `resume`. The stored checkpoint is still
-  // merged when the run completes.
+  // since this point"); overrides `resume`. The run's own cursors are still
+  // merged into the stored checkpoint.
   repeated ScopeCursor since = 10;
 }
 
@@ -519,8 +549,9 @@ message ListRunsResponse {
 // Every run frame is appended to a durable per-run event log before it is
 // sent, so a watch after a core restart is the same as a replay: the stream
 // resumes from after_sequence and, for a run still in progress, continues
-// live. A run interrupted by a restart resumes from its stored checkpoint
-// and appends to the same log. Log retention is implementation config.
+// live. A run interrupted by a restart opens its connector stream again
+// (see the top of this file) and appends to the same log. Log retention is
+// implementation config.
 message WatchRunRequest {
   // The run.
   string run_id = 1;
@@ -593,11 +624,13 @@ message FetchEntityResponse {
   }
 }
 
-// Request to read stored content.
+// Request to read the content of a recorded revision.
 message ReadContentRequest {
   // What to read.
   oneof source {
-    // A claim check from Content.reference.
+    // A claim check from the Content.reference of a recorded entity. It is
+    // read as the revision it names, by the same rules. INVALID_ARGUMENT
+    // when it is not a claim check of the core.
     string reference = 1;
     // The content of a recorded revision.
     EntityRevision revision = 2;

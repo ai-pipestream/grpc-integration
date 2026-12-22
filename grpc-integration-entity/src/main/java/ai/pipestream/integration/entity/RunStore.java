@@ -1,16 +1,29 @@
 package ai.pipestream.integration.entity;
 
 import ai.pipestream.integration.v1.Run;
+import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.WatchRunResponse;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Optional;
 
 /**
- * Where runs and their event logs are kept: in memory, or in SQLite so that a
- * run and its log outlive the process.
+ * Where runs, their event logs and what each pass listed in full are kept: in
+ * memory, or in SQLite so that they outlive the process.
  */
 public interface RunStore extends AutoCloseable {
+
+    /**
+     * What is kept of one pass, so its scopes can be reconciled later.
+     *
+     * @param passRunId the id the pass's rows are recorded under: the run id
+     *     of an Extract run, PassRecorded.pass_run_id of a watch run's pass
+     * @param connectionId the connection the pass read
+     * @param beginPosition BeginPassResponse.position of the pass
+     * @param markers the scope markers the pass sent so far, in order
+     */
+    record Pass(String passRunId, String connectionId, long beginPosition, List<ScopeCompleted> markers) {
+    }
 
     /**
      * Opens a store.
@@ -63,6 +76,32 @@ public interface RunStore extends AutoCloseable {
      * @return the frames in sequence order
      */
     List<WatchRunResponse> after(String runId, long afterSequence, int limit);
+
+    /**
+     * Keeps where a pass began, with no markers, in place of what was kept
+     * under its id.
+     *
+     * @param passRunId the pass
+     * @param connectionId the connection it reads
+     * @param beginPosition BeginPassResponse.position
+     */
+    void beginPass(String passRunId, String connectionId, long beginPosition);
+
+    /**
+     * Adds a scope marker to a pass.
+     *
+     * @param passRunId the pass, begun before
+     * @param marker the marker
+     */
+    void addMarker(String passRunId, ScopeCompleted marker);
+
+    /**
+     * Reads what is kept of a pass.
+     *
+     * @param passRunId the pass
+     * @return the pass, or empty when none began under that id
+     */
+    Optional<Pass> pass(String passRunId);
 
     @Override
     void close();

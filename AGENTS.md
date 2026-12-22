@@ -58,20 +58,26 @@ Project) is signed off as revision 5 and its protos are in this repo's
 `grpc-integration-api` module. `grpc-integration-ledger` implements its two
 ledger services over a ledger kept in memory or in SQLite, and
 `grpc-integration-catalog` implements its `CatalogService` with secrets
-sealed at rest. `grpc-integration-entity` serves the part of
-`EntityService` built so far (`ListActions`, `ProbeConnection`,
-`DiscoverEntities`, `FetchEntity`, `WriteEntity`, `InvokeEntityAction`,
+sealed at rest. `grpc-integration-entity` serves its
+`EntityService` (`ListActions`, `ProbeConnection`,
+`DiscoverEntities`, `FetchEntity`, `ReadContent` (content bytes of a
+recorded revision, asked for by revision or by the claim check the core
+puts in `Content.reference` in place of the connector's locator, streamed
+from the connector's Fetch; the core stores no fetched bytes),
+`WriteEntity`, `InvokeEntityAction`,
 and Extract and watch runs through `StartExtract`, `StartWatch`, `GetRun`,
 `ListRuns`, `WatchRun` and `CancelRun`, with PRE hooks and POST hooks,
 whose outputs the next revision no longer emits are deleted;
+`ReconcileEntities` and `ReconcileEntityScope` after what a run listed in
+full, and `GetLineage`; `MapEntity` and `ProjectEntity`, which apply a
+stored transform to one recorded revision through protomolt's CEL mapper
+and projection and record the derived entities with their lineage;
 write receipts are stored on the ledger,
 and the changes a custom action answers or a run reads are recorded
 there, and delivered to the sinks bound in the catalog). `grpc-integration-host` is the core process that serves all of
-them on one port (the catalog stores no transform until a
-`TransformCompiler` exists). Both connectors serve `ConnectorService`; the
-rest of `EntityService` (Map and Project) is
-still to build, tracked in
-grpc-confluence issues #11 to #21. Connector payloads travel in it as
+them on one port, except `LedgerWriteService`, which only the process
+itself reaches; its catalog compiles every transform it stores with
+`CelTransformCompiler`. Both connectors serve `ConnectorService`. Connector payloads travel in it as
 `google.protobuf.Any` of types registered through the schema registry; the
 no-`Any` rule below is for the vendor contracts.
 
@@ -193,12 +199,37 @@ if it works.
   the vendor system and come from configuration (for example
   `CONFLUENCE_MAX_ATTACHMENT_BYTES`, where 0 means unknown). The only cap
   agreed so far is Redis's 512 MB maximum.
+- The gRPC message size is one setting per process, `GRPC_MAX_MESSAGE_BYTES`
+  (unset = the largest message gRPC carries). Every server and channel is
+  built through `ai.pipestream.server.GrpcTransport`; one built any other
+  way has gRPC's 4 MiB default, no TLS and no check of its callers, and is a
+  finding.
+
+**Transport security**
+- Connection secrets travel between the processes, so TLS and authenticated
+  callers are the default everywhere, and `GRPC_SECURITY=plaintext` is an
+  explicit choice. No code path, factory or image chooses it for the user;
+  tests name it: `GrpcTransport.from(Map.of(GrpcTransport.ENV_SECURITY,
+  "plaintext"))`.
+- Every server a process opens authenticates its callers before a handler
+  runs, the MCP endpoint included; `grpc.health.v1.Health` is the only
+  exception. A vendor callback is authenticated by what the vendor sends
+  (Graph's `clientState`, the Forge shared secret). A listener that is not
+  gRPC takes its certificate from `GrpcTransport.httpsContext()`, and its
+  tokens, when its callers are ours, from `BearerTokens`.
+- `LedgerWriteService` is on no port and has no MCP tool.
+- Tokens and keys are in no log line, `toString`, exception message or
+  committed file. Tests make their certificates with `TestAuthority`
+  (`grpc-server-support` test fixtures).
+- The settings are listed in the README's Transport security section.
 
 **Errors and data integrity**
 - No silent failure. A refused or failed vendor call, ledger write or
   output write must surface as a gRPC status or a typed in-band result, not
   only a log line. A pass must not hand out a resume cursor past data it
-  failed to record. Fixes are made for real: no skipped tests, no loosened
+  failed to record, and a scope marker's cursor (`ScopeCompleted.cursor`)
+  not past anything sent after the marker. The core stores no cursor before
+  the data is recorded and the scope reconciled. Fixes are made for real: no skipped tests, no loosened
   assertions.
 - ACL reads are all or nothing per owner. A partial read is marked
   `ACL_COMPLETENESS_UNAVAILABLE` and consumers deny by default.
@@ -247,7 +278,11 @@ real tenants, and some change tenant permissions.
 resolves from the catalog, records each change on the ledger and delivers
 the recorded rows to the sinks bound in the catalog (filesystem, S3,
 Kafka, OKF bundle with sibling WARC). After a scope is listed in full the
-core reconciles it, so rows not seen become `DELETED`.
+core reconciles it, so rows not seen become `DELETED`. A connector sends a
+scope's resume cursor on its marker (`ScopeCompleted.cursor`) as soon as the
+scope is done: the core reconciles the scope and stores the cursor there, and
+a run that fails, is cancelled or is interrupted goes on from it. Cursors
+sent only in `PassCompleted` are stored at the end of the pass.
 
 **Change streams (PoC, open PRs grpc-confluence #29 and grpc-microsoft #4).**
 - Confluence: a Forge app with no UI stores product events in Forge KVS

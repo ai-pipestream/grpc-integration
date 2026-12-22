@@ -12,7 +12,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
-/** OKF rules for the fake connector the sink tests deliver: pages map, other kinds stay out. */
+/**
+ * OKF rules for the fake connector the sink tests deliver. A page's path comes from its id, a space's from its
+ * key, a doc's from its title and a raw entity's is its id as it stands; other kinds stay out.
+ */
 final class OkfTestRules {
 
     /** The fake connector's mapping, in text format. */
@@ -41,7 +44,35 @@ final class OkfTestRules {
               rules { target: "concept.title" selector: "'File ' + entity.ref.native_id" }
               rules { target: "target_uri" selector: "'https://example.invalid/' + entity.ref.native_id" }
               rules { target: "media_type" selector: "'text/plain'" }
-              rules { filter: "size(content) > 0" target: "resource_body" selector: "content" }
+              rules { filter: "content.size_bytes > 0" target: "resource_content" selector: "content" }
+              rules { target: "concept.description" selector: "content.sha256" }
+            }
+            kinds {
+              kind: "space"
+              payload_type: "google.protobuf.Timestamp"
+              rules { target: "path" selector: "'spaces/' + okf.segment(entity.ref.native_id) + '.md'" }
+              rules { target: "kind" selector: "entity.ref.kind" }
+              rules { target: "concept.type" selector: "'space'" }
+              rules { target: "target_uri" selector: "'https://example.invalid/' + entity.ref.native_id" }
+              rules { target: "media_type" selector: "'text/plain'" }
+              rules { target: "resource_body" selector: "bytes('space ' + entity.ref.native_id)" }
+            }
+            kinds {
+              kind: "doc"
+              payload_type: "google.protobuf.Timestamp"
+              rules { target: "path" selector: "'docs-' + entity.title + '/doc.md'" }
+              rules { target: "kind" selector: "entity.ref.kind" }
+              rules { target: "concept.type" selector: "'doc'" }
+              rules { target: "concept.title" selector: "'Doc ' + entity.ref.native_id" }
+              rules { target: "target_uri" selector: "'https://example.invalid/' + entity.ref.native_id" }
+              rules { target: "media_type" selector: "'text/plain'" }
+            }
+            kinds {
+              kind: "raw"
+              payload_type: "google.protobuf.Timestamp"
+              rules { target: "path" selector: "entity.ref.native_id" }
+              rules { target: "concept.type" selector: "'raw'" }
+              rules { target: "target_uri" selector: "'https://example.invalid/raw'" }
             }
             kinds {
               kind: "untyped"

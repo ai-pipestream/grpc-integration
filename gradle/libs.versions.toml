@@ -17,6 +17,7 @@ opennlp = "3.0.1"
 
 [libraries]
 protomolt-mapper-cel = { module = "ai.pipestream:protomolt-mapper-cel", version.ref = "protomolt" }
+protomolt-projection = { module = "ai.pipestream:protomolt-projection", version.ref = "protomolt" }
 grpc-bom = { module = "io.grpc:grpc-bom", version.ref = "grpc" }
 grpc-netty-shaded = { module = "io.grpc:grpc-netty-shaded", version.ref = "grpc" }
 grpc-protobuf = { module = "io.grpc:grpc-protobuf", version.ref = "grpc" }

@@ -3,40 +3,38 @@ package ai.pipestream.output;
 import java.util.Objects;
 
 /**
- * One object to persist: a hierarchy key, bytes, and a media type.
+ * One object to persist: its key, its bytes and their media type.
  *
- * @param key store-relative path using {@code /} (no leading slash)
- * @param content payload
+ * @param key store-relative path ({@link ObjectKeys#require})
+ * @param content the bytes
  * @param mediaType MIME type
  */
-public record OutputObject(String key, byte[] content, String mediaType) {
+public record OutputObject(String key, OutputContent content, String mediaType) {
 
     /**
-     * Copies the payload.
+     * Checks the key.
      *
      * @param key store-relative path
-     * @param content payload
+     * @param content the bytes
      * @param mediaType MIME type
+     * @throws IllegalArgumentException when the key is not a relative path
      */
     public OutputObject {
-        Objects.requireNonNull(key, "key");
+        ObjectKeys.require(key);
         Objects.requireNonNull(content, "content");
         Objects.requireNonNull(mediaType, "mediaType");
-        if (key.isBlank() || key.startsWith("/") || key.contains("..")) {
-            throw new IllegalArgumentException("illegal output key: " + key);
-        }
-        content = content.clone();
     }
 
     /**
-     * Creates an object.
+     * Creates an object of bytes held in memory.
      *
      * @param key store-relative path
-     * @param content payload
+     * @param bytes the bytes, copied
      * @param mediaType MIME type
      * @return the object
+     * @throws IllegalArgumentException when the key is not a relative path
      */
-    public static OutputObject of(String key, byte[] content, String mediaType) {
-        return new OutputObject(key, content, mediaType);
+    public static OutputObject of(String key, byte[] bytes, String mediaType) {
+        return new OutputObject(key, OutputContent.of(bytes), mediaType);
     }
 }

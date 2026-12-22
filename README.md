@@ -30,17 +30,17 @@ Group `ai.pipestream.integration`, version `0.1.0-SNAPSHOT`.
 | Module | Port | What it is |
 |---|---|---|
 | `grpc-integration-api` | | Connector platform proto contract (`ai.pipestream.integration.v1`): entity envelope, connector, hook, sink, ledger, catalog and the per-entity facade. The ledger part is served by `grpc-integration-ledger` and the catalog part by `grpc-integration-catalog`; the rest is contract only. |
-| `grpc-integration-ledger` | | The contract's two ledger services (`LedgerService`, `LedgerWriteService`) as a library that `grpc-integration-host` serves. The ledger is kept in memory or in SQLite (`Ledger.open("jdbc:sqlite:<file>")`); in SQLite it survives a restart. |
-| `grpc-integration-catalog` | | The contract's `CatalogService` as a library that `grpc-integration-host` serves: connector, hook and sink registrations read from `Describe`, sink bindings, transforms, connections and the retained schema fingerprints, kept in memory or in SQLite (`Catalog.builder().jdbc("jdbc:sqlite:<file>")`). Secrets are stored sealed (`AesGcmSeal`, AES-256-GCM under a key the host supplies). `PutTransform` needs a `TransformCompiler`, and none is in this repository yet. |
-| `grpc-integration-entity` | | The contract's `EntityService` as a library: it resolves a saved connection from the catalog (secrets included, for the connector alone), runs the PRE hooks registered around the action and calls the connector. Serves `ListActions`, `ProbeConnection`, `DiscoverEntities`, `FetchEntity`, `WriteEntity`, `InvokeEntityAction` and runs (`StartExtract`, `StartWatch`, `GetRun`, `ListRuns`, `WatchRun`, `CancelRun`); the other rpcs answer UNIMPLEMENTED until they are built. A pass begins on the ledger, records every change, marks the rows of entity errors seen, reconciles the scopes listed in full when asked or reswept (and, on a watch run with `full_pass_interval`, after a full pass), and merges its cursors into the checkpoint. A watch run keeps the connector's `WatchChanges` open, acks every frame once recorded, records each pass under its own id (`<run>-pass-<n>`) and opens the stream again from the checkpoint after UNAVAILABLE or RESOURCE_EXHAUSTED and when a scope it covers is deleted. Runs and their logs are kept in memory or in SQLite (`INTEGRATION_RUN_JDBC_URL`); a run left RUNNING by a stopped process starts again when the next one starts. It records what a connector emits on the ledger: it checks each entity against its kind, sets the fingerprint (and the revision when the source has none), stores write receipts and marks the echo of a write as `self_write`. The current envelope of every row it writes, payload included, is kept in the payload store (`INTEGRATION_PAYLOAD_JDBC_URL`, memory or SQLite), and a new revision or a delete of an access control refreshes the access of the rows it guards (`RefreshAccess`). POST hooks registered on EXTRACT run on every recorded connector change of a run or a custom action (not on self_write or access_only changes, and once per revision and hook version, per content revision when content_keyed); their outputs are recorded with lineage under a guard on the source, the hook's earlier outputs from that entity which the run did not emit again are deleted (found through `ListAssets` `derived_from` and `producer_id`), and the completed run is kept in `Asset.hook_runs`. A failed hook fails the run or the action unless its failure policy is CONTINUE. An action called with a hook's chain token (`x-integration-hook-chain`) is refused with `HOOK_REENTRANT`. Once started, it delivers the recorded rows to the sinks bound in the catalog (`SinkService.Deliver`, one delivery in flight per binding): the rows due for each binding (`UndeliveredFilter`), a derived row only once its sources are no longer due, with the binding's settings and secrets, the last acknowledged accession as `base`, the sources' accessions and, for a binding with `resolve_access`, the guarding access-control entities. Each outcome is recorded (`RecordDelivery`); UNAVAILABLE and RESOURCE_EXHAUSTED pause the binding with backoff, any other status fails the delivery for good. A row whose envelope is not in the payload store is fetched again through the connector and recorded (NOT_FOUND as a delete). The stale access of a connection a `resolve_access` binding delivers is refreshed when a run starts and when the process starts. |
-| `grpc-integration-host` | 9098 | The core process: `CatalogService`, `EntityService`, `LedgerService` and `LedgerWriteService` on one port, with health and reflection. |
-| `grpc-integration-sinks` | 9099 | The platform's own sinks, one per process (`SINK_ID` = `filesystem`, `s3`, `kafka` or `okf`; `SINK_GRPC_PORT`), registered with `CatalogService.RegisterSink`. Each delivery is written as an `ai.pipestream.integration.sinks.v1.SinkRecord` (the change, and the guarding access controls for a `resolve_access` binding). The filesystem and S3 sinks keep the latest record of each entity at `{prefix}/{connector}/{connection}/{kind}/{native_id}.pb` (a delete replaces it with the delete) through the output SPI; the Kafka sink sends one record per delivery keyed by the asset id, through an idempotent producer with `acks=all`. Settings and secrets are typed per binding (`FilesystemSinkSettings`, `S3SinkSettings` and `S3SinkSecrets`, `KafkaSinkSettings` and `KafkaSinkSecrets`). The OKF sink maps each delivered entity to an `ai.pipestream.okf.v1.OkfEntry` with its connector's CEL rules and keeps the latest entry of each entity (in memory, or in SQLite at `SINK_STATE_JDBC_URL`) and writes one OKF v0.2 bundle per connection (`okf/` tree, `bundle.zip`, `bundle.warc.gz`) at `{prefix}/{connector}/{connection}` in a directory or bucket once the connection's deliveries are quiet (`OkfSinkSettings.quiet`, 30 s) or have waited `max_delay` (10 min); the rules are the connectors' rule files in `SINK_PLUGIN_DIR` (required; see OKF rule files below), the bytes of a kind whose rules read content come inline or through the core's `EntityService.ReadContent` at `INTEGRATION_GRPC_TARGET` (default `localhost:9098`; a refused read fails the delivery with the core's status), a delivery the rules cannot map answers `INVALID_ARGUMENT`, a connector with no rule file answers `FAILED_PRECONDITION`, and a deleted entity stays as a deprecated concept. Write failures that may pass answer `UNAVAILABLE`, so the core sends them again; the rest fail the delivery for good. |
-| `grpc-okf` | | Writer for Open Knowledge Format v0.2 bundles and a sibling WARC 1.1 archive, the `ai.pipestream.okf.v1` protos (`OkfEntry`, `OkfMapping`) and the CEL rules engine that maps entities to entries (`OkfRules`, `OkfRuleFiles`). Test fixtures carry a WARC parser. |
-| `grpc-output-spi` | | `OutputStore` (a directory, a bucket), the `OutputObject`s written to it and their keys (`ObjectKeys`). |
-| `grpc-output-filesystem` | | `OutputStore` under a local directory. |
-| `grpc-output-s3` | | `OutputStore` in an S3 bucket under a prefix. |
-| `grpc-mcp` | 8090 | The one combined Streamable HTTP MCP server. Core tools plus every `McpToolProvider` on the classpath. |
-| `grpc-server-support` | | Server-side gRPC pieces every connector process installs: `FlowControlInterceptor` makes each server-streaming send wait until the client is ready, and fails it with `CANCELLED` once the call is cancelled. `WriteStream` runs the frames of one `ConnectorService.Write` call (uploads, dependencies, concurrency) over a connector's `WriteTarget`; `WriteDedupe` keeps idempotency keys in memory. `WatchStream` runs one `ConnectorService.WatchChanges` call (open, acks, sequences, when passes run) over a connector's `WatchSource` (its passes and the upstream events between them). |
+| `grpc-integration-ledger` | | The contract's two ledger services (`LedgerService`, `LedgerWriteService`) as a library that `grpc-integration-host` serves. The ledger is kept in memory or in SQLite (`Ledger.open("jdbc:sqlite:<file>")`); in SQLite it survives a restart. `ListUndelivered` reads a connection's rows by row version from the position up to which the ledger last found none due for the binding, a bounded number per call. |
+| `grpc-integration-catalog` | | The contract's `CatalogService` as a library that `grpc-integration-host` serves: connector, hook and sink registrations read from `Describe`, sink bindings, transforms, connections and the retained schema fingerprints, kept in memory or in SQLite (`Catalog.builder().jdbc("jdbc:sqlite:<file>")`). Secrets are stored sealed (`AesGcmSeal`, AES-256-GCM under a key the host supplies). `PutTransform` compiles a definition with the `TransformCompiler` the catalog is built with before it stores it; the host supplies `CelTransformCompiler` of `grpc-integration-entity`. |
+| `grpc-integration-entity` | | The contract's `EntityService` as a library: it resolves a saved connection from the catalog (secrets included, for the connector alone), runs the PRE hooks registered around the action and calls the connector. Serves `ListActions`, `ProbeConnection`, `DiscoverEntities`, `FetchEntity`, `ReadContent`, `WriteEntity`, `InvokeEntityAction`, runs (`StartExtract`, `StartWatch`, `GetRun`, `ListRuns`, `WatchRun`, `CancelRun`), `ReconcileEntities`, `ReconcileEntityScope`, `GetLineage`, `MapEntity` and `ProjectEntity`. A pass begins on the ledger, records every change, marks the rows of entity errors seen, reconciles the scopes listed in full when asked or reswept (and, on a watch run with `full_pass_interval`, after a full pass), and merges its cursors into the checkpoint. A scope whose marker carries a cursor (`ScopeCompleted.cursor`) is reconciled and its cursor merged at the marker, so a pass that fails or is cancelled later keeps the scopes it finished; the rest follows at the end of the pass. Where each pass began and its scope markers are kept with the run, so `ReconcileEntities` and `ReconcileEntityScope` can reconcile what a run (or one pass of a watch run) listed in full later, after the PRE hooks on RECONCILE. `GetLineage` walks the `derived_from` edges of recorded revisions up- or downstream, at most 100 hops deep. A watch run keeps the connector's `WatchChanges` open, acks every frame once recorded, records each pass under its own id (`<run>-pass-<n>`) and opens the stream again from the stored cursors after UNAVAILABLE or RESOURCE_EXHAUSTED and when a scope it covers is deleted; a frame larger than the core accepts fails the run. Runs and their logs are kept in memory or in SQLite (`INTEGRATION_RUN_JDBC_URL`); a run left RUNNING by a stopped process starts again when the next one starts, from the stored cursor of each scope it had finished. It records what a connector emits on the ledger: it checks each entity against its kind, sets the fingerprint (and the revision when the source has none), stores write receipts and marks the echo of a write as `self_write`. The current envelope of every row it writes, payload included, is kept in the payload store (`INTEGRATION_PAYLOAD_JDBC_URL`, memory or SQLite), and a new revision or a delete of an access control refreshes the access of the rows it guards (`RefreshAccess`). POST hooks registered on EXTRACT run on every recorded connector change of a run or a custom action (not on self_write or access_only changes, and once per revision and hook version, per content revision when content_keyed); their outputs are recorded with lineage under a guard on the source, the hook's earlier outputs from that entity which the run did not emit again are deleted (found through `ListAssets` `derived_from` and `producer_id`), and the completed run is kept in `Asset.hook_runs`. A failed hook fails the run or the action unless its failure policy is CONTINUE. An action called with a hook's chain token (`x-integration-hook-chain`) is refused with `HOOK_REENTRANT`. `ReadContent` streams the content bytes of a recorded revision as a header and chunks, with `offset` and `length`: bytes recorded inline come from the payload store, any other content from the connector's `Fetch`, one frame at a time at the reader's pace. A revision that is no longer the row's current one is read only for a kind with `supports_revision_fetch`; when the connector's envelope is neither the revision asked for nor the same content (`content_revision_id` or SHA-256), the read answers `CONTENT_UNAVAILABLE`, and bytes that do not match the count or digest the connector declared answer DATA_LOSS. A read by claim check (`reference`) is the read of the revision the claim check names. The core puts one in `Content.reference` of every entity it records with content by reference, in place of the locator the connector sent, which is neither stored nor passed on; it stores no fetched bytes, and a reference that is no claim check answers INVALID_ARGUMENT. Entities passed on without being recorded (`DiscoverEntities`, `FetchEntity`) carry no reference, and a hook's output may only copy the one of its subject. `ReadContent` runs no hook, and a hook may call it. `MapEntity` and `ProjectEntity` apply a transform of the catalog to one recorded revision, after the PRE hooks on MAP or PROJECT: a mapping is compiled with protomolt's CEL mapper (`fan_out`, `id`, filters and selectors are CEL over `source`, `target`, `envelope` and `item`; text rules are the mapper's grammar) and gives one output per `fan_out` element, a projection runs protomolt's `MessageProjection` over the projection options of the output type and gives one output under the source's native id. The types come from the definition's own descriptor set and the registered ones, never from generated classes. The input envelope comes from the payload store, or from the connector's `Fetch` when the store does not hold the revision in full (`CONTENT_UNAVAILABLE` for a past revision of a kind without `supports_revision_fetch`, and for a derived input). Each output is a derived entity under the transform's id and the input's connection, with its lineage (`derived_from` the input revision, `producer_version` the transform's fingerprint), the access of the input and a revision computed from the lineage, so mapping a revision again is a replay. With `record` the outputs are recorded under a guard on the input row and the transform's earlier outputs of that entity which it did not emit again are deleted; without it nothing is stored, and an inline definition or envelope is accepted. Every output is built before any is recorded: an input the transform fails on answers FAILED_PRECONDITION and records nothing. A definition that does not compile is INVALID_ARGUMENT, at `PutTransform` and inline. Once started, it delivers the recorded rows to the sinks bound in the catalog (`SinkService.Deliver`), each binding on a worker of its own with one delivery in flight: the rows due for the binding (`LedgerService.ListUndelivered`) oldest row version first, a derived row only once its sources are no longer due, with the binding's settings and secrets, the last acknowledged accession as `base`, the sources' accessions and, for a binding with `resolve_access`, the guarding access-control entities. Each outcome is recorded (`RecordDelivery`); UNAVAILABLE and RESOURCE_EXHAUSTED pause the binding with backoff, and so do a sink or connector that does not accept the core's call token and an answer that does not come within the binding's `delivery_timeout` (10 minutes when unset), whose stream is cancelled; any other status, and a delivery larger than the sink accepts, fails the delivery for good. A row whose envelope is not in the payload store is fetched again through the connector and recorded (NOT_FOUND as a delete). The stale access of a connection a `resolve_access` binding delivers is refreshed when a run starts and when the process starts. |
+| `grpc-integration-host` | 9098 | The core process: `CatalogService`, `EntityService` and `LedgerService` on one port, with health and reflection. `LedgerWriteService` is served inside the process and on no port. |
+| `grpc-integration-sinks` | 9099 | The platform's own sinks, one per process (`SINK_ID` = `filesystem`, `s3`, `kafka` or `okf`; `SINK_GRPC_PORT`; the [transport settings](#transport-security)), registered with `CatalogService.RegisterSink`. Each delivery is written as an `ai.pipestream.integration.sinks.v1.SinkRecord` (the change, and the guarding access controls for a `resolve_access` binding). The filesystem and S3 sinks keep the latest record of each entity at `{prefix}/{connector}/{connection}/{kind}/{native_id}.pb` (a delete replaces it with the delete) through the output SPI; the Kafka sink sends one record per delivery keyed by the asset id, through an idempotent producer with `acks=all`. Settings and secrets are typed per binding (`FilesystemSinkSettings`, `S3SinkSettings` and `S3SinkSecrets`, `KafkaSinkSettings` and `KafkaSinkSecrets`). The OKF sink maps each delivered entity to an `ai.pipestream.okf.v1.OkfEntry` with its connector's CEL rules and keeps the latest entry of each entity in SQLite and brings one OKF v0.2 bundle per connection up to date in a directory or bucket (see [OKF and WARC](#okf-and-warc)). Write failures that may pass answer `UNAVAILABLE`, so the core sends them again; the rest fail the delivery for good. |
+| `grpc-okf` | | Writer for Open Knowledge Format v0.2 bundles and a sibling WARC 1.1 archive, the `ai.pipestream.okf.v1` protos (`OkfEntry`, `OkfMapping`) and the CEL rules engine that maps entities to entries (`OkfRules`, `OkfRuleFiles`). Test fixtures write a bundle to memory and parse its WARC. |
+| `grpc-output-spi` | | `OutputStore` (a directory, a bucket), the `OutputObject`s streamed to it and their keys (`ObjectKeys`). An object is there whole or not at all. |
+| `grpc-output-filesystem` | | `OutputStore` under a local directory: each file is written under `.partial/`, synced and renamed into place. |
+| `grpc-output-s3` | | `OutputStore` in an S3 bucket under a prefix. An object larger than one part (16 MiB unless configured) is a multipart upload that holds one part in memory and is aborted when it fails. |
+| `grpc-mcp` | 8090 | The one combined Streamable HTTP MCP server, over HTTPS with bearer tokens. Core tools plus every `McpToolProvider` on the classpath. |
+| `grpc-server-support` | | The gRPC pieces every process shares. `GrpcTransport` builds every server and channel (see [Transport security](#transport-security) and [Message size](#message-size)); the test fixtures have a `TestAuthority` that issues certificates for a test. A connector process installs the rest: `EntitySizeGuard` sends a change too large for the caller as an entity error, `FlowControlInterceptor` makes each server-streaming send wait until the client is ready, and fails it with `CANCELLED` once the call is cancelled. `WriteStream` runs the frames of one `ConnectorService.Write` call (uploads, dependencies, concurrency) over a connector's `WriteTarget`; `WriteDedupe` keeps idempotency keys in memory. `WatchStream` runs one `ConnectorService.WatchChanges` call (open, acks, sequences, when passes run and from which cursors) over a connector's `WatchSource` (its passes and the upstream events between them). |
 
 ## Extension points
 
@@ -72,18 +72,23 @@ files go in the OKF sink's `SINK_PLUGIN_DIR`, two per connector:
   well-known types, resolve to the core's own descriptors.
 
 Rules see `entity` (the `integration.v1.Entity`), `payload` (the payload as
-its declared type), `content` (the entity's content bytes, for a kind whose
-mapping sets `reads_content`; empty otherwise), `actor` (the mapping's
-actor), `now` (when the delivery was kept) and `entry` (the entry built so
-far), the `cel.bind` macro, the
-CEL strings extension (`trim()`, `join()`, `replace()`, ...), the CEL lists
-extension (`flatten()`, `distinct()`, ...), and
-the functions `okf.segment(string)` (a safe path segment),
+its declared type), `content` (an `OkfContent`: the `size_bytes` and
+`sha256` of the entity's content, for a kind whose mapping sets
+`reads_content`; unset otherwise), `actor` (the mapping's actor), `now`
+(when the delivery was kept) and `entry` (the entry built so far), the
+`cel.bind` macro, the CEL strings extension (`trim()`, `join()`,
+`replace()`, ...), the CEL lists extension (`flatten()`, `distinct()`, ...),
+and the functions `okf.segment(string)` (a safe path segment),
 `okf.sha256Hex(bytes)`, `okf.titleCase(string)` (`list_item` becomes
 `List Item`), `okf.enumName(message, field)`, `okf.iso(timestamp)` and
 `okf.double(double)`. `ai.pipestream.okf.OkfRuleFiles` loads and compiles
 the files, so a connector build can check its rules the same way the sink
 does.
+
+The bytes of the resource an entry describes are its `resource_body`, made
+by a rule from the payload, or its content: a rule that sets
+`resource_content` to `content` has the sink store the bytes it read, of
+whatever size, without the rules seeing them.
 
 ## protomolt
 
@@ -145,21 +150,222 @@ FORGEJO_TOKEN=... ./gradlew publishAllPublicationsToRegistryRepository
 
 ## OKF and WARC
 
-The OKF sink writes one bundle per connection: the OKF tree under
-`{prefix}/okf/` with `bundle.zip` and `bundle.warc.gz` beside it. WARC is a
+The OKF sink writes one bundle per connection at
+`{prefix}/{connector}/{connection}`: the OKF tree under `okf/` with
+`bundle.zip` and `bundle.warc.gz` beside it. WARC is a
 per-URI archive (ISO 28500): one `resource` record per live `web_url` whose
 bytes were captured, a `conversion` record for the OKF markdown, and an
 HTML collection page whose links are those same URIs. An entry with no
-`resource_body` (for example an attachment whose binary was not
+resource (for example an attachment whose binary was not
 downloaded) has its markdown and its link and no `resource` record: a
 resource body is never made up for bytes that were not read. The zip is
 **not** stored inside the WARC.
 
+```
+SINK_ID=okf
+SINK_PLUGIN_DIR=/plugins                            # required: the connectors' OKF rule files
+SINK_STATE_JDBC_URL=jdbc:sqlite:/data/okf.db        # required: a database file, for one process
+SINK_SECRET_KEY=<32 random bytes, base64>           # required: seals the bindings' secrets in it
+SINK_OKF_WRITERS=4                                  # bundles written at once; default 4
+SINK_GRPC_PORT=9099                                 # default 9099
+INTEGRATION_GRPC_TARGET=localhost:9098              # the core, for rules that read content
+GRPC_TLS_CERT_FILE=tls/sinks.pem                    # required, with the key (see Transport security)
+GRPC_TLS_KEY_FILE=tls/sinks.key
+GRPC_TLS_TRUST_FILE=tls/ca.pem                      # signs the core's certificate
+GRPC_AUTH_TOKENS=<the core's token>                 # required: who may deliver
+GRPC_CALL_TOKEN=<the sinks' token>                  # sent to the core when content is read
+./gradlew :grpc-integration-sinks:run
+```
+
+The process does not start when a required variable is missing, the database
+is not a file, the key does not open what is in it, or a number is not a
+whole number.
+
+**What an ack means.** A delivery is acknowledged once its entry, the bytes
+of its resource and the binding's settings and sealed secrets are on disk in
+the database. A database that cannot take them answers `UNAVAILABLE`, and the
+core sends the delivery again. What is kept and not yet written when the
+process stops or crashes is written when it starts, without another delivery.
+
+**What is refused.** `INVALID_ARGUMENT` is recorded by the core and not sent
+again; nothing of the delivery is kept, and the entry kept before stays:
+
+- An entity the rules cannot map, or whose entry breaks an OKF rule.
+- A path no concept file can have: with a `..` or empty segment, without
+  `.md`, or named `index.md` or `log.md`, which OKF reserves in every
+  directory. A path is never changed to one that would do, because it is the
+  concept's id; give such an entity another path in the rule file.
+- A path another entity of the bundle has. An entity frees its path when it
+  moves. A deleted entity stays as a deprecated concept until another entity
+  takes its path.
+
+A connector with no rule file answers `FAILED_PRECONDITION`. A kind whose
+rules read content gets it inline or through the core's
+`EntityService.ReadContent`, by the claim check of the delivered entity; a
+refused read fails the delivery with the core's status. When the core does not accept the sink's call token, the
+delivery answers `UNAVAILABLE`, and the core sends it again.
+
+**When and what is written.** A bundle is written once its connection's
+deliveries have been quiet for `OkfSinkSettings.quiet` (30 s), or have kept
+coming for `max_delay` (10 min). In the tree only the concept files that
+changed are written, then the indexes, skills, collection page and log, and
+`index.md` last; files that belong to no entity any more are removed after
+that. The zip and the WARC follow, each written whole and replaced at once.
+Everything is written again when the binding's store changes, with the next
+delivery of each connection; what is at the old place stays there. A bundle
+that fails to write is tried again after `first_retry` (10 s), then after
+twice the wait each time, up to `max_retry` (15 min), or at once with a
+delivery that brings other settings or secrets. Nothing is read or written
+for it meanwhile, and other connections are not held up.
+
+**Memory and disk.** Bundles and files are streamed, and zip64 is used where
+the zip needs it, so memory does not grow with a connection or a file. A
+delivery holds its gRPC message and up to 1 MiB of content; a bundle being
+written holds one entry and, in S3, one part
+(`S3SinkSettings.part_size_bytes`, 16 MiB, which allows objects of up to
+156 GiB). The database holds the bytes of every resource. While a zip is
+written, the temporary directory takes about 100 bytes and the path of each
+file in it.
+
+## Transport security
+
+The core sends connectors and sinks the secrets of their connections, so
+every gRPC server and channel uses TLS and every server authenticates its
+callers. `ai.pipestream.server.GrpcTransport` builds them all and reads these
+settings once, at start:
+
+| Variable | Default | What it sets |
+|---|---|---|
+| `GRPC_SECURITY` | `tls` | `tls` or `plaintext`. |
+| `GRPC_TLS_CERT_FILE`, `GRPC_TLS_KEY_FILE` | unset | The process's certificate chain (its own certificate first) and private key (unencrypted PKCS#8), as PEM files. A server needs both under TLS. When they are set, the process's channels present them too. |
+| `GRPC_TLS_TRUST_FILE` | the JVM's trust, for channels | The PEM certificates of the authorities that sign the servers the process calls and, with client certificates, its callers. |
+| `GRPC_TLS_CLIENT_AUTH` | `none` | `require`: a server accepts only callers with a certificate one of those authorities signed. Needs the trust file. |
+| `GRPC_AUTH_TOKENS` | unset | The bearer tokens a server accepts, comma-separated. |
+| `GRPC_CALL_TOKEN` | unset | The bearer token the process's channels send on every call, as `authorization: Bearer <token>`. |
+| `MCP_HTTP_HOST` | `127.0.0.1` | The address the MCP endpoint binds. The MCP image sets `0.0.0.0`. |
+| `MCP_AUTH_TOKENS` | unset | The bearer tokens the MCP endpoint accepts, comma-separated. Required under TLS. |
+
+Under TLS a server does not start without a certificate, nor without
+`GRPC_AUTH_TOKENS` or `GRPC_TLS_CLIENT_AUTH=require`; with both, a caller
+needs a certificate and a token. A process does not start with a value outside
+the table, or with a file it cannot read or use, and says which variable is at
+fault. Tokens are visible ASCII without commas; no token or key is logged.
+
+A call without an accepted token ends with `UNAUTHENTICATED` and the reason
+`CALLER_UNAUTHENTICATED`, before its handler runs. Only
+`grpc.health.v1.Health` is served without one. Server reflection needs a
+token, and so does a client that finds the health service through reflection,
+such as `grpcurl`. With `GRPC_TLS_CLIENT_AUTH=require` a health probe needs a
+client certificate as well.
+
+### Running the processes together
+
+Each process has a certificate that names the host it is called by, signed by
+an authority of the deployment, and each caller has a token of its own:
+
+```
+mkdir -p tls
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 365 \
+  -subj "/CN=pipestream CA" -addext keyUsage=critical,keyCertSign -keyout tls/ca.key -out tls/ca.pem
+for process in core connector sinks mcp; do
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 365 \
+    -CA tls/ca.pem -CAkey tls/ca.key -subj "/CN=$process" -addext basicConstraints=critical,CA:FALSE \
+    -addext "subjectAltName=DNS:$process,DNS:localhost" -keyout "tls/$process.key" -out "tls/$process.pem"
+done
+openssl rand -hex 32     # one token for each caller: the core, the sinks, the MCP server, an operator
+```
+
+A server accepts the tokens of the processes that call it. All of them have
+`GRPC_TLS_TRUST_FILE=tls/ca.pem`, and `GRPC_TLS_CERT_FILE` and
+`GRPC_TLS_KEY_FILE` set to their own files:
+
+| Process | `GRPC_AUTH_TOKENS` (its callers) | `GRPC_CALL_TOKEN` |
+|---|---|---|
+| core | MCP server, sinks, operator | core |
+| connector or hook | core; the MCP server, for a connector's tools | its own, if it calls the core |
+| sinks | core | sinks (for OKF rules that read content) |
+| MCP server | none: it serves no gRPC | MCP server |
+
+The MCP server also has `MCP_AUTH_TOKENS`, the tokens of its HTTP clients.
+Then the core reaches the others once they are registered:
+
+```
+grpcurl -cacert tls/ca.pem -H "authorization: Bearer $OPERATOR_TOKEN" \
+  -d '{"endpoint": "connector:9095"}' core:9098 ai.pipestream.integration.v1.CatalogService/RegisterConnector
+grpcurl -cacert tls/ca.pem -H "authorization: Bearer $OPERATOR_TOKEN" \
+  -d '{"endpoint": "sinks:9099"}' core:9098 ai.pipestream.integration.v1.CatalogService/RegisterSink
+```
+
+A process sends its one call token to every server it calls, and the core
+calls whatever endpoint is registered. The trust file decides which servers
+those can be, so set it to an authority of the deployment: without it, any
+server with a publicly signed certificate is trusted with the token. The same
+holds for `GRPC_TLS_CLIENT_AUTH=require`: every certificate the authority
+signs is let in. Certificates used with it must be valid for both
+server and client authentication, or name no extended key usage.
+
+### Changing a token or a certificate
+
+Settings and files are read at start, so each step is a restart:
+
+1. Add the new token to `GRPC_AUTH_TOKENS` of every server the caller calls,
+   next to the old one.
+2. Set the caller's `GRPC_CALL_TOKEN` to the new token.
+3. Remove the old token from the servers.
+
+`MCP_AUTH_TOKENS` works the same way for the clients of the MCP endpoint. A
+certificate is replaced by restarting its process; to change the authority,
+put both in the trust files first.
+
+While a server does not accept the core's token, runs on that connector fail
+with its `UNAUTHENTICATED`, and deliveries to that sink stay due: the binding
+is paused with a warning in the log and goes on once the token is accepted. A
+certificate that is not accepted looks like a server that is down
+(`UNAVAILABLE`): an Extract run fails, and watch runs and deliveries are tried
+again until the certificate is accepted.
+
+### Plaintext
+
+`GRPC_SECURITY=plaintext` turns TLS off for the servers and channels of the
+process and for its MCP endpoint, and lets them start without tokens; tokens
+that are set are still asked for and sent. It is for tests, for a run on one
+machine, and for a network that encrypts and authenticates by itself, such as
+a service mesh. Anything else that reads the network reads the secrets. Both
+ends of a connection need the same choice. Tests choose it by name:
+
+```java
+GrpcTransport.from(Map.of(GrpcTransport.ENV_SECURITY, "plaintext"))
+```
+
+## Message size
+
+The core, the sinks and the MCP server build every gRPC server and channel
+through `ai.pipestream.server.GrpcTransport`, and a connector is meant to do
+the same. It also sets how large a message may be:
+
+```
+GRPC_MAX_MESSAGE_BYTES=67108864     # unset: 2147483647, the largest message gRPC carries
+```
+
+It is the largest message the process accepts: an entity envelope, a change,
+a delivery or a frame of content. A process does not start with a value that
+is not a whole number from 1 to 2147483647. Set it from the memory each
+process has: a message is held whole while it is read.
+
+Every channel sends its limit in the request header
+`pipestream-max-message-bytes`. A connector that installs `EntitySizeGuard`
+on its `ConnectorService` sends an entity over the smaller of that limit and
+its own as an entity error with reason `ENTITY_TOO_LARGE`, so the pass goes on
+and the run's log names the entity, its size and the limit. A frame that
+arrives too large all the same fails the run. A delivery over the sink's limit
+fails for that row and binding, and the binding goes on with the next row.
+
 ## Core process
 
 `grpc-integration-host` serves the catalog, the entity facade and the
-ledger of `ai.pipestream.integration.v1` on one port. The catalog reaches the
-ledger through `LedgerWriteService` inside the process.
+ledger of `ai.pipestream.integration.v1` on one port. The catalog and the
+entity facade write to the ledger through `LedgerWriteService` inside the
+process; it is on no port.
 
 ```
 INTEGRATION_GRPC_PORT=9098                                  # default 9098
@@ -168,13 +374,22 @@ INTEGRATION_CATALOG_JDBC_URL=jdbc:sqlite:/data/catalog.db   # unset: in memory
 INTEGRATION_RUN_JDBC_URL=jdbc:sqlite:/data/runs.db          # unset: in memory
 INTEGRATION_PAYLOAD_JDBC_URL=jdbc:sqlite:/data/payloads.db  # unset: in memory
 INTEGRATION_SECRET_KEY=<32 random bytes, base64>            # required
+GRPC_TLS_CERT_FILE=tls/core.pem                             # required, with the key (see Transport security)
+GRPC_TLS_KEY_FILE=tls/core.key
+GRPC_TLS_TRUST_FILE=tls/ca.pem                              # signs the connectors', hooks' and sinks' certificates
+GRPC_AUTH_TOKENS=<token>,<token>                            # required: who may call
+GRPC_CALL_TOKEN=<the core's token>                          # sent to connectors, hooks and sinks
+GRPC_MAX_MESSAGE_BYTES=67108864                             # unset: no limit (see Message size)
 ./gradlew :grpc-integration-host:run
 ```
+
+On one machine, `GRPC_SECURITY=plaintext` takes the place of the certificate
+and the tokens.
 
 The catalog seals the secrets of connections and sink bindings with
 `INTEGRATION_SECRET_KEY` (AES-256-GCM); it never returns them. The process
 does not start without the key, or with a port that is not a whole number
-from 0 to 65535.
+from 0 to 65535, or with a transport setting it cannot use.
 
 ## MCP (Streamable HTTP)
 
@@ -201,7 +416,7 @@ reading up to `maxFrames` (default 200) for up to `waitSeconds` (default
 description and its details. `app_status` reports the targets.
 
 Source tools come from `McpToolProvider` jars on the classpath. The
-server dials one plaintext channel per provider, to the provider's target
+server dials one channel per provider, to the provider's target
 variable (`CONFLUENCE_GRPC_TARGET`, `MICROSOFT_GRPC_TARGET`, ...), and
 `app_status` reports each as `<name>Target`. A deployment that wants
 Confluence and Microsoft tools puts `grpc-mcp` plus `grpc-confluence-mcp`
@@ -209,10 +424,22 @@ and `grpc-microsoft-mcp` (and their runtime dependencies) on one
 classpath.
 
 ```
-MCP_PORT=8090
+MCP_HTTP_HOST=127.0.0.1                 # default 127.0.0.1: this machine alone reaches it
+MCP_PORT=8090                           # default 8090
+MCP_AUTH_TOKENS=<token>,<token>         # required: the clients of the endpoint
 INTEGRATION_GRPC_TARGET=localhost:9098
+GRPC_TLS_CERT_FILE=tls/mcp.pem          # required, with the key: the endpoint is HTTPS with it
+GRPC_TLS_KEY_FILE=tls/mcp.key
+GRPC_TLS_TRUST_FILE=tls/ca.pem          # signs the core's and the connectors' certificates
+GRPC_CALL_TOKEN=<the MCP server's token>
+GRPC_MAX_MESSAGE_BYTES=67108864         # unset: no limit (see Message size)
 ./gradlew :grpc-mcp:run
 ```
+
+A client connects to `https://<host>:8090/mcp` and sends
+`Authorization: Bearer <token>` on every request; without an accepted token it
+gets 401. `GRPC_SECURITY=plaintext` makes the endpoint plain HTTP and lets it
+start without tokens.
 
 ### Connector jars in the image
 
@@ -278,7 +505,54 @@ Java 25 toolchain. `./gradlew build` runs the unit suite and javadoc
 ```
 docker build -t grpc-integration -f Dockerfile.integration .
 docker build -t grpc-mcp -f Dockerfile.mcp .
+docker build -t grpc-integration-sinks -f Dockerfile.sinks .
 ```
+
+The images run as user 65532, so what they write to must be writable by it.
+An OKF sink needs a volume for its database, the rule files, and a volume or
+bucket for the bundles:
+
+```
+docker run -p 9099:9099 -v okf-state:/data -v okf-bundles:/bundles -v ./plugins:/plugins:ro -v ./tls:/tls:ro \
+  -e SINK_ID=okf -e SINK_PLUGIN_DIR=/plugins -e SINK_STATE_JDBC_URL=jdbc:sqlite:/data/okf.db \
+  -e SINK_SECRET_KEY="$OKF_SECRET_KEY" -e INTEGRATION_GRPC_TARGET=core:9098 \
+  -e GRPC_TLS_CERT_FILE=/tls/sinks.pem -e GRPC_TLS_KEY_FILE=/tls/sinks.key -e GRPC_TLS_TRUST_FILE=/tls/ca.pem \
+  -e GRPC_AUTH_TOKENS="$CORE_TOKEN" -e GRPC_CALL_TOKEN="$SINKS_TOKEN" \
+  grpc-integration-sinks
+```
+
+`core` is the host the core's certificate names. The key file must be readable
+by user 65532. `scripts/container-smoke.sh {integration|sinks|mcp} IMAGE`
+starts an image this way, with a certificate and a token of its own, and
+checks that it answers.
+
+A new named volume belongs to root; hand it over once with
+`docker run --rm -v okf-state:/data -v okf-bundles:/bundles busybox chown 65532:65532 /data /bundles`.
+
+### The core, the OKF sink and a connector together
+
+`compose/compose.yml` runs the three as services `core`, `sinks` and
+`connector` on one network, under TLS, each with a certificate for its service
+name and `localhost` from a throwaway authority, and with a token for each
+caller:
+
+```
+compose/new-stack.sh /tmp/stack        # tls/, bundles/ and stack.env: tokens and sealing keys
+CORE_IMAGE=grpc-integration SINKS_IMAGE=grpc-integration-sinks CONNECTOR_IMAGE=<the connector's image> \
+  OKF_RULES_DIR=<the directory of the connectors' OKF rule files> \
+  docker compose --env-file /tmp/stack/stack.env -f compose/compose.yml up -d --wait
+```
+
+The certificates are made when the stack starts and are valid for two days.
+The core answers on `127.0.0.1:9098` (`CORE_PORT` sets another port) to a
+caller that trusts `/tmp/stack/tls/ca.pem` and sends `OPERATOR_TOKEN` of
+`stack.env`; it reaches the others as `connector:<port>` and `sinks:9099` once
+they are registered. A sink binding whose filesystem store has the root
+`/bundles` writes to `/tmp/stack/bundles`. The connector gets its certificate
+at `/tls` and the core's token in `GRPC_AUTH_TOKENS`; what else it needs comes
+from a second `-f` file of its own repository. The core and the sink keep
+their databases in volumes of the stack, which `docker compose down -v`
+removes. The keys and the bundles belong to user 65532.
 
 The MCP image puts `/opt/mcp/lib/*` and `/opt/mcp/ext/*` on the
 classpath. Add connector tool jars to `/opt/mcp/ext` in a derived image

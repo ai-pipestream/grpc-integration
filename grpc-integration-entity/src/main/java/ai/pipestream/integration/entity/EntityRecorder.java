@@ -40,7 +40,8 @@ import java.util.function.Supplier;
  * Records on the ledger the changes a connector emits: it checks each entity
  * against the connector's kinds, sets the fields the core owns (fingerprint,
  * revision_id when the source has none, schema_fingerprint,
- * options_fingerprint), writes or deletes the row, and answers each change as
+ * options_fingerprint, and the claim check in place of the connector's
+ * Content.reference), writes or deletes the row, and answers each change as
  * recorded, with self_write, access_only and row_version set. The envelope
  * of every row written is kept in the payload store, and a write or delete
  * of an access control refreshes the access of the rows it guards.
@@ -156,6 +157,26 @@ final class EntityRecorder {
     }
 
     /**
+     * The revision an emitted envelope is recorded under: the source's own,
+     * or the envelope's fingerprint when the source has none.
+     *
+     * @param registration the connector that emitted it
+     * @param emitted the envelope as the connector sent it
+     * @return the revision
+     * @throws IllegalArgumentException when the payload does not parse under its descriptor
+     */
+    String revision(ConnectorRegistration registration, Entity emitted) {
+        if (!emitted.getRevisionId().isEmpty()) {
+            return emitted.getRevisionId();
+        }
+        if (!emitted.getFingerprint().isEmpty()) {
+            return emitted.getFingerprint();
+        }
+        return Fingerprints.entity(emitted,
+                name -> catalog.messageType(registration.getSchemaFingerprint(), name).orElse(null));
+    }
+
+    /**
      * Records one change.
      *
      * @param source what it is recorded under
@@ -171,7 +192,7 @@ final class EntityRecorder {
         if (change.getOperation() == ChangeOperation.CHANGE_OPERATION_DELETE) {
             List<Recorded> marked = delete(source, change);
             for (Recorded row : marked) {
-                if (role(source, row.change().getEntity().getRef().getKind()) == KindRole.KIND_ROLE_ACCESS_CONTROL
+                if (accessControl(source.registration(), row.change().getEntity().getRef().getKind())
                         && row.change().getRowVersion() > 0) {
                     refreshAccess(row.change().getEntity().getRef());
                 }
@@ -194,10 +215,25 @@ final class EntityRecorder {
         } while (page.getMore() && page.getAssetsCount() > 0);
     }
 
-    private static KindRole role(Source source, String kind) {
-        return source.registration().getConnector().getKindsList().stream()
-                .filter(declared -> declared.getKind().equals(kind)).findFirst()
-                .map(EntityKind::getRole).orElse(KindRole.KIND_ROLE_UNSPECIFIED);
+    /**
+     * Refreshes the access of the rows guarded by the access controls among
+     * the rows a reconcile marked deleted.
+     *
+     * @param registration the connector of the rows
+     * @param deleted the entities whose rows were marked
+     * @throws StatusRuntimeException when the ledger fails
+     */
+    void reconciled(ConnectorRegistration registration, List<EntityRef> deleted) {
+        for (EntityRef entity : deleted) {
+            if (accessControl(registration, entity.getKind())) {
+                refreshAccess(entity);
+            }
+        }
+    }
+
+    private static boolean accessControl(ConnectorRegistration registration, String kind) {
+        return registration.getConnector().getKindsList().stream().anyMatch(declared ->
+                declared.getKind().equals(kind) && declared.getRole() == KindRole.KIND_ROLE_ACCESS_CONTROL);
     }
 
     /**
@@ -363,6 +399,10 @@ final class EntityRecorder {
         }
         if (entity.getRevisionId().isEmpty()) {
             entity.setRevisionId(entity.getFingerprint());
+        }
+        if (entity.getContent().hasReference()) {
+            entity.setContent(entity.getContent().toBuilder()
+                    .setReference(ClaimChecks.mint(entity.getRef(), entity.getRevisionId())));
         }
         return entity.build();
     }

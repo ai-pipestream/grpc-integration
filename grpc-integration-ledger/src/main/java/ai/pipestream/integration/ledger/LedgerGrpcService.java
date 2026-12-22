@@ -10,6 +10,8 @@ import ai.pipestream.integration.v1.ListAssetRevisionsRequest;
 import ai.pipestream.integration.v1.ListAssetRevisionsResponse;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.ListAssetsResponse;
+import ai.pipestream.integration.v1.ListUndeliveredRequest;
+import ai.pipestream.integration.v1.ListUndeliveredResponse;
 import ai.pipestream.integration.v1.WatchRequest;
 import ai.pipestream.integration.v1.WatchResponse;
 import io.grpc.Status;
@@ -83,6 +85,21 @@ public final class LedgerGrpcService extends LedgerServiceGrpc.LedgerServiceImpl
         try {
             Ledger.Page page = ledger.list(request);
             observer.onNext(ListAssetsResponse.newBuilder()
+                    .addAllAssets(page.assets()).setNextPageToken(page.nextPageToken()).build());
+            observer.onCompleted();
+        } catch (Throwable t) {
+            LedgerErrors.fail(observer, t);
+        }
+    }
+
+    @Override
+    public void listUndelivered(ListUndeliveredRequest request,
+            StreamObserver<ListUndeliveredResponse> observer) {
+        try {
+            Ledger.Page page = ledger.undelivered(request.getConnectionId(), request.getBindingId(),
+                    request.getKindsList(), request.getAfterPosition(), request.getResolveAccess(),
+                    request.getPageSize(), request.getPageToken());
+            observer.onNext(ListUndeliveredResponse.newBuilder()
                     .addAllAssets(page.assets()).setNextPageToken(page.nextPageToken()).build());
             observer.onCompleted();
         } catch (Throwable t) {

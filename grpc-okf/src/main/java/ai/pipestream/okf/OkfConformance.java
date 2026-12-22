@@ -1,13 +1,12 @@
 package ai.pipestream.okf;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 
 /**
  * OKF v0.2 conformance (§11): parseable frontmatter with non-empty {@code type}
@@ -22,92 +21,65 @@ public final class OkfConformance {
     }
 
     /**
-     * Checks a bundle.
+     * Checks one file of a bundle.
      *
-     * @param bundle the bundle
-     * @return violations; empty means conformant
+     * @param path bundle-relative path
+     * @param text the file's text
+     * @return violations; empty means conformant, as is every file that is not markdown
      */
-    public static List<String> check(OkfBundle bundle) {
+    public static List<String> check(String path, String text) {
         List<String> violations = new ArrayList<>();
-        boolean sawRootIndex = false;
-        for (Map.Entry<String, byte[]> entry : bundle.files().entrySet()) {
-            String path = entry.getKey();
-            if (!path.endsWith(".md")) {
-                continue;
-            }
-            String filename = path.substring(path.lastIndexOf('/') + 1);
-            String text = new String(entry.getValue(), StandardCharsets.UTF_8);
-            if (OkfPaths.reserved(filename)) {
-                if ("index.md".equals(filename)) {
-                    checkIndex(path, text, path.equals("index.md"), violations);
-                    if (path.equals("index.md")) {
-                        sawRootIndex = true;
-                    }
-                } else {
-                    checkLog(path, text, violations);
-                }
-                continue;
-            }
-            Frontmatter fm = split(text);
-            if (fm == null) {
-                violations.add(path + ": missing YAML frontmatter delimited by ---");
-                continue;
-            }
-            try {
-                JsonNode node = YAML.readTree(fm.yaml());
-                JsonNode type = node.path("type");
-                if (!type.isTextual() || type.asText().isBlank()) {
-                    violations.add(path + ": type is required and must be a non-empty string");
-                }
-            } catch (Exception e) {
-                violations.add(path + ": unparseable YAML frontmatter: " + e.getMessage());
-            }
+        if (!path.endsWith(".md")) {
+            return violations;
         }
-        if (sawRootIndex) {
-            String index = new String(bundle.files().get("index.md"), StandardCharsets.UTF_8);
-            Frontmatter fm = split(index);
-            if (fm != null && !fm.yaml().isBlank()) {
-                try {
-                    JsonNode node = YAML.readTree(fm.yaml());
-                    if (node.has("okf_version") && !OkfVersion.VALUE.equals(node.path("okf_version").asText())) {
-                        violations.add("index.md: okf_version should be \"" + OkfVersion.VALUE + "\"");
-                    }
-                } catch (Exception ignored) {
-                    // already reported in checkIndex
-                }
-            }
+        String filename = path.substring(path.lastIndexOf('/') + 1);
+        if ("index.md".equals(filename)) {
+            checkIndex(path, text, violations);
+        } else if (OkfPaths.reserved(filename)) {
+            checkLog(path, text, violations);
+        } else {
+            checkConcept(path, text, violations);
         }
         return violations;
     }
 
-    /**
-     * Throws if the bundle is not conformant.
-     *
-     * @param bundle the bundle
-     */
-    public static void require(OkfBundle bundle) {
-        List<String> violations = check(bundle);
-        if (!violations.isEmpty()) {
-            throw new IllegalStateException("OKF bundle is not conformant:\n - "
-                    + String.join("\n - ", violations));
+    private static void checkConcept(String path, String text, List<String> violations) {
+        Frontmatter fm = split(text);
+        if (fm == null) {
+            violations.add(path + ": missing YAML frontmatter delimited by ---");
+            return;
+        }
+        try {
+            JsonNode type = YAML.readTree(fm.yaml()).path("type");
+            if (!type.isTextual() || type.asText().isBlank()) {
+                violations.add(path + ": type is required and must be a non-empty string");
+            }
+        } catch (JsonProcessingException e) {
+            violations.add(path + ": unparseable YAML frontmatter: " + e.getMessage());
         }
     }
 
-    private static void checkIndex(String path, String text, boolean root, List<String> violations) {
+    private static void checkIndex(String path, String text, List<String> violations) {
         if (!text.contains("#")) {
             violations.add(path + ": index.md should contain at least one markdown heading (§8)");
         }
-        if (root) {
-            Frontmatter fm = split(text);
-            if (fm != null && !fm.yaml().isBlank()) {
-                try {
-                    YAML.readTree(fm.yaml());
-                } catch (Exception e) {
-                    violations.add(path + ": root index.md frontmatter is not parseable YAML");
-                }
+        if (!path.equals("index.md")) {
+            if (text.startsWith("---")) {
+                violations.add(path + ": nested index.md must not carry frontmatter (§8)");
             }
-        } else if (text.startsWith("---")) {
-            violations.add(path + ": nested index.md must not carry frontmatter (§8)");
+            return;
+        }
+        Frontmatter fm = split(text);
+        if (fm == null || fm.yaml().isBlank()) {
+            return;
+        }
+        try {
+            JsonNode node = YAML.readTree(fm.yaml());
+            if (node.has("okf_version") && !OkfVersion.VALUE.equals(node.path("okf_version").asText())) {
+                violations.add("index.md: okf_version should be \"" + OkfVersion.VALUE + "\"");
+            }
+        } catch (JsonProcessingException e) {
+            violations.add(path + ": root index.md frontmatter is not parseable YAML");
         }
     }
 

@@ -6,6 +6,7 @@ import ai.pipestream.integration.v1.Change;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.ExtractEvent;
 import ai.pipestream.integration.v1.PassCompleted;
+import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.ScopeCursor;
 import ai.pipestream.integration.v1.WatchAck;
 import ai.pipestream.integration.v1.WatchChangesRequest;
@@ -66,6 +67,7 @@ class WatchStreamTest {
         final List<Trigger> triggers = new CopyOnWriteArrayList<>();
         final AtomicBoolean requested = new AtomicBoolean();
         final AtomicInteger closed = new AtomicInteger();
+        volatile List<ScopeCompleted> markers = List.of();
         Events events;
 
         @Override
@@ -74,6 +76,7 @@ class WatchStreamTest {
             since.add(from);
             triggers.add(trigger);
             send.accept(ExtractEvent.newBuilder().setChange(Change.getDefaultInstance()).build());
+            markers.forEach(marker -> send.accept(ExtractEvent.newBuilder().setScopeCompleted(marker).build()));
             return PassCompleted.newBuilder().setFull(from.isEmpty()).addCursors(ScopeCursor.newBuilder()
                     .setScope(SCOPE).setCursor("c" + since.size())).build();
         }
@@ -138,6 +141,28 @@ class WatchStreamTest {
         for (int i = 0; i < sequences.size(); i++) {
             assertThat(sequences.get(i)).isEqualTo(i + 1L);
         }
+    }
+
+    @Test
+    void theNextPassStartsFromTheCursorsOfTheMarkersAndTheLastFrameOfThePassBefore() throws Exception {
+        Frames frames = new Frames();
+        Passes source = new Passes();
+        EntityRef other = SCOPE.toBuilder().setNativeId("T").build();
+        source.markers = List.of(ScopeCompleted.newBuilder().setScope(SCOPE).setCursor("replaced").build(),
+                ScopeCompleted.newBuilder().setScope(other).setCursor("t1").build(),
+                ScopeCompleted.newBuilder().setScope(SCOPE.toBuilder().setNativeId("U")).build(),
+                ScopeCompleted.newBuilder().setCursor("w1").build());
+        WatchStream stream = stream(frames, source);
+
+        stream.onNext(open(polling(20)));
+        await(() -> frames.passes().size() >= 2);
+        stream.onCompleted();
+
+        assertThat(frames.ended.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(source.since.get(1)).containsExactlyInAnyOrder(
+                ScopeCursor.newBuilder().setScope(SCOPE).setCursor("c1").build(),
+                ScopeCursor.newBuilder().setScope(other).setCursor("t1").build(),
+                ScopeCursor.newBuilder().setCursor("w1").build());
     }
 
     @Test

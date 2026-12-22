@@ -1,5 +1,6 @@
 package ai.pipestream.okf.warc;
 
+import ai.pipestream.okf.MeasuredContent;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -17,7 +18,7 @@ import java.util.UUID;
  * @param targetUri WARC-Target-URI, or {@code null} for warcinfo
  * @param refersTo WARC-Refers-To, or {@code null} when unused
  * @param contentType Content-Type of the block
- * @param block record block bytes
+ * @param block record block
  * @param extra additional WARC headers (name → value), insertion order kept
  */
 public record WarcRecord(
@@ -27,7 +28,7 @@ public record WarcRecord(
         String targetUri,
         String refersTo,
         String contentType,
-        byte[] block,
+        MeasuredContent block,
         Map<String, String> extra) {
 
     /**
@@ -44,7 +45,7 @@ public record WarcRecord(
     public static final String TYPE_CONVERSION = "conversion";
 
     /**
-     * Validates required fields and copies the block and extra headers.
+     * Validates required fields and copies the extra headers.
      *
      * @param type WARC-Type
      * @param recordId WARC-Record-ID
@@ -67,7 +68,6 @@ public record WarcRecord(
         if (!TYPE_WARCINFO.equals(type) && (targetUri == null || targetUri.isBlank())) {
             throw new IllegalArgumentException(type + " requires WARC-Target-URI");
         }
-        block = block.clone();
         extra = extra == null ? Map.of() : Map.copyOf(new LinkedHashMap<>(extra));
     }
 

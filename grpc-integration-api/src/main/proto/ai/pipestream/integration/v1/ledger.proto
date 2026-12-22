@@ -39,8 +39,8 @@ option java_package = "ai.pipestream.integration.v1";
 // access and delivering an access change need them.
 //
 // Reads are public (LedgerService). Writes are core-internal
-// (LedgerWriteService): only the core process calls them, on a port that is
-// not exposed to UI or MCP. Reconcile is a write.
+// (LedgerWriteService): the core serves them inside its own process and on
+// no port. Reconcile is a write.
 // ============================================================================
 
 // Where the row is in its lifecycle.
@@ -57,7 +57,8 @@ enum AssetPhase {
 
 // Processing status of a row: a summary over the bindings that have an
 // entry in Asset.deliveries. The ledger does not know which bindings cover
-// a row; what one binding has still to receive is UndeliveredFilter.
+// a row; what one binding has still to receive is LedgerService
+// .ListUndelivered.
 enum AssetStatus {
   // Zero value; not recorded.
   ASSET_STATUS_UNSPECIFIED = 0;
@@ -87,7 +88,7 @@ message SinkDelivery {
   DocumentAccession accession = 3;
   // Asset.row_version of a delivery that failed for good; 0 = none. The
   // row is not sent to the binding again until it is due at a larger
-  // position (UndeliveredFilter).
+  // position (LedgerService.ListUndelivered).
   int64 failed_row_version = 4;
   // Failure detail of that delivery. Never contains secrets.
   string error_message = 5;
@@ -238,8 +239,8 @@ message Asset {
 message Checkpoint {
   // Connection the cursors belong to.
   string connection_id = 1;
-  // Current cursor per scope, each from the last pass over that scope whose
-  // FAIL_ACTION POST hooks succeeded.
+  // Current cursor per scope, each from the last sweep of that scope that
+  // was recorded to its end and whose FAIL_ACTION POST hooks succeeded.
   repeated ScopeCursor cursors = 2;
   // Run that last merged into it.
   string run_id = 3;
@@ -254,6 +255,11 @@ service LedgerService {
 
   // Matching rows, paginated.
   rpc ListAssets(ListAssetsRequest) returns (ListAssetsResponse);
+
+  // The rows of one connection a sink binding has still to receive, in
+  // row_version order, paginated. A page examines a bounded number of the
+  // rows written since the ledger last found none due for the binding.
+  rpc ListUndelivered(ListUndeliveredRequest) returns (ListUndeliveredResponse);
 
   // Revisions recorded for one asset, newest first, paginated.
   rpc ListAssetRevisions(ListAssetRevisionsRequest) returns (ListAssetRevisionsResponse);
@@ -271,7 +277,7 @@ service LedgerService {
   rpc GetCheckpoint(GetCheckpointRequest) returns (GetCheckpointResponse);
 }
 
-// Core-internal writes. Not exposed to UI or MCP.
+// Core-internal writes, served inside the core process and on no port.
 service LedgerWriteService {
   // Take a new position for a pass that is about to begin and return it.
   // The core calls it before it reads the checkpoint the pass starts from
@@ -374,11 +380,12 @@ service LedgerWriteService {
   // Streams every row it marked deleted, cascades included.
   rpc ReconcileScope(ReconcileScopeRequest) returns (stream ReconcileScopeResponse);
 
-  // Merge a pass's cursors into the connection checkpoint by scope. The
-  // cursor of a scope whose row was deleted after the pass began
-  // (deleted_position greater than begin_position) is left out, whether or
-  // not the row lives again: the pass read that container from a cursor
-  // that no longer covers it, so the next pass sweeps it in full.
+  // Merge cursors of a pass into the connection checkpoint by scope: the
+  // one a scope marker carried, or those the pass ended with. The cursor of
+  // a scope whose row was deleted after the pass began (deleted_position
+  // greater than begin_position) is left out, whether or not the row lives
+  // again: the pass read that container from a cursor that no longer covers
+  // it, so the next pass sweeps it in full.
   rpc PutCheckpoint(PutCheckpointRequest) returns (PutCheckpointResponse);
 
   // Record the outcome of one sink delivery in the row's entry for the
@@ -445,28 +452,11 @@ message ListAssetsRequest {
   // Only rows whose Asset.access names this access-control entity; unset =
   // no constraint.
   EntityRef access_control = 10;
-  // Only rows a sink binding has still to receive; unset = no constraint.
-  UndeliveredFilter undelivered = 11;
   // Only rows whose Lineage.derived_from names this entity, at any
   // revision; unset = no constraint.
-  EntityRef derived_from = 12;
+  EntityRef derived_from = 11;
   // Only rows whose Lineage.producer_id is this; empty = no constraint.
-  string producer_id = 13;
-}
-
-// Selects the rows a sink binding has still to receive: those whose
-// row_version (change_position for a binding without resolve_access) is
-// greater than after_position and than both the delivered_row_version and
-// the failed_row_version of the binding's entry. A DELETED row is due
-// only when the binding acknowledged an earlier version of it. The caller
-// sets ListAssetsRequest.kinds and connection_id from the binding.
-message UndeliveredFilter {
-  // The binding.
-  string binding_id = 1;
-  // SinkBinding.start_position.
-  int64 after_position = 2;
-  // SinkBinding.resolve_access.
-  bool resolve_access = 3;
+  string producer_id = 12;
 }
 
 // One page of rows.
@@ -474,6 +464,38 @@ message ListAssetsResponse {
   // The rows, in asset_id order (by Unicode code point).
   repeated Asset assets = 1;
   // Token for the next page; empty when this is the last.
+  string next_page_token = 2;
+}
+
+// Selects the rows of one connection a sink binding has still to receive:
+// those whose row_version (change_position for a binding without
+// resolve_access) is greater than after_position and than both the
+// delivered_row_version and the failed_row_version of the binding's entry
+// (Asset.deliveries). A DELETED row is due only when the binding
+// acknowledged an earlier version of it.
+message ListUndeliveredRequest {
+  // The connection whose rows are read. Required.
+  string connection_id = 1;
+  // SinkBinding.binding_id. Required.
+  string binding_id = 2;
+  // SinkBinding.kinds; empty = every kind.
+  repeated string kinds = 3;
+  // SinkBinding.start_position.
+  int64 after_position = 4;
+  // SinkBinding.resolve_access.
+  bool resolve_access = 5;
+  // Most rows one page examines; 0 = server default.
+  int32 page_size = 6;
+  // Token from the previous page; empty = first page.
+  string page_token = 7;
+}
+
+// One page of the rows a sink binding has still to receive.
+message ListUndeliveredResponse {
+  // The due rows among those the page examined, in row_version order. May
+  // be empty while next_page_token is set.
+  repeated Asset assets = 1;
+  // Token for the next page; empty when no later row was left to examine.
   string next_page_token = 2;
 }
 

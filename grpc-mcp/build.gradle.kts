@@ -9,6 +9,8 @@ dependencies {
     implementation(project(":grpc-integration-api"))
     implementation(libs.grpc.protobuf)
     implementation(libs.protobuf.java.util)
+    // McpHttpSettings takes the process's GrpcTransport.
+    api(project(":grpc-server-support"))
     // McpToolProvider hands out MCP SDK tool specs over a gRPC Channel.
     api(libs.grpc.stub)
     api(libs.mcp.core)
@@ -22,6 +24,8 @@ dependencies {
     testImplementation(libs.junit.jupiter)
     testImplementation(libs.assertj)
     testImplementation(project(":grpc-integration-host"))
+    testImplementation(project(":grpc-integration-ledger"))
+    testImplementation(testFixtures(project(":grpc-server-support")))
     testImplementation(libs.grpc.inprocess)
     testRuntimeOnly(libs.junit.launcher)
 }

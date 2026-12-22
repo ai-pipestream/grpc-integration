@@ -12,7 +12,7 @@ WARC writer and one combined MCP endpoint.
                     ┌─────────────┐
    MCP clients ────►│  grpc-mcp   │  :8090  /mcp  (Netty + VT)
                     └──────┬──────┘   core tools + McpToolProvider jars
-           gRPC plaintext  │
+      gRPC, TLS + token    │
      ┌─────────────────────┼─────────────────────┐
      ▼                     ▼                     ▼
 ┌─────────────┐     ┌─────────────┐     ┌──────────────────┐
@@ -53,9 +53,9 @@ Gradle composite build.
 
 | Process | Port | Threading | Streaming |
 |---|---|---|---|
-| `grpc-integration-host` | 9098 | Netty + virtual-thread executor | `CatalogService`, `EntityService`, `LedgerService`, `LedgerWriteService` |
+| `grpc-integration-host` | 9098 | Netty + virtual-thread executor | `CatalogService`, `EntityService`, `LedgerService` |
 | `grpc-integration-sinks` | 9099 | Netty + virtual-thread executor | `SinkService` (one sink per process, `SINK_ID`) |
-| `grpc-mcp` | 8090 | Netty HTTP + virtual-thread handlers | Streamable HTTP; tools consume gRPC streams and return a bounded JSON summary |
+| `grpc-mcp` | 8090 | Netty HTTP + virtual-thread handlers | Streamable HTTP over TLS; tools consume gRPC streams and return a bounded JSON summary |
 
 There is no JDK built-in MCP API. `grpc-mcp` uses MCP Java SDK 2.2.0
 (spec 2025-11-25) on the same shaded Netty as the gRPC processes.
@@ -67,12 +67,75 @@ COMMENTS (every service, rpc, message, field, oneof, enum, and enum value
 commented). Codegen is `protoc` via the Gradle protobuf plugin, not
 `buf generate`.
 
+Every server and channel is built by `GrpcTransport`
+(`grpc-server-support`), with the process's `GRPC_MAX_MESSAGE_BYTES` as the
+largest message it accepts. A channel sends that limit with every call, and a
+connector reports an entity over it as an entity error (`EntitySizeGuard`).
+
+`GrpcTransport` also gives them the process's TLS certificate and trust, the
+token check of its servers and the token its channels send. The check is an
+interceptor of the server, so it runs before every handler and covers
+reflection; health is the only service called without a token. A server that
+would not authenticate its callers is not built under TLS. The MCP endpoint
+uses the same certificate and checks its own bearer tokens on each request
+before the body is read.
+
+`LedgerWriteService` is served by an in-process gRPC server that the catalog
+and the entity facade of the same process call.
+
 ## Ledger and catalog
 
 The ledger keeps one row per asset, keyed by connector, connection, kind
 and native id, with its revision, access and deliveries. A pass that
 lists a scope in full reconciles it, so rows not seen become `DELETED`;
-reconcile is scoped to the connection and to the scope listed. The
+reconcile is scoped to the connection and to the scope listed, and can
+be asked for later by the run's id. The checkpoint holds one resume cursor
+per scope. A scope marker that carries a cursor ends its scope there and
+then: once every change before it is recorded and its POST hooks have ended,
+the scope is reconciled if the pass reconciles, and then the cursor is
+stored. Cursors of the other scopes are stored at the end of the pass. A
+pass that fails or is cancelled therefore keeps the scopes it finished. The
+rows a sink binding has still to receive are read by row version
+(`ListUndelivered`), a bounded number per call, from the position up to
+which the ledger last found none due for the binding. The core delivers
+each binding on a worker of its own and cancels a delivery its sink does
+not answer within the binding's `delivery_timeout`. The
 catalog holds connectors, hooks, sinks, sink bindings and connections.
 Secrets of connections and bindings are sealed and write-only: the
 catalog never returns them.
+
+## Content
+
+The core stores no referenced content bytes. When it records an entity whose
+`Content` has a `reference`, it replaces the connector's value (often a
+short-lived download locator) with a claim check (`ClaimChecks`): a version
+prefix and the base64url form of the `EntityRevision`. So the row, the kept
+envelope, the run log, the hooks and the sinks all hold the claim check, and
+the locator is in none of them. `ReadContent` reads a claim check as the
+revision it names, through the connector's `Fetch` and the saved connection;
+it grants nothing a read by revision does not. The reference is no part of
+the fingerprint, so a source whose locator differs on every read keeps its
+revision.
+
+An entity the core passes on without recording it (`DiscoverEntities`,
+`FetchEntity`) carries no reference. A derived entity holds its content
+inline or carries the claim check of its source, which is all the core can
+read for it; a hook that sends any other reference fails.
+
+## OKF sink
+
+The OKF sink keeps what it has accepted in its own SQLite database
+(`OkfState`): the latest entry of each entity, the bytes of its resource in
+1 MiB chunks, each binding's settings and sealed secrets, and the version
+each bundle was last written at. A delivery is acknowledged when its
+transaction has committed. Path rules are checked before it and collisions
+in it, so a kept entry can always be written.
+
+A bundle's version grows with every change, and the entry that changed
+carries it. Bringing a bundle up to date reads one snapshot of the database:
+entries newer than the version of the tree are written, the indexes are
+written from the title, path and description columns, removed paths are
+deleted, and the zip and WARC are streamed from all entries. The version is
+recorded after each step, so a write that stops anywhere is taken up again
+from the database, at start as well. `BundleSchedule` decides when, with a
+wait per failing bundle that doubles up to a ceiling.

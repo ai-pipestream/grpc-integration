@@ -22,7 +22,7 @@ final class SinkFailure extends Exception {
     }
 
     /**
-     * A failure for a binding whose settings or secrets the sink cannot use.
+     * A failure for an entity, settings or secrets the sink cannot use; the core does not retry it.
      *
      * @param message what is wrong
      * @return the failure, INVALID_ARGUMENT

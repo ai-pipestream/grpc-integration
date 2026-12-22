@@ -108,6 +108,8 @@ class OutputSinkTest {
                 request("d1", FilesystemSinkSettings.getDefaultInstance(),
                         change(ChangeOperation.CHANGE_OPERATION_UPSERT, ref("page", "P1"), 1)),
                 request("d2", KafkaSinkSettings.newBuilder().setTopic("t").build(),
+                        change(ChangeOperation.CHANGE_OPERATION_UPSERT, ref("page", "P1"), 1)),
+                request("d3", settings.toBuilder().setPrefix("../elsewhere").build(),
                         change(ChangeOperation.CHANGE_OPERATION_UPSERT, ref("page", "P1"), 1)));
 
         assertThat(answers).extracting(answer -> answer.getError().getCode())

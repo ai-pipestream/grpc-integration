@@ -1,5 +1,6 @@
 package ai.pipestream.integration.host;
 
+import ai.pipestream.server.GrpcTransport;
 import java.util.Map;
 import java.util.Objects;
 
@@ -12,9 +13,10 @@ import java.util.Objects;
  * @param runJdbcUrl the runs' {@code jdbc:sqlite:} URL, or empty to keep the runs and their logs in memory
  * @param payloadJdbcUrl the payload store's {@code jdbc:sqlite:} URL, or empty to keep the envelopes in memory
  * @param secretKey the base64 AES-256 key the catalog seals stored secrets with
+ * @param transport builds and secures the process's gRPC server and its channels to connectors, hooks and sinks
  */
 public record HostSettings(int port, String ledgerJdbcUrl, String catalogJdbcUrl, String runJdbcUrl,
-        String payloadJdbcUrl, String secretKey) {
+        String payloadJdbcUrl, String secretKey, GrpcTransport transport) {
 
     /** Environment variable for the gRPC listen port. */
     public static final String ENV_GRPC_PORT = "INTEGRATION_GRPC_PORT";
@@ -42,6 +44,7 @@ public record HostSettings(int port, String ledgerJdbcUrl, String catalogJdbcUrl
         Objects.requireNonNull(runJdbcUrl, "runJdbcUrl");
         Objects.requireNonNull(payloadJdbcUrl, "payloadJdbcUrl");
         Objects.requireNonNull(secretKey, "secretKey");
+        Objects.requireNonNull(transport, "transport");
         if (port < 0 || port > 65_535) {
             throw new IllegalArgumentException(ENV_GRPC_PORT + " must be a port number from 0 to 65535");
         }
@@ -61,7 +64,8 @@ public record HostSettings(int port, String ledgerJdbcUrl, String catalogJdbcUrl
     public static HostSettings from(Map<String, String> env) {
         return new HostSettings(port(env.get(ENV_GRPC_PORT)), env.getOrDefault(ENV_LEDGER_JDBC_URL, "").strip(),
                 env.getOrDefault(ENV_CATALOG_JDBC_URL, "").strip(), env.getOrDefault(ENV_RUN_JDBC_URL, "").strip(),
-                env.getOrDefault(ENV_PAYLOAD_JDBC_URL, "").strip(), env.getOrDefault(ENV_SECRET_KEY, ""));
+                env.getOrDefault(ENV_PAYLOAD_JDBC_URL, "").strip(), env.getOrDefault(ENV_SECRET_KEY, ""),
+                GrpcTransport.from(env));
     }
 
     private static int port(String value) {
@@ -78,11 +82,12 @@ public record HostSettings(int port, String ledgerJdbcUrl, String catalogJdbcUrl
     /**
      * The settings with every secret left out.
      *
-     * @return port and store URLs
+     * @return port, store URLs and transport
      */
     @Override
     public String toString() {
         return "HostSettings[port=" + port + ", ledgerJdbcUrl=" + ledgerJdbcUrl + ", catalogJdbcUrl="
-                + catalogJdbcUrl + ", runJdbcUrl=" + runJdbcUrl + ", payloadJdbcUrl=" + payloadJdbcUrl + "]";
+                + catalogJdbcUrl + ", runJdbcUrl=" + runJdbcUrl + ", payloadJdbcUrl=" + payloadJdbcUrl
+                + ", transport=" + transport + "]";
     }
 }

@@ -9,6 +9,7 @@ import ai.pipestream.okf.test.v1.TestLabel;
 import ai.pipestream.okf.test.v1.TestPage;
 import ai.pipestream.okf.test.v1.TestState;
 import ai.pipestream.okf.v1.OkfAttribute;
+import ai.pipestream.okf.v1.OkfContent;
 import ai.pipestream.okf.v1.OkfEntry;
 import ai.pipestream.okf.v1.OkfFact;
 import ai.pipestream.okf.v1.OkfMapping;
@@ -153,25 +154,44 @@ class OkfRulesTest {
                   payload_type: "ai.pipestream.okf.test.v1.TestPage"
                   reads_content: true
                   rules { target: "path" selector: "'p.md'" }
-                  rules { filter: "size(content) > 0" target: "resource_body" selector: "content" }
-                  rules { target: "concept.description" selector: "okf.sha256Hex(content)" }
+                  rules { filter: "content.size_bytes > 0" target: "resource_content" selector: "content" }
+                  rules { target: "concept.description" selector: "content.sha256" }
                 }
                 fallback_kinds: "attachment"
                 fallback { target: "path" selector: "'a.md'" }
                 """);
         OkfRules rules = OkfRules.compile(mapping, types());
         Entity page = entity("page", "1", Any.pack(TestPage.getDefaultInstance()));
+        OkfContent content = OkfContent.newBuilder().setSizeBytes(5_000_000_000L).setSha256("abc").build();
 
-        OkfEntry read = rules.entry(page, ByteString.copyFromUtf8("bytes"), NOW).orElseThrow();
+        OkfEntry read = rules.entry(page, content, NOW).orElseThrow();
         OkfEntry unread = rules.entry(page, NOW).orElseThrow();
 
         assertThat(rules.readsContent("page")).isTrue();
         assertThat(rules.readsContent("attachment")).isFalse();
         assertThat(rules.readsContent("space")).isFalse();
-        assertThat(read.getResourceBody().toStringUtf8()).isEqualTo("bytes");
-        assertThat(unread.hasResourceBody()).isFalse();
-        assertThat(unread.getConcept().getDescription())
-                .isEqualTo("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assertThat(read.getResourceContent()).isEqualTo(content);
+        assertThat(read.getConcept().getDescription()).isEqualTo("abc");
+        assertThat(unread.hasResourceContent()).isFalse();
+        assertThat(unread.getConcept().getDescription()).isEmpty();
+    }
+
+    @Test
+    void refusesAResourceContentThatIsNotTheEntitys() throws Exception {
+        OkfRules rules = OkfRules.compile(mapping("""
+                connector_id: "test"
+                kinds {
+                  kind: "page"
+                  payload_type: "ai.pipestream.okf.test.v1.TestPage"
+                  reads_content: true
+                  rules { target: "path" selector: "'p.md'" }
+                  rules { target: "resource_content.size_bytes" selector: "content.size_bytes + 1" }
+                }
+                """), types());
+
+        assertThatThrownBy(() -> rules.entry(entity("page", "1", Any.pack(TestPage.getDefaultInstance())),
+                OkfContent.newBuilder().setSizeBytes(3).build(), NOW)).isInstanceOf(OkfRuleException.class)
+                .hasMessageContaining("resource_content");
     }
 
     @Test

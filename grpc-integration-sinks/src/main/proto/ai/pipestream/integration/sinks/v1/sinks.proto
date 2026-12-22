@@ -53,6 +53,10 @@ message S3SinkSettings {
   // True: path-style requests (bucket in the path), as most S3-compatible
   // stores need.
   bool path_style = 5;
+  // Bytes per part of an object larger than one part: what each running
+  // write holds in memory. S3 takes at most 10,000 parts, so this bounds the
+  // largest object. At least 5 MiB; 0 = 16 MiB.
+  int64 part_size_bytes = 6;
 }
 
 // Secrets of the S3 sink. Unset access_key_id = the credentials the AWS
@@ -92,12 +96,15 @@ message KafkaSinkSecrets {
 
 // Settings of the OKF sink (sink_id "okf"). It maps each delivered entity
 // with the OKF rules of its connector, keeps the latest entry of each
-// entity and writes one OKF v0.2 bundle per connection (the concept tree
-// under okf/, bundle.zip and bundle.warc.gz) at
+// entity and brings one OKF v0.2 bundle per connection up to date (the
+// concept tree under okf/, bundle.zip and bundle.warc.gz) at
 // {prefix}/{connector_id}/{connection_id} in its store. A deleted entity
-// stays in the bundle as a deprecated concept. A bundle is written once
-// deliveries for its connection have been quiet for `quiet`, or have kept
-// coming for `max_delay`.
+// stays in the bundle as a deprecated concept until another entity takes its
+// path. A bundle is written once deliveries for its connection have been
+// quiet for `quiet`, or have kept coming for `max_delay`; the tree's changed
+// files are written one by one, and all of them when `store` changes. A
+// write that fails is tried again after `first_retry`, and after twice the
+// last wait each time it fails again, up to `max_retry`.
 message OkfSinkSettings {
   // Where the bundles are written. Required.
   oneof store {
@@ -112,6 +119,13 @@ message OkfSinkSettings {
   // The longest a delivered change waits for its bundle while deliveries
   // keep coming; unset = 10 minutes.
   google.protobuf.Duration max_delay = 4;
+  // How long a bundle that failed to write waits for its next try; more than
+  // zero. Unset = 10 seconds, or max_retry when that is shorter.
+  google.protobuf.Duration first_retry = 5;
+  // The longest wait between two tries of a bundle that keeps failing; not
+  // shorter than first_retry. Unset = 15 minutes, or first_retry when that is
+  // longer.
+  google.protobuf.Duration max_retry = 6;
 }
 
 // Secrets of the OKF sink.

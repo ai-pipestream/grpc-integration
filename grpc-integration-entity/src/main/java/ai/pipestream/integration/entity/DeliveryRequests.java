@@ -48,7 +48,7 @@ final class DeliveryRequests {
     }
 
     /**
-     * True when a binding has still to receive a row (ledger.proto UndeliveredFilter).
+     * True when a binding has still to receive a row (LedgerService.ListUndelivered).
      *
      * @param row the row
      * @param binding the binding
@@ -68,14 +68,19 @@ final class DeliveryRequests {
     }
 
     /**
-     * True when a derived row must wait: a row it derives from is still due for the binding.
+     * True when a derived row must wait: a row it derives from, of a
+     * connection the binding delivers, is still due for the binding.
      *
      * @param row the row
      * @param binding the binding
+     * @param connections the connections the binding delivers
      * @return whether to hold the row back
      */
-    boolean held(Asset row, SinkBinding binding) {
+    boolean held(Asset row, SinkBinding binding, List<String> connections) {
         for (EntityRevision source : row.getLineage().getDerivedFromList()) {
+            if (!connections.contains(source.getRef().getConnectionId())) {
+                continue;
+            }
             Optional<Asset> sourceRow = asset(source.getRef());
             if (sourceRow.isPresent() && due(sourceRow.get(), binding)) {
                 return true;

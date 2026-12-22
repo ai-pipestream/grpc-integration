@@ -2,21 +2,28 @@ package ai.pipestream.mcp;
 
 import ai.pipestream.integration.host.HostSettings;
 import ai.pipestream.integration.host.IntegrationHost;
+import ai.pipestream.integration.ledger.Ledger;
+import ai.pipestream.integration.ledger.LedgerWriteGrpcService;
 import ai.pipestream.integration.v1.Asset;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
 import ai.pipestream.integration.v1.RecordAssetRequest;
+import ai.pipestream.server.GrpcTransport;
 import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
+import io.grpc.Server;
+import io.grpc.inprocess.InProcessChannelBuilder;
+import io.grpc.inprocess.InProcessServerBuilder;
 import io.modelcontextprotocol.client.McpClient;
 import io.modelcontextprotocol.client.McpSyncClient;
 import io.modelcontextprotocol.client.transport.HttpClientStreamableHttpTransport;
 import io.modelcontextprotocol.spec.McpSchema;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.Base64;
@@ -26,6 +33,9 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class McpHttpServerTest {
+
+    @TempDir
+    Path dir;
 
     private IntegrationHost host;
     private ManagedChannel channel;
@@ -46,14 +56,14 @@ class McpHttpServerTest {
 
     @Test
     void closeFreesThePortAndStopsTheEventLoops() throws Exception {
-        McpHttpServer server = McpHttpServer.start(0, "test-mcp", List.of());
+        McpHttpServer server = PlaintextMcp.start("test-mcp", List.of());
         int port = server.port();
 
         server.close();
 
         assertThat(server.terminated()).isTrue();
         try (ServerSocket socket = new ServerSocket()) {
-            socket.bind(new InetSocketAddress(port));
+            socket.bind(new InetSocketAddress(McpHttpSettings.DEFAULT_HOST, port));
             assertThat(socket.getLocalPort()).isEqualTo(port);
         }
     }
@@ -62,21 +72,22 @@ class McpHttpServerTest {
     void streamableHttpListsAndCallsTheContractTools() throws Exception {
         byte[] key = new byte[32];
         new SecureRandom().nextBytes(key);
-        host = IntegrationHost.start(new HostSettings(0, "", "", "", "", Base64.getEncoder().encodeToString(key)));
-        channel = ManagedChannelBuilder.forAddress("127.0.0.1", host.port()).usePlaintext().build();
+        String ledger = "jdbc:sqlite:" + dir.resolve("ledger.db");
         EntityRef ref = EntityRef.newBuilder().setConnectorId("fake").setConnectionId("conn-1").setKind("page")
                 .setNativeId("P1").build();
-        LedgerWriteServiceGrpc.newBlockingStub(channel).recordAsset(RecordAssetRequest.newBuilder()
-                .setAsset(Asset.newBuilder().setRef(ref).setRevisionId("r1").setFingerprint("f1").setRunId("run-1")
-                        .setTitle("Notes"))
-                .build());
+        record(ledger, Asset.newBuilder().setRef(ref).setRevisionId("r1").setFingerprint("f1").setRunId("run-1")
+                .setTitle("Notes").build());
+        GrpcTransport transport = GrpcTransport.from(Map.of(GrpcTransport.ENV_SECURITY, "plaintext"));
+        host = IntegrationHost.start(new HostSettings(0, ledger, "", "", "", Base64.getEncoder().encodeToString(key),
+                transport));
+        channel = transport.channel("127.0.0.1:" + host.port()).build();
 
-        mcp = McpHttpServer.start(0, "test-mcp", ContractTools.of(channel));
-        HttpClientStreamableHttpTransport transport = HttpClientStreamableHttpTransport
+        mcp = PlaintextMcp.start("test-mcp", ContractTools.of(channel));
+        HttpClientStreamableHttpTransport http = HttpClientStreamableHttpTransport
                 .builder("http://127.0.0.1:" + mcp.port())
                 .endpoint(McpHttpServer.ENDPOINT)
                 .build();
-        try (McpSyncClient client = McpClient.sync(transport)
+        try (McpSyncClient client = McpClient.sync(http)
                 .requestTimeout(Duration.ofSeconds(15))
                 .build()) {
             client.initialize();
@@ -115,6 +126,23 @@ class McpHttpServerTest {
             assertThat(unregistered.isError()).isTrue();
             assertThat(text(unregistered)).startsWith("the arguments are not a valid ai.pipestream.integration.v1"
                     + ".InvokeEntityActionRequest");
+        }
+    }
+
+    /** Writes a row to a ledger the core has not opened yet. */
+    private static void record(String jdbcUrl, Asset asset) throws Exception {
+        String name = InProcessServerBuilder.generateName();
+        try (Ledger ledger = Ledger.open(jdbcUrl)) {
+            Server writes = InProcessServerBuilder.forName(name).directExecutor()
+                    .addService(new LedgerWriteGrpcService(ledger)).build().start();
+            ManagedChannel channel = InProcessChannelBuilder.forName(name).directExecutor().build();
+            try {
+                LedgerWriteServiceGrpc.newBlockingStub(channel).recordAsset(RecordAssetRequest.newBuilder()
+                        .setAsset(asset).build());
+            } finally {
+                channel.shutdownNow();
+                writes.shutdownNow();
+            }
         }
     }
 

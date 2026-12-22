@@ -23,6 +23,8 @@ RUN --mount=type=cache,target=/root/.gradle \
 FROM eclipse-temurin:25-jre
 COPY --from=build /src/grpc-mcp/build/install/grpc-mcp /opt/mcp
 RUN mkdir -p /opt/mcp/ext
+# Callers outside the container reach the server on its network address.
+ENV MCP_HTTP_HOST=0.0.0.0
 USER 65532:65532
 EXPOSE 8090
 # The java launcher expands the lib/* and ext/* classpath wildcards itself.

@@ -143,7 +143,7 @@ class McpHttpServerConnectionTest {
     void aClientDroppedWhileItsToolAnswersLeavesTheServerServing() throws Exception {
         CountDownLatch entered = new CountDownLatch(1);
         CountDownLatch proceed = new CountDownLatch(1);
-        server = McpHttpServer.start(0, "test-mcp", List.of(tool("slow", () -> {
+        server = PlaintextMcp.start("test-mcp", List.of(tool("slow", () -> {
             entered.countDown();
             try {
                 proceed.await();
@@ -168,7 +168,7 @@ class McpHttpServerConnectionTest {
 
     @Test
     void aListeningClientDroppedWhileANotificationIsWrittenLeavesTheServerServing() throws Exception {
-        server = McpHttpServer.start(0, "test-mcp", List.of(tool("ping", () -> "pong")));
+        server = PlaintextMcp.start("test-mcp", List.of(tool("ping", () -> "pong")));
         client();
         assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
             while (server.openConnections().stream().noneMatch(connection ->
@@ -191,7 +191,7 @@ class McpHttpServerConnectionTest {
 
     @Test
     void aKeepAliveConnectionHoldsNoCloseListenerPerRequest() throws Exception {
-        server = McpHttpServer.start(0, "test-mcp", List.of(tool("ping", () -> "pong")));
+        server = PlaintextMcp.start("test-mcp", List.of(tool("ping", () -> "pong")));
         McpSyncClient client = client();
         client.callTool(McpSchema.CallToolRequest.builder("ping").build());
         Map<Channel, Integer> before = new HashMap<>();

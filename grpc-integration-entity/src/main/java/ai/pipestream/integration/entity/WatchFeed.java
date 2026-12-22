@@ -10,8 +10,8 @@ import ai.pipestream.integration.v1.ExtractEvent;
 import ai.pipestream.integration.v1.LedgerServiceGrpc;
 import ai.pipestream.integration.v1.PassCompleted;
 import ai.pipestream.integration.v1.PassRecorded;
-import ai.pipestream.integration.v1.PutCheckpointResponse;
 import ai.pipestream.integration.v1.Run;
+import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.ScopeCursor;
 import ai.pipestream.integration.v1.StartWatchRequest;
 import ai.pipestream.integration.v1.WatchAck;
@@ -31,10 +31,10 @@ import io.grpc.stub.ClientResponseObserver;
 import io.grpc.stub.StreamObserver;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -42,12 +42,14 @@ import java.util.concurrent.TimeUnit;
 /**
  * The change feed of a watch run. It opens the connector's
  * {@code WatchChanges} from the run's cursors, records every frame of every
- * pass and acks it; after each pass_completed it begins the next pass, then
- * reconciles, merges the cursors into the checkpoint and logs PassRecorded.
- * The stream is opened again from the stored checkpoint after UNAVAILABLE or
+ * pass and acks it; at a scope marker with a cursor it reconciles the marker
+ * and merges the cursor into the checkpoint, and after each pass_completed it
+ * begins the next pass, does the same for the rest and logs PassRecorded.
+ * The stream is opened again from the stored cursors after UNAVAILABLE or
  * RESOURCE_EXHAUSTED (after RetryInfo's delay or a backoff), and when a
  * scope the run covers is deleted, by the stream itself or on the ledger, or
- * is left out of a checkpoint merge. Every other failure ends the feed.
+ * is left out of a checkpoint merge. Every other failure ends the feed, a
+ * frame larger than the core accepts among them.
  */
 final class WatchFeed {
 
@@ -75,7 +77,8 @@ final class WatchFeed {
     private static final class Stream {
 
         private final BlockingQueue<Item> items = new LinkedBlockingQueue<>();
-        private final Set<String> covered = new HashSet<>();
+        /** The scopes whose delete opens the stream again; read by the ledger watch too. */
+        private final Set<String> covered = ConcurrentHashMap.newKeySet();
         private volatile ClientCallStreamObserver<WatchChangesRequest> requests;
     }
 
@@ -113,8 +116,7 @@ final class WatchFeed {
             try {
                 stream(run, skipInitialPass);
             } catch (StatusRuntimeException e) {
-                Status.Code code = e.getStatus().getCode();
-                if (run.context.isCancelled() || !Retries.retryable(code)) {
+                if (run.context.isCancelled() || !Retries.retryable(e.getStatus())) {
                     throw e;
                 }
                 if (run.snapshot().getPasses() > passes) {
@@ -132,13 +134,11 @@ final class WatchFeed {
         Run current = run.snapshot();
         StartWatchRequest request = current.getWatchRequest();
         Connectors.Resolved connection = connectors.saved(current.getConnectionId());
+        PassSteps.Pass pass = begin(run, connection, current, current.getPasses() + 1);
         List<ScopeCursor> since = since(current);
         Stream stream = new Stream();
         request.getScopeList().forEach(scope -> stream.covered.add(key(scope)));
         since.forEach(cursor -> stream.covered.add(key(cursor.getScope())));
-        Any options = request.hasOptions() ? request.getOptions() : Any.getDefaultInstance();
-        PassSteps.Pass pass = steps.begin(run, source(connection, current, current.getPasses() + 1, options),
-                trigger(request));
         Context.CancellableContext streamContext = run.context.withCancellation();
         try {
             streamContext.run(() -> {
@@ -189,7 +189,15 @@ final class WatchFeed {
                 }
             }
             case ENTITY_ERROR -> steps.entityError(pass, event.getEntityError());
-            case SCOPE_COMPLETED -> steps.marker(pass, event.getScopeCompleted());
+            case SCOPE_COMPLETED -> {
+                ScopeCompleted marker = event.getScopeCompleted();
+                if (!marker.getCursor().isEmpty()) {
+                    stream.covered.add(key(marker.getScope()));
+                }
+                if (!steps.marker(pass, marker)) {
+                    return null;
+                }
+            }
             case SOURCE_EVENT -> steps.frame(run, event);
             case PASS_COMPLETED -> {
                 steps.frame(run, event);
@@ -202,48 +210,51 @@ final class WatchFeed {
     }
 
     /**
-     * Ends a pass: begins the next one, reconciles, merges the checkpoint and
-     * logs PassRecorded.
+     * Ends a pass: begins the next one, reconciles and merges what its
+     * markers left to do and logs PassRecorded.
      *
      * @return the next pass, or null when the merge left a scope out
      */
     private PassSteps.Pass passCompleted(ActiveRun run, Connectors.Resolved connection, PassSteps.Pass pass,
             Stream stream, PassCompleted completed) {
         Run current = run.snapshot();
-        StartWatchRequest request = current.getWatchRequest();
         long number = current.getPasses() + 1;
-        PassSteps.Pass next = steps.begin(run, source(connection, current, number + 1,
-                request.hasOptions() ? request.getOptions() : Any.getDefaultInstance()), trigger(request));
-        boolean full = completed.getFull();
-        int reconciled = steps.reconcile(pass, request.getReconcile() || (full && request.hasFullPassInterval()));
-        PutCheckpointResponse merged = steps.checkpoint(pass, completed.getCursorsList());
+        PassSteps.Pass next = begin(run, connection, current, number + 1);
         completed.getCursorsList().forEach(cursor -> stream.covered.add(key(cursor.getScope())));
+        boolean whole = steps.complete(pass, completed);
+        boolean full = completed.getFull();
         Timestamp now = now();
         run.update(builder -> {
-            builder.setPasses(number).setLastPassAt(now).clearCursors().addAllCursors(completed.getCursorsList())
-                    .setReconciled(builder.getReconciled() + reconciled);
+            builder.setPasses(number).setLastPassAt(now).clearCursors().addAllCursors(pass.cursors());
             if (full) {
                 builder.setLastFullPassAt(completed.hasCompletedAt() ? completed.getCompletedAt() : now);
             }
         });
         log.store().put(run.snapshot());
         log.append(run.runId(), WatchRunResponse.newBuilder().setPassRecorded(PassRecorded.newBuilder()
-                .setPass(number).setPassRunId(pass.passRunId()).addAllCursors(completed.getCursorsList())
-                .putAllEntityCounts(pass.counts()).setErrors(pass.errors()).setReconciled(reconciled)
+                .setPass(number).setPassRunId(pass.passRunId()).addAllCursors(pass.cursors())
+                .putAllEntityCounts(pass.counts()).setErrors(pass.errors()).setReconciled(pass.reconciled())
                 .setBeginPosition(pass.begin()).setFull(full)));
-        return merged.getSkippedScopesCount() > 0 ? null : next;
+        return whole ? next : null;
     }
 
-    /** The cursors a stream opens from: the stored checkpoint once a pass was recorded or when resuming. */
+    /** The cursors a stream opens from: the stored checkpoint once a pass was recorded, else as the run started. */
     private List<ScopeCursor> since(Run run) {
         StartWatchRequest request = run.getWatchRequest();
-        if (run.getPasses() == 0 && request.getSinceCount() > 0) {
-            return request.getSinceList();
-        }
-        if (run.getPasses() == 0 && !request.getResume()) {
-            return List.of();
-        }
-        return steps.stored(run.getConnectionId(), request.getScopeList());
+        return run.getPasses() > 0 ? steps.stored(run.getConnectionId())
+                : steps.since(run, request.getSinceList(), request.getResume());
+    }
+
+    /** Begins a pass of the run under its own id. */
+    private PassSteps.Pass begin(ActiveRun run, Connectors.Resolved connection, Run current, long number) {
+        StartWatchRequest request = current.getWatchRequest();
+        PassSteps.Reconciling reconciling = request.getReconcile() ? PassSteps.Reconciling.EVERY_MARKER
+                : request.hasFullPassInterval() ? PassSteps.Reconciling.MARKERS_OF_A_FULL_PASS
+                : PassSteps.Reconciling.RESWEPT_SCOPES_ONLY;
+        return steps.begin(run, new EntityRecorder.Source(connection.registration(), current.getConnectionId(),
+                current.getRunId() + "-pass-" + number,
+                request.hasOptions() ? request.getOptions() : Any.getDefaultInstance()),
+                new PostHooks.Trigger(Action.ACTION_WATCH, request), reconciling);
     }
 
     private static WatchOpen open(Connectors.Resolved connection, Run run, List<ScopeCursor> since,
@@ -267,15 +278,6 @@ final class WatchFeed {
             open.setLastFullPassAt(run.getLastFullPassAt());
         }
         return open.build();
-    }
-
-    private static PostHooks.Trigger trigger(StartWatchRequest request) {
-        return new PostHooks.Trigger(Action.ACTION_WATCH, request);
-    }
-
-    private static EntityRecorder.Source source(Connectors.Resolved connection, Run run, long pass, Any options) {
-        return new EntityRecorder.Source(connection.registration(), run.getConnectionId(),
-                run.getRunId() + "-pass-" + pass, options);
     }
 
     /** Passes the connector's frames to the run thread one at a time. */
