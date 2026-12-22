@@ -1,0 +1,127 @@
+# The core, the OKF sink and one connector on one network, under TLS with a
+# bearer token for each caller, as a deployment runs them.
+#
+#   compose/new-stack.sh DIRECTORY
+#   CORE_IMAGE=... SINKS_IMAGE=... CONNECTOR_IMAGE=... OKF_RULES_DIR=... \
+#     docker compose --env-file DIRECTORY/stack.env -f compose/compose.yml up -d --wait
+#
+# The core answers on 127.0.0.1:${CORE_PORT} (9098) to a caller that trusts
+# DIRECTORY/tls/ca.pem and sends OPERATOR_TOKEN. A sink binding whose
+# filesystem store has the root /bundles writes to DIRECTORY/bundles. A
+# connector repository sets what its connector needs beyond the transport in
+# an override file of its own.
+services:
+  certificates:
+    image: ${CORE_IMAGE:?CORE_IMAGE is not set}
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    security_opt:
+      - no-new-privileges
+    entrypoint: ["sh", "/certificates.sh"]
+    volumes:
+      - ./certificates.sh:/certificates.sh:ro
+      - ${STACK_DIR:?STACK_DIR is not set}/tls:/tls
+      - ${STACK_DIR}/bundles:/bundles
+      - core-data:/data/core
+      - sinks-data:/data/sinks
+
+  core:
+    image: ${CORE_IMAGE}
+    depends_on:
+      certificates:
+        condition: service_completed_successfully
+    read_only: true
+    tmpfs:
+      - /tmp:exec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges
+    environment:
+      INTEGRATION_LEDGER_JDBC_URL: jdbc:sqlite:/data/ledger.db
+      INTEGRATION_CATALOG_JDBC_URL: jdbc:sqlite:/data/catalog.db
+      INTEGRATION_RUN_JDBC_URL: jdbc:sqlite:/data/runs.db
+      INTEGRATION_PAYLOAD_JDBC_URL: jdbc:sqlite:/data/payloads.db
+      INTEGRATION_SECRET_KEY: ${INTEGRATION_SECRET_KEY:?INTEGRATION_SECRET_KEY is not set}
+      GRPC_TLS_CERT_FILE: /tls/cert.pem
+      GRPC_TLS_KEY_FILE: /tls/key.pem
+      GRPC_TLS_TRUST_FILE: /tls/ca.pem
+      GRPC_AUTH_TOKENS: ${SINKS_TOKEN:?SINKS_TOKEN is not set},${OPERATOR_TOKEN:?OPERATOR_TOKEN is not set}
+      GRPC_CALL_TOKEN: ${CORE_TOKEN:?CORE_TOKEN is not set}
+    volumes:
+      - ${STACK_DIR}/tls/core:/tls:ro
+      - core-data:/data
+    ports:
+      - 127.0.0.1:${CORE_PORT:-9098}:9098
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9098"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  sinks:
+    image: ${SINKS_IMAGE:?SINKS_IMAGE is not set}
+    depends_on:
+      certificates:
+        condition: service_completed_successfully
+    read_only: true
+    tmpfs:
+      - /tmp:exec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges
+    environment:
+      SINK_ID: okf
+      SINK_PLUGIN_DIR: /plugins
+      SINK_STATE_JDBC_URL: jdbc:sqlite:/data/okf.db
+      SINK_SECRET_KEY: ${SINK_SECRET_KEY:?SINK_SECRET_KEY is not set}
+      INTEGRATION_GRPC_TARGET: core:9098
+      GRPC_TLS_CERT_FILE: /tls/cert.pem
+      GRPC_TLS_KEY_FILE: /tls/key.pem
+      GRPC_TLS_TRUST_FILE: /tls/ca.pem
+      GRPC_AUTH_TOKENS: ${CORE_TOKEN}
+      GRPC_CALL_TOKEN: ${SINKS_TOKEN}
+    volumes:
+      - ${STACK_DIR}/tls/sinks:/tls:ro
+      - ${OKF_RULES_DIR:?OKF_RULES_DIR is not set}:/plugins:ro
+      - ${STACK_DIR}/bundles:/bundles
+      - sinks-data:/data
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9099"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  connector:
+    image: ${CONNECTOR_IMAGE:?CONNECTOR_IMAGE is not set}
+    depends_on:
+      certificates:
+        condition: service_completed_successfully
+    read_only: true
+    tmpfs:
+      - /tmp:exec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges
+    environment:
+      GRPC_TLS_CERT_FILE: /tls/cert.pem
+      GRPC_TLS_KEY_FILE: /tls/key.pem
+      GRPC_TLS_TRUST_FILE: /tls/ca.pem
+      GRPC_AUTH_TOKENS: ${CORE_TOKEN}
+    volumes:
+      - ${STACK_DIR}/tls/connector:/tls:ro
+
+volumes:
+  core-data:
+  sinks-data:

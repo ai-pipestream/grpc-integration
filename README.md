@@ -529,6 +529,31 @@ checks that it answers.
 A new named volume belongs to root; hand it over once with
 `docker run --rm -v okf-state:/data -v okf-bundles:/bundles busybox chown 65532:65532 /data /bundles`.
 
+### The core, the OKF sink and a connector together
+
+`compose/compose.yml` runs the three as services `core`, `sinks` and
+`connector` on one network, under TLS, each with a certificate for its service
+name and `localhost` from a throwaway authority, and with a token for each
+caller:
+
+```
+compose/new-stack.sh /tmp/stack        # tls/, bundles/ and stack.env: tokens and sealing keys
+CORE_IMAGE=grpc-integration SINKS_IMAGE=grpc-integration-sinks CONNECTOR_IMAGE=<the connector's image> \
+  OKF_RULES_DIR=<the directory of the connectors' OKF rule files> \
+  docker compose --env-file /tmp/stack/stack.env -f compose/compose.yml up -d --wait
+```
+
+The certificates are made when the stack starts and are valid for two days.
+The core answers on `127.0.0.1:9098` (`CORE_PORT` sets another port) to a
+caller that trusts `/tmp/stack/tls/ca.pem` and sends `OPERATOR_TOKEN` of
+`stack.env`; it reaches the others as `connector:<port>` and `sinks:9099` once
+they are registered. A sink binding whose filesystem store has the root
+`/bundles` writes to `/tmp/stack/bundles`. The connector gets its certificate
+at `/tls` and the core's token in `GRPC_AUTH_TOKENS`; what else it needs comes
+from a second `-f` file of its own repository. The core and the sink keep
+their databases in volumes of the stack, which `docker compose down -v`
+removes. The keys and the bundles belong to user 65532.
+
 The MCP image puts `/opt/mcp/lib/*` and `/opt/mcp/ext/*` on the
 classpath. Add connector tool jars to `/opt/mcp/ext` in a derived image
 or a mount.
