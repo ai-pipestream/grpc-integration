@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: ai-pipestream/grpc-microsoft
-          ref: 7a27b1394a344b32b97ff0c7dfa197434948a600
+          ref: d5558fccfb5774ce3b879b26f0072d9b384a2b95
           path: grpc-microsoft
       - uses: actions/setup-java@v5
         with:

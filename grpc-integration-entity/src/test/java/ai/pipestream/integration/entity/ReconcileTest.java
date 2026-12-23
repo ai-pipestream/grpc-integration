@@ -51,6 +51,7 @@ import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.ScopeCursor;
 import ai.pipestream.integration.v1.SinkBinding;
 import ai.pipestream.integration.v1.StartExtractRequest;
+import ai.pipestream.integration.v1.TakePositionRequest;
 import ai.pipestream.integration.v1.StartWatchRequest;
 import ai.pipestream.integration.v1.WatchRunRequest;
 import ai.pipestream.integration.v1.WatchRunResponse;
@@ -167,7 +168,16 @@ class ReconcileTest {
     }
 
     private Asset row(String kind, String nativeId) {
-        return core.ledger.getAsset(GetAssetRequest.newBuilder().setRef(ref(kind, nativeId)).build()).getAsset();
+        return row(ref(kind, nativeId));
+    }
+
+    private Asset row(EntityRef ref) {
+        return core.ledger.getAsset(GetAssetRequest.newBuilder().setRef(ref).build()).getAsset();
+    }
+
+    /** The summary a hook {@code summarize} derives from a page. */
+    private static EntityRef summary(String page) {
+        return ref("summary", page + "/summary").toBuilder().setConnectorId("summarize").build();
     }
 
     private boolean deleted(String kind, String nativeId) {
@@ -204,7 +214,7 @@ class ReconcileTest {
     /** Records a summary derived from a page, as a hook's output. */
     private void recordSummary(String page) {
         core.ledgerWrite.recordAsset(RecordAssetRequest.newBuilder().setAsset(Asset.newBuilder()
-                .setRef(ref("summary", page + "/summary")).setRevisionId("d1").setRunId("run-seed")
+                .setRef(summary(page)).setRevisionId("d1").setRunId("run-seed")
                 .setLineage(Lineage.newBuilder().setProducerId("summarize").setDepth(1).addDerivedFrom(EntityRevision
                         .newBuilder().setRef(ref("page", page)).setRevisionId("v1")))).build());
     }
@@ -222,8 +232,8 @@ class ReconcileTest {
         assertThat(deleted("page", "P2")).isTrue();
         assertThat(row("page", "P2").getRunId()).isEqualTo(run);
         assertThat(row("page", "P2").getObservedAt()).isEqualTo(READ_AT);
-        assertThat(deleted("summary", "P2/summary")).isTrue();
-        assertThat(row("summary", "P2/summary").getRunId()).isEqualTo(run);
+        assertThat(row(summary("P2")).hasDeletedAt()).isTrue();
+        assertThat(row(summary("P2")).getRunId()).isEqualTo(run);
         assertThat(deleted("page", "P1")).isFalse();
         assertThat(deleted("page", "P9")).isFalse();
         assertThat(deleted("space", "S2")).isFalse();
@@ -494,6 +504,43 @@ class ReconcileTest {
         assertThat(core.stub.reconcileEntities(whole(run)).getDeleted()).isEqualTo(1);
 
         theGuardedPageIsDeliveredWithoutItsGroup();
+    }
+
+    @Test
+    void aReconcileThatFailsPartWayRefreshesTheRowsTheControlsMarkedByThenGuarded() {
+        bind(true);
+        String run = guardedPageWhoseGroupIsGone(false);
+        core.failingLedgerWrite = "Reconcile";
+        core.answersBeforeFailure = 1;
+
+        refused(Status.Code.INTERNAL, () -> core.stub.reconcileEntities(whole(run)));
+
+        theGuardedPageIsDeliveredWithoutItsGroup();
+    }
+
+    @Test
+    void anAccessRefreshCutShortIsFinishedForTheRowsOfEveryAccessControl() throws Exception {
+        core.close();
+        core = new CoreFixture(connector, 1);
+        List<EntityRef> pages = List.of(ref("page", "P1"), ref("page", "P2"), ref("page", "P3"));
+        for (EntityRef page : pages) {
+            EntityRef group = ref("group", "G" + page.getNativeId());
+            extract(false, change(connectionLevel("group", group.getNativeId())),
+                    change(pageIn("S1", page.getNativeId()).toBuilder().setAccess(EntityAccess.newBuilder()
+                            .addControls(group).setCompleteness(AclCompleteness.ACL_COMPLETENESS_COMPLETE)).build()),
+                    passCompleted());
+        }
+        bind(true);
+        long changed = core.ledgerWrite.takePosition(TakePositionRequest.getDefaultInstance()).getPosition();
+        for (EntityRef page : pages) {
+            EntityRef group = ref("group", "G" + page.getNativeId());
+            core.ledgerWrite.recordAsset(RecordAssetRequest.newBuilder().setAsset(
+                    row(group).toBuilder().setRevisionId("r2").setFingerprint("r2")).build());
+        }
+
+        new AccessRefresh(core.catalog, core.ledgerWrite).connection(CoreFixture.CONNECTION);
+
+        assertThat(pages).allSatisfy(page -> assertThat(row(page).getAccessPosition()).isGreaterThan(changed));
     }
 
     @Test

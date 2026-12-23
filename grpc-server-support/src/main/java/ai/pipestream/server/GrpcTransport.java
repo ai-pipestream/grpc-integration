@@ -18,6 +18,7 @@ import io.grpc.TlsServerCredentials;
 import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.MetadataUtils;
 import java.security.GeneralSecurityException;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import javax.net.ssl.KeyManager;
@@ -68,7 +69,7 @@ public final class GrpcTransport {
     /**
      * The PEM certificates of the authorities that sign the process's peers:
      * the servers its channels call (unset = the JVM's default trust) and the
-     * callers of its servers.
+     * callers of its servers. Needed under TLS with {@value #ENV_CALL_TOKEN}.
      */
     public static final String ENV_TLS_TRUST_FILE = "GRPC_TLS_TRUST_FILE";
 
@@ -82,7 +83,11 @@ public final class GrpcTransport {
     /** The comma-separated bearer tokens a server accepts; unset = it asks for none. */
     public static final String ENV_AUTH_TOKENS = "GRPC_AUTH_TOKENS";
 
-    /** The bearer token the process's channels send on every call; unset = they send none. */
+    /**
+     * The bearer token the process's channels send on every call; unset =
+     * they send none. Under TLS it needs {@value #ENV_TLS_TRUST_FILE}, which
+     * decides the servers that receive it.
+     */
     public static final String ENV_CALL_TOKEN = "GRPC_CALL_TOKEN";
 
     /** Reason of a call a server refused because it does not accept the caller's token. */
@@ -92,8 +97,29 @@ public final class GrpcTransport {
     public static final Metadata.Key<String> MAX_MESSAGE_BYTES =
             Metadata.Key.of("pipestream-max-message-bytes", Metadata.ASCII_STRING_MARSHALLER);
 
-    /** How grpc-java describes a message over a receiver's limit; its status has no other marker. */
-    private static final String TOO_LARGE = "gRPC message exceeds maximum size";
+    /**
+     * What the gRPC libraries say in the RESOURCE_EXHAUSTED status of a
+     * message over a limit, received or sent; the status has no other marker.
+     */
+    private static final List<String> TOO_LARGE = List.of(
+            // grpc-java
+            "gRPC message exceeds maximum size",
+            "message too large ",
+            // the C core (C++, Python, Ruby), grpc-go and grpc-js
+            "message larger than max",
+            // grpc-go, compressed messages
+            "message after decompression larger than max",
+            // grpc-js, compressed and sent messages
+            "message that decompresses to a size larger than",
+            "send message with a size larger than",
+            // grpc-dotnet
+            "message exceeds the maximum configured message size",
+            // grpc-swift
+            "Message has exceeded the configured maximum payload size",
+            "Message is too large to decompress",
+            // connect-go
+            "is larger than configured max",
+            "exceeds sendMaxBytes");
 
     private static final String TLS = "tls";
     private static final String PLAINTEXT = "plaintext";
@@ -138,6 +164,10 @@ public final class GrpcTransport {
             throw new IllegalArgumentException(ENV_TLS_CLIENT_AUTH + "=" + REQUIRE + " needs " + ENV_TLS_TRUST_FILE
                     + ", the authorities that sign the callers' certificates");
         }
+        if (!callToken.isEmpty() && authorities.isEmpty()) {
+            throw new IllegalArgumentException(ENV_CALL_TOKEN + " needs " + ENV_TLS_TRUST_FILE
+                    + ", the authorities that sign the servers the token is sent to");
+        }
         trust = authorities.isEmpty() ? new TrustManager[0] : TlsFiles.trust(ENV_TLS_TRUST_FILE, authorities);
     }
 
@@ -147,8 +177,9 @@ public final class GrpcTransport {
      * @param env the environment
      * @return the transport
      * @throws IllegalArgumentException when a variable holds a value it does
-     *     not take, or names a file that cannot be read or used; the message
-     *     names the variable and holds no token or key
+     *     not take, needs another that is not set, or names a file that cannot
+     *     be read or used; the message names the variable and holds no token
+     *     or key
      */
     public static GrpcTransport from(Map<String, String> env) {
         return new GrpcTransport(env);
@@ -294,14 +325,18 @@ public final class GrpcTransport {
 
     /**
      * True when a call failed because a message was larger than its receiver
-     * accepts. Sending the same message again fails the same way.
+     * accepts or its sender may send. Sending the same message again fails
+     * the same way.
      *
      * @param status the status the call ended with
-     * @return whether it is grpc-java's status for a message over the limit
+     * @return whether it is RESOURCE_EXHAUSTED with the text grpc-java, the
+     *     gRPC C core (C++, Python, Ruby), grpc-go, grpc-js, grpc-dotnet,
+     *     grpc-swift or connect-go gives a message over the limit
      */
     public static boolean messageTooLarge(Status status) {
-        return status.getCode() == Status.Code.RESOURCE_EXHAUSTED && status.getDescription() != null
-                && status.getDescription().startsWith(TOO_LARGE);
+        String description = status.getDescription();
+        return status.getCode() == Status.Code.RESOURCE_EXHAUSTED && description != null
+                && TOO_LARGE.stream().anyMatch(description::contains);
     }
 
     /**

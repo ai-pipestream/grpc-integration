@@ -8,8 +8,8 @@ import ai.pipestream.integration.v1.ListAssetsRequest;
 
 import java.util.HashSet;
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
+import java.util.SortedMap;
 import java.util.function.Supplier;
 
 /**
@@ -101,50 +101,132 @@ interface LedgerStore extends AutoCloseable {
     void putCheckpoint(Checkpoint checkpoint);
 
     /**
-     * Reads rows in asset_id order. A store may leave out rows the filter's
-     * connector, connection, kinds, status, scope or derived_from exclude;
-     * it returns every row those fields admit.
+     * One row a list read.
+     *
+     * @param assetId the row key
+     * @param row the row, or null when the request's connection, kinds, status or scope exclude it
+     */
+    record Listed(String assetId, Asset row) {
+    }
+
+    /**
+     * Reads the rows a list request may match, in asset_id order. It reads no
+     * more rows than the limit, those it finds excluded included.
      *
      * @param assetId rows after this key; empty starts at the first
      * @param filter the list request
+     * @param limit the most entries to return; fewer means no rows remain
+     * @return one entry per row read; every row the request matches is among them
+     */
+    List<Listed> after(String assetId, ListAssetsRequest filter, int limit);
+
+    /**
+     * Reads the keys of the rows recorded under an entity as their scope or
+     * derived from it by lineage, in asset_id order.
+     *
+     * @param parentId the row key of the entity
+     * @param assetId rows after this key; empty starts at the first
+     * @param limit the most keys to return; fewer means no rows remain
+     * @return the keys, those of DELETED rows included
+     */
+    List<String> dependents(String parentId, String assetId, int limit);
+
+    /**
+     * A row and when a run last saw it.
+     *
+     * @param assetId the row key
+     * @param seenPosition the row's seen_position
+     */
+    record Seen(String assetId, long seenPosition) {
+    }
+
+    /**
+     * Finds the live rows with no lineage, of one kind of a connection, that
+     * a run has seen and none has since a position, in seen_position order.
+     *
+     * @param connectionId the connection
+     * @param scopeId the row key of the rows' scope; empty selects the rows with no scope
+     * @param kind the kind
+     * @param seenPosition rows whose seen_position is larger than this
+     * @param beginPosition rows whose seen_position is less than this
      * @param limit the most rows to return; fewer means no rows remain
      * @return the rows
      */
-    List<Asset> after(String assetId, ListAssetsRequest filter, int limit);
+    List<Seen> unseen(String connectionId, String scopeId, String kind, long seenPosition,
+            long beginPosition, int limit);
 
     /**
-     * Finds the live rows recorded under an entity as their scope or derived
-     * from it by lineage.
+     * Finds live rows whose access names an entity, also through
+     * {@code all_of}, and was last written or refreshed before a position, in
+     * access_position order.
      *
-     * @param parent the entity
-     * @return the rows, in asset_id order
+     * @param controlId the row key of the entity
+     * @param connectionId only rows of this connection; empty for any
+     * @param position rows whose access_position is less than this
+     * @param limit the most rows to return; fewer means no rows remain
+     * @return the rows
      */
-    List<Asset> dependents(EntityRef parent);
+    List<Asset> guarded(String controlId, String connectionId, long position, int limit);
 
     /**
-     * Finds the live rows with no lineage, of a connection and of some kinds,
-     * that no run has seen since a position.
+     * Finds the next entity the access of a live row of a connection names,
+     * also through {@code all_of}.
      *
      * @param connectionId the connection
-     * @param kinds the kinds
-     * @param scope rows of this scope; empty selects the rows with no scope
-     * @param beginPosition rows whose seen_position is less than this
-     * @return the rows, in asset_id order
+     * @param controlId entities whose row key comes after this one; empty starts at the first
+     * @return the row key of the entity, or null when none remains
      */
-    List<Asset> unseen(String connectionId, Set<String> kinds, Optional<EntityRef> scope,
-            long beginPosition);
+    String nextControl(String connectionId, String controlId);
 
     /**
-     * Finds live rows whose access is stale: an entity it names, also
-     * through {@code all_of}, has a change_position larger than the row's
-     * access_position.
+     * The rows under one deleted row that its delete has still to mark.
      *
-     * @param controlId only rows made stale by this entity; empty for any
-     * @param connectionId only rows of this connection; empty for any
-     * @param limit the most rows to return
-     * @return the rows, in asset_id order
+     * @param parentId the row key of the deleted row
+     * @param position the position of the delete the cascade began with; a row seen after it is left alone
+     * @param connectionId the connection of the row that delete named
+     * @param reached the last dependent dealt with; empty for none
+     * @param marks holds the run_id, deleted_at and observed_at every row marked gets
      */
-    List<Asset> stale(String controlId, String connectionId, int limit);
+    record Cascade(String parentId, long position, String connectionId, String reached, Asset marks) {
+    }
+
+    /**
+     * Stores what a cascade has still to mark under one row, replacing the
+     * entry of the same parent and position.
+     *
+     * @param cascade the entry
+     */
+    void putCascade(Cascade cascade);
+
+    /**
+     * Removes the entry of a parent and a position.
+     *
+     * @param cascade the entry
+     */
+    void removeCascade(Cascade cascade);
+
+    /**
+     * Reads the entry last added of the cascade that began at a position.
+     *
+     * @param position the position
+     * @return the entry, or null when the cascade has nothing left to mark
+     */
+    Cascade cascade(long position);
+
+    /**
+     * Reads the entries of one parent.
+     *
+     * @param parentId the row key of the parent
+     * @return the entries, by position
+     */
+    List<Cascade> cascades(String parentId);
+
+    /**
+     * Finds the cascades that have rows left to mark.
+     *
+     * @return the connection of each, by the position it began at
+     */
+    SortedMap<Long, String> cascades();
 
     /**
      * One row of a connection, at its row version.

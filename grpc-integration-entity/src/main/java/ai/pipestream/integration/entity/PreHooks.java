@@ -154,7 +154,7 @@ final class PreHooks {
         } catch (StatusRuntimeException e) {
             boolean late = e.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED;
             return outcome.setResult(late ? HookResult.HOOK_RESULT_TIMED_OUT : HookResult.HOOK_RESULT_FAILED)
-                    .setErrorMessage(late ? "no answer within " + timeout : e.getStatus().toString()).build();
+                    .setErrorMessage(late ? "no answer within " + timeout : e.getMessage()).build();
         } catch (Exception e) {
             throw new IllegalStateException("hook " + hook.getHookId() + " could not be called", e);
         } finally {

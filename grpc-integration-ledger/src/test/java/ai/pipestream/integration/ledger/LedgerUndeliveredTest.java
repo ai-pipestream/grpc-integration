@@ -16,6 +16,7 @@ import java.util.Set;
 
 import static ai.pipestream.integration.ledger.LedgerFixtures.access;
 import static ai.pipestream.integration.ledger.LedgerFixtures.asset;
+import static ai.pipestream.integration.ledger.LedgerFixtures.delete;
 import static ai.pipestream.integration.ledger.LedgerFixtures.ref;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
@@ -48,8 +49,8 @@ class LedgerUndeliveredTest {
         }
 
         @Override
-        public List<Asset> after(String assetId, ai.pipestream.integration.v1.ListAssetsRequest filter, int limit) {
-            List<Asset> page = super.after(assetId, filter, limit);
+        public List<Listed> after(String assetId, ai.pipestream.integration.v1.ListAssetsRequest filter, int limit) {
+            List<Listed> page = super.after(assetId, filter, limit);
             listed += page.size();
             return page;
         }
@@ -73,7 +74,7 @@ class LedgerUndeliveredTest {
     @BeforeEach
     void open() throws Exception {
         store = new CountingStore(openStore());
-        ledger = new Ledger(store, clock);
+        ledger = new Ledger(store, clock, Ledger.DEFAULT_BATCH_SIZE);
     }
 
     @AfterEach
@@ -151,7 +152,7 @@ class LedgerUndeliveredTest {
         acked(one, "b1");
         assertThat(due("b1")).isEmpty();
 
-        Asset deleted = ledger.delete(one.getRef(), "run-2", "", Optional.empty()).get(0).asset();
+        Asset deleted = delete(ledger, one.getRef(), "run-2", "", Optional.empty()).get(0).asset();
 
         assertThat(due("b1")).containsExactly(one.getRef());
         assertThat(due("b2")).isEmpty();
@@ -257,7 +258,7 @@ class LedgerUndeliveredTest {
         assertThat(due("plain")).isEmpty();
         assertThat(due("resolving", List.of(), 0, true)).isEmpty();
 
-        Asset refreshed = ledger.refreshAccess(Optional.of(ACL), "", 0).assets().get(0);
+        Asset refreshed = ledger.refreshAccess(Optional.of(ACL), "", 0, "").assets().get(0);
 
         assertThat(due("plain")).isEmpty();
         assertThat(mark("plain")).isEqualTo(refreshed.getRowVersion());

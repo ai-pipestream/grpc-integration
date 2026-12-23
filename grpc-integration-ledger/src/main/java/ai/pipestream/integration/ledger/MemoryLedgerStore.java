@@ -3,27 +3,78 @@ package ai.pipestream.integration.ledger;
 import ai.pipestream.integration.v1.Asset;
 import ai.pipestream.integration.v1.AssetStatus;
 import ai.pipestream.integration.v1.Checkpoint;
-import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.EntityRevision;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
+import java.util.NavigableSet;
 import java.util.Set;
+import java.util.SortedMap;
 import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
 /** A {@link LedgerStore} on the heap. Nothing survives the process. */
 final class MemoryLedgerStore implements LedgerStore {
 
+    /** Entries in order under keys; a key with no entry is dropped. */
+    private static final class Index<E> {
+
+        private final Map<List<String>, TreeSet<E>> entries = new HashMap<>();
+        private final Comparator<E> order;
+
+        Index(Comparator<E> order) {
+            this.order = order;
+        }
+
+        void add(List<String> key, E entry) {
+            entries.computeIfAbsent(key, added -> new TreeSet<>(order)).add(entry);
+        }
+
+        void remove(List<String> key, E entry) {
+            TreeSet<E> held = entries.get(key);
+            held.remove(entry);
+            if (held.isEmpty()) {
+                entries.remove(key);
+            }
+        }
+
+        NavigableSet<E> under(List<String> key) {
+            TreeSet<E> held = entries.get(key);
+            return held == null ? new TreeSet<>(order) : held;
+        }
+    }
+
+    /**
+     * An index entry at a position.
+     *
+     * @param controlId the entity the row's access names; empty in an index not kept by it
+     * @param position the row's seen_position or access_position
+     * @param assetId the row key
+     */
+    private record Placed(String controlId, long position, String assetId) {
+
+        static final Comparator<Placed> ORDER = Comparator.comparing(Placed::controlId, AssetIds.ORDER)
+                .thenComparingLong(Placed::position)
+                .thenComparing(Placed::assetId, AssetIds.ORDER);
+    }
+
     private final TreeMap<String, Asset> rows = new TreeMap<>(AssetIds.ORDER);
     private final Map<String, List<Asset>> history = new HashMap<>();
     private final Map<String, Checkpoint> checkpoints = new HashMap<>();
     private final Map<String, TreeMap<Long, String>> versions = new HashMap<>();
+    private final Index<String> selected = new Index<>(AssetIds.ORDER);
+    private final Index<Placed> placed = new Index<>(Placed.ORDER);
+    private final TreeMap<Long, LinkedHashMap<String, Cascade>> cascades = new TreeMap<>();
     private final Map<String, DeliveryMark> marks = new HashMap<>();
     private final ArrayDeque<Runnable> undo = new ArrayDeque<>();
     private long position;
@@ -64,8 +115,16 @@ final class MemoryLedgerStore implements LedgerStore {
         });
     }
 
-    /** Moves a row's entry in the row_version order of its connection. */
+    /** Moves a row's entries in the indexes. */
     private void index(Asset from, Asset to) {
+        if (from != null) {
+            selectors(from).forEach(key -> selected.remove(key, from.getAssetId()));
+            places(from, placed::remove);
+        }
+        if (to != null) {
+            selectors(to).forEach(key -> selected.add(key, to.getAssetId()));
+            places(to, placed::add);
+        }
         if (from != null && from.getRowVersion() > 0) {
             TreeMap<Long, String> ordered = versions.get(from.getRef().getConnectionId());
             ordered.remove(from.getRowVersion());
@@ -77,6 +136,56 @@ final class MemoryLedgerStore implements LedgerStore {
             versions.computeIfAbsent(to.getRef().getConnectionId(), key -> new TreeMap<>())
                     .put(to.getRowVersion(), to.getAssetId());
         }
+    }
+
+    /** The keys a list finds a row under. */
+    private static Set<List<String>> selectors(Asset row) {
+        String connectionId = row.getRef().getConnectionId();
+        Set<List<String>> keys = new HashSet<>();
+        keys.add(selector(Selection.By.CONNECTION, List.of(connectionId)));
+        keys.add(selector(Selection.By.KIND, List.of(connectionId, row.getRef().getKind())));
+        if (row.hasScope()) {
+            keys.add(selector(Selection.By.SCOPE, List.of(AssetIds.of(row.getScope()))));
+        }
+        for (EntityRevision source : row.getLineage().getDerivedFromList()) {
+            keys.add(selector(Selection.By.SOURCE, List.of(AssetIds.of(source.getRef()))));
+        }
+        for (String control : LedgerStore.controls(row.getAccess())) {
+            keys.add(selector(Selection.By.CONTROL, List.of(control)));
+        }
+        return keys;
+    }
+
+    private static List<String> selector(Selection.By by, List<String> key) {
+        List<String> selector = new ArrayList<>(List.of(by.name()));
+        selector.addAll(key);
+        return selector;
+    }
+
+    /** Hands over where a live row stands among those a reconcile and those a refresh of access looks for. */
+    private static void places(Asset row, BiConsumer<List<String>, Placed> each) {
+        if (row.getStatus() == AssetStatus.ASSET_STATUS_DELETED) {
+            return;
+        }
+        String id = row.getAssetId();
+        String connectionId = row.getRef().getConnectionId();
+        if (!row.hasLineage() && row.getSeenPosition() > 0) {
+            each.accept(unseenKey(connectionId, row.hasScope() ? AssetIds.of(row.getScope()) : "",
+                    row.getRef().getKind()), new Placed("", row.getSeenPosition(), id));
+        }
+        for (String control : LedgerStore.controls(row.getAccess())) {
+            Placed entry = new Placed(control, row.getAccessPosition(), id);
+            each.accept(guardedKey(""), entry);
+            each.accept(guardedKey(connectionId), entry);
+        }
+    }
+
+    private static List<String> unseenKey(String connectionId, String scopeId, String kind) {
+        return List.of("unseen", connectionId, scopeId, kind);
+    }
+
+    private static List<String> guardedKey(String connectionId) {
+        return List.of("guarded", connectionId);
     }
 
     @Override
@@ -132,59 +241,120 @@ final class MemoryLedgerStore implements LedgerStore {
     }
 
     @Override
-    public List<Asset> after(String assetId, ListAssetsRequest filter, int limit) {
-        List<Asset> page = new ArrayList<>();
-        for (Asset row : rows.tailMap(assetId, false).values()) {
-            if (page.size() == limit) {
-                break;
-            }
-            page.add(row);
+    public List<Listed> after(String assetId, ListAssetsRequest filter, int limit) {
+        Selection selection = Selection.of(filter, assetId);
+        if (selection.by() == Selection.By.ALL) {
+            return listed(between(rows.navigableKeySet(), selection), limit);
         }
-        return page;
+        TreeSet<String> merged = new TreeSet<>(AssetIds.ORDER);
+        for (List<String> key : selection.keys()) {
+            between(selected.under(selector(selection.by(), key)), selection).stream().limit(limit)
+                    .forEach(merged::add);
+        }
+        return listed(merged, limit);
+    }
+
+    private static NavigableSet<String> between(NavigableSet<String> ids, Selection selection) {
+        if (selection.to().isEmpty()) {
+            return ids.tailSet(selection.from(), false);
+        }
+        return AssetIds.ORDER.compare(selection.from(), selection.to()) >= 0 ? Collections.emptyNavigableSet()
+                : ids.subSet(selection.from(), false, selection.to(), false);
+    }
+
+    private List<Listed> listed(NavigableSet<String> ids, int limit) {
+        return ids.stream().limit(limit).map(id -> new Listed(id, rows.get(id))).toList();
     }
 
     @Override
-    public List<Asset> dependents(EntityRef parent) {
+    public List<String> dependents(String parentId, String assetId, int limit) {
+        TreeSet<String> merged = new TreeSet<>(AssetIds.ORDER);
+        for (Selection.By by : List.of(Selection.By.SCOPE, Selection.By.SOURCE)) {
+            selected.under(selector(by, List.of(parentId))).tailSet(assetId, false).stream().limit(limit)
+                    .forEach(merged::add);
+        }
+        return merged.stream().limit(limit).toList();
+    }
+
+    @Override
+    public List<Seen> unseen(String connectionId, String scopeId, String kind, long seenPosition,
+            long beginPosition, int limit) {
+        List<Seen> found = new ArrayList<>();
+        for (Placed entry : placed.under(unseenKey(connectionId, scopeId, kind))
+                .tailSet(new Placed("", seenPosition + 1, ""), true)) {
+            if (found.size() == limit || entry.position() >= beginPosition) {
+                break;
+            }
+            found.add(new Seen(entry.assetId(), entry.position()));
+        }
+        return found;
+    }
+
+    @Override
+    public List<Asset> guarded(String controlId, String connectionId, long position, int limit) {
         List<Asset> found = new ArrayList<>();
-        for (Asset row : rows.values()) {
-            if (live(row) && dependsOn(row, parent)) {
-                found.add(row);
+        for (Placed entry : placed.under(guardedKey(connectionId)).tailSet(new Placed(controlId, 0, ""), true)) {
+            if (found.size() == limit || !entry.controlId().equals(controlId) || entry.position() >= position) {
+                break;
+            }
+            found.add(rows.get(entry.assetId()));
+        }
+        return found;
+    }
+
+    @Override
+    public String nextControl(String connectionId, String controlId) {
+        Placed next = placed.under(guardedKey(connectionId)).higher(new Placed(controlId, Long.MAX_VALUE, ""));
+        return next == null ? null : next.controlId();
+    }
+
+    @Override
+    public void putCascade(Cascade cascade) {
+        LinkedHashMap<String, Cascade> entries =
+                cascades.computeIfAbsent(cascade.position(), key -> new LinkedHashMap<>());
+        Cascade before = entries.put(cascade.parentId(), cascade);
+        undo.push(() -> keep(before, cascade));
+    }
+
+    @Override
+    public void removeCascade(Cascade cascade) {
+        Cascade before = cascades.get(cascade.position()).get(cascade.parentId());
+        keep(null, cascade);
+        undo.push(() -> keep(before, cascade));
+    }
+
+    /** Makes {@code entry} the one held in the place of {@code replaced}; null holds none there. */
+    private void keep(Cascade entry, Cascade replaced) {
+        LinkedHashMap<String, Cascade> entries =
+                cascades.computeIfAbsent(replaced.position(), key -> new LinkedHashMap<>());
+        restore(entries, replaced.parentId(), entry);
+        if (entries.isEmpty()) {
+            cascades.remove(replaced.position());
+        }
+    }
+
+    @Override
+    public Cascade cascade(long position) {
+        LinkedHashMap<String, Cascade> entries = cascades.get(position);
+        return entries == null ? null : entries.lastEntry().getValue();
+    }
+
+    @Override
+    public List<Cascade> cascades(String parentId) {
+        List<Cascade> found = new ArrayList<>();
+        for (Map<String, Cascade> entries : cascades.values()) {
+            Cascade entry = entries.get(parentId);
+            if (entry != null) {
+                found.add(entry);
             }
         }
         return found;
     }
 
     @Override
-    public List<Asset> unseen(String connectionId, Set<String> kinds, Optional<EntityRef> scope,
-            long beginPosition) {
-        List<Asset> found = new ArrayList<>();
-        for (Asset row : rows.values()) {
-            boolean inScope = scope.isPresent()
-                    ? row.hasScope() && row.getScope().equals(scope.get())
-                    : !row.hasScope();
-            if (live(row) && inScope && !row.hasLineage()
-                    && row.getRef().getConnectionId().equals(connectionId)
-                    && kinds.contains(row.getRef().getKind())
-                    && row.getSeenPosition() < beginPosition) {
-                found.add(row);
-            }
-        }
-        return found;
-    }
-
-    @Override
-    public List<Asset> stale(String controlId, String connectionId, int limit) {
-        List<Asset> found = new ArrayList<>();
-        for (Asset row : rows.values()) {
-            if (found.size() == limit) {
-                break;
-            }
-            if (live(row) && row.hasAccess()
-                    && (connectionId.isEmpty() || row.getRef().getConnectionId().equals(connectionId))
-                    && isStale(row, controlId)) {
-                found.add(row);
-            }
-        }
+    public SortedMap<Long, String> cascades() {
+        SortedMap<Long, String> found = new TreeMap<>();
+        cascades.forEach((position, entries) -> found.put(position, entries.lastEntry().getValue().connectionId()));
         return found;
     }
 
@@ -224,34 +394,5 @@ final class MemoryLedgerStore implements LedgerStore {
 
     @Override
     public void close() {
-    }
-
-    private static boolean live(Asset row) {
-        return row.getStatus() != AssetStatus.ASSET_STATUS_DELETED;
-    }
-
-    private static boolean dependsOn(Asset row, EntityRef parent) {
-        if (row.hasScope() && row.getScope().equals(parent)) {
-            return true;
-        }
-        for (EntityRevision source : row.getLineage().getDerivedFromList()) {
-            if (source.getRef().equals(parent)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private boolean isStale(Asset row, String onlyControl) {
-        for (String control : LedgerStore.controls(row.getAccess())) {
-            if (!onlyControl.isEmpty() && !onlyControl.equals(control)) {
-                continue;
-            }
-            Asset guard = rows.get(control);
-            if (guard != null && guard.getChangePosition() > row.getAccessPosition()) {
-                return true;
-            }
-        }
-        return false;
     }
 }

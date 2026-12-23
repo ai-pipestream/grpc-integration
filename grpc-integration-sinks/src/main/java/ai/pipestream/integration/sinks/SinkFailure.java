@@ -32,6 +32,17 @@ final class SinkFailure extends Exception {
     }
 
     /**
+     * Describes what a store, a client or a sink threw, for a status description.
+     *
+     * @param failure what was thrown
+     * @return the name of its class without the package, followed by its message when it has one
+     */
+    static String describe(Throwable failure) {
+        String name = failure.getClass().getSimpleName();
+        return failure.getMessage() == null ? name : name + ": " + failure.getMessage();
+    }
+
+    /**
      * The status answered.
      *
      * @return the status

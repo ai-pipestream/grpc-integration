@@ -151,10 +151,10 @@ class GrpcTransportSecurityTest {
     @Test
     void aTlsChannelThatDoesNotTrustTheServersAuthorityFailsAndSendsItNothing() throws Exception {
         int port = serve(tokenServer("one"));
-        Map<String, String> jvmTrust = Map.of(GrpcTransport.ENV_CALL_TOKEN, "one");
+        Map<String, String> token = Map.of(GrpcTransport.ENV_CALL_TOKEN, "one");
 
-        assertThat(refused(jvmTrust, port).getCode()).isEqualTo(Status.Code.UNAVAILABLE);
-        assertThat(refused(trusting(jvmTrust, stranger), port).getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+        assertThat(refused(Map.of(), port).getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+        assertThat(refused(trusting(token, stranger), port).getCode()).isEqualTo(Status.Code.UNAVAILABLE);
         assertThat(authorizations).isEmpty();
     }
 

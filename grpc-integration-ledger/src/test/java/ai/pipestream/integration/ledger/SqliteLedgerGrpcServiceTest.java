@@ -13,6 +13,6 @@ class SqliteLedgerGrpcServiceTest extends LedgerGrpcServiceTest {
 
     @Override
     Ledger open(InstantSource clock) throws Exception {
-        return Ledger.open("jdbc:sqlite:" + directory.resolve("ledger.db"), clock);
+        return Ledger.open("jdbc:sqlite:" + directory.resolve("ledger.db"), clock, Ledger.DEFAULT_BATCH_SIZE);
     }
 }

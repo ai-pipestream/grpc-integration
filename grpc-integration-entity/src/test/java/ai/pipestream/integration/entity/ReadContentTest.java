@@ -113,6 +113,8 @@ class ReadContentTest {
     static final class ContentConnector extends ConnectorServiceGrpc.ConnectorServiceImplBase {
 
         final List<FetchRequest> fetches = new CopyOnWriteArrayList<>();
+        /** The size of the chunks a Fetch sends. */
+        volatile int chunk = CHUNK;
         final Map<String, Upstream> upstream = new ConcurrentHashMap<>();
         volatile List<ExtractEvent> extractFrames = List.of();
 
@@ -158,13 +160,13 @@ class ReadContentTest {
             }
             observer.onNext(frame(FetchFrame.newBuilder().setEntity(held.entity())));
             int chunks = 0;
-            for (int from = 0; from < held.bytes().size(); from += CHUNK) {
+            for (int from = 0; from < held.bytes().size(); from += chunk) {
                 if (held.failAfterChunks() > 0 && chunks == held.failAfterChunks()) {
                     observer.onError(Status.UNAVAILABLE.withDescription("upstream went away").asRuntimeException());
                     return;
                 }
                 observer.onNext(frame(FetchFrame.newBuilder().setContentChunk(held.bytes()
-                        .substring(from, Math.min(held.bytes().size(), from + CHUNK)))));
+                        .substring(from, Math.min(held.bytes().size(), from + chunk)))));
                 chunks++;
             }
             if (held.completed()) {
@@ -348,6 +350,29 @@ class ReadContentTest {
     }
 
     @Test
+    void aLargeChunkOfTheConnectorIsPassedOnInChunksOfAtMost64KiB() {
+        connector.chunk = 300_000;
+        ByteString bytes = bytes(700_000, 5);
+        Asset row = recorded(file("F1", 1, bytes), bytes);
+        ReadContentRequest.Builder request = revision(row.getRef(), row.getRevisionId());
+        List<Integer> sizes = new ArrayList<>();
+        ByteString read = ByteString.EMPTY;
+
+        Iterator<ReadContentResponse> frames = core.stub.readContent(request.clone().setOffset(10).build());
+        while (frames.hasNext()) {
+            ReadContentResponse frame = frames.next();
+            if (frame.hasChunk()) {
+                sizes.add(frame.getChunk().size());
+                read = read.concat(frame.getChunk());
+            }
+        }
+
+        assertThat(read).isEqualTo(bytes.substring(10));
+        assertThat(sizes).allMatch(size -> size > 0 && size <= 64 * 1024);
+        assertThat(sizes).hasSize(12);
+    }
+
+    @Test
     void offsetAndLengthSelectARangeAcrossTheConnectorsChunks() {
         ByteString bytes = bytes(4500, 2);
         Asset row = recorded(file("F1", 1, bytes), bytes);
@@ -452,6 +477,63 @@ class ReadContentTest {
 
         assertThat(read.failure()).isNull();
         assertThat(read.bytes()).isEqualTo(bytes);
+    }
+
+    /** A file with a content revision of the source and no digest. */
+    private static Entity tagged(long seconds, String contentRevisionId, ByteString bytes) {
+        Entity file = file("F1", seconds, bytes);
+        return file.toBuilder().setContentRevisionId(contentRevisionId)
+                .setContent(file.getContent().toBuilder().clearSha256()).build();
+    }
+
+    @Test
+    void aPastRevisionRecordedWithTheContentRevisionOfTheCurrentOneIsReadAsTheCurrentOne() throws Exception {
+        ByteString bytes = bytes(2000, 30);
+        Asset old = recorded(tagged(1, "ctag-1", bytes), bytes);
+        Asset current = recorded(tagged(2, "ctag-1", bytes), bytes);
+        connector.fetches.clear();
+
+        Read byRevision = read(revision(old.getRef(), old.getRevisionId()));
+        Read byClaimCheck = read(claimCheck(old).setOffset(500).setLength(1000));
+
+        assertThat(current.getRevisionId()).isNotEqualTo(old.getRevisionId());
+        assertThat(byRevision.failure()).isNull();
+        assertThat(byRevision.bytes()).isEqualTo(bytes);
+        assertThat(byRevision.header()).isEqualTo(Content.newBuilder().setMediaType("application/pdf")
+                .setSizeBytes(2000).build());
+        assertThat(byClaimCheck.bytes()).isEqualTo(bytes.substring(500, 1500));
+        assertThat(connector.fetches).extracting(FetchRequest::getRevisionId).containsExactly("", "");
+
+        ByteString changed = bytes(2000, 31);
+        Asset next = recorded(tagged(3, "ctag-2", changed), changed);
+        connector.fetches.clear();
+        Read afterAChange = read(claimCheck(old));
+        assertThat(afterAChange.code()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+        assertThat(afterAChange.errorInfo().getReason()).isEqualTo("CONTENT_UNAVAILABLE");
+        assertThat(afterAChange.errorInfo().getMetadataMap()).containsEntry("current_revision_id",
+                next.getRevisionId());
+        assertThat(read(claimCheck(current)).code()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+        assertThat(connector.fetches).isEmpty();
+    }
+
+    @Test
+    void aPastRevisionRecordedWithTheDigestOfTheCurrentOneIsReadAsTheCurrentOne() throws Exception {
+        ByteString bytes = bytes(2000, 32);
+        Asset old = recorded(file("F1", 1, bytes), bytes);
+        Asset current = recorded(file("F1", 2, bytes), bytes);
+
+        Read read = read(claimCheck(old));
+
+        assertThat(current.getRevisionId()).isNotEqualTo(old.getRevisionId());
+        assertThat(read.failure()).isNull();
+        assertThat(read.bytes()).isEqualTo(bytes);
+
+        record(delete(old.getRef()));
+        connector.fetches.clear();
+        Read deleted = read(claimCheck(old));
+        assertThat(deleted.code()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+        assertThat(deleted.errorInfo().getReason()).isEqualTo("CONTENT_UNAVAILABLE");
+        assertThat(connector.fetches).isEmpty();
     }
 
     @Test

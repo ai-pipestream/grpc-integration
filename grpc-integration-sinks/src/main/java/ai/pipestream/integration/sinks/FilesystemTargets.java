@@ -47,8 +47,8 @@ final class FilesystemTargets implements OutputTargets {
     @Override
     public Status status(Exception failure) {
         if (failure instanceof AccessDeniedException) {
-            return Status.PERMISSION_DENIED.withDescription(failure.toString()).withCause(failure);
+            return Status.PERMISSION_DENIED.withDescription(SinkFailure.describe(failure)).withCause(failure);
         }
-        return Status.UNAVAILABLE.withDescription(failure.toString()).withCause(failure);
+        return Status.UNAVAILABLE.withDescription(SinkFailure.describe(failure)).withCause(failure);
     }
 }

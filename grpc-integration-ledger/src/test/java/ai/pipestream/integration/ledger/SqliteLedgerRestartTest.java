@@ -20,10 +20,13 @@ import java.util.Optional;
 
 import static ai.pipestream.integration.ledger.LedgerFixtures.access;
 import static ai.pipestream.integration.ledger.LedgerFixtures.asset;
+import static ai.pipestream.integration.ledger.LedgerFixtures.delete;
 import static ai.pipestream.integration.ledger.LedgerFixtures.derived;
+import static ai.pipestream.integration.ledger.LedgerFixtures.reconcile;
 import static ai.pipestream.integration.ledger.LedgerFixtures.ref;
 import static ai.pipestream.integration.ledger.LedgerFixtures.time;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** What a ledger kept in SQLite holds after the process stops and starts again. */
 class SqliteLedgerRestartTest {
@@ -42,7 +45,7 @@ class SqliteLedgerRestartTest {
 
     @BeforeEach
     void open() throws Exception {
-        ledger = Ledger.open("jdbc:sqlite:" + directory.resolve("ledger.db"), clock);
+        ledger = Ledger.open("jdbc:sqlite:" + directory.resolve("ledger.db"), clock, Ledger.DEFAULT_BATCH_SIZE);
     }
 
     @AfterEach
@@ -83,7 +86,7 @@ class SqliteLedgerRestartTest {
         ledger.recordDelivery(OTHER, "b1", row(OTHER).getRowVersion(), Optional.empty(), "refused");
         ledger.recordHookRun(PAGE, HookRun.newBuilder().setHookId("parse").setHookVersion("1")
                 .setRevisionId("2").build(), 0);
-        ledger.delete(OTHER, "run-2", "", Optional.of(time(300)));
+        delete(ledger, OTHER, "run-2", "", Optional.of(time(300)));
         Checkpoint checkpoint = ledger.putCheckpoint(Checkpoint.newBuilder()
                 .setConnectionId("c1").setRunId("run-1")
                 .addCursors(ScopeCursor.newBuilder().setCursor("all"))
@@ -117,7 +120,7 @@ class SqliteLedgerRestartTest {
         record(asset(SPACE, "1").setRunId("run-2"));
 
         restart();
-        List<Ledger.Deleted> marked = ledger.reconcile("c1", "run-2", List.of("space"),
+        List<Ledger.Deleted> marked = reconcile(ledger, "c1", "run-2", List.of("space"),
                 Optional.empty(), begin, Optional.empty());
 
         assertThat(marked).extracting(deleted -> deleted.asset().getRef())
@@ -131,20 +134,20 @@ class SqliteLedgerRestartTest {
         record(asset(PAGE, "1").setAccess(access(ACL)));
         record(asset(OTHER, "1").setAccess(access(ACL)));
         record(asset(ACL, "2"));
-        ledger.refreshAccess(Optional.of(ACL), "", 1);
+        ledger.refreshAccess(Optional.of(ACL), "", 1, "");
 
         restart();
-        Ledger.Refreshed rest = ledger.refreshAccess(Optional.empty(), "c1", 0);
+        Ledger.Refreshed rest = ledger.refreshAccess(Optional.empty(), "c1", 0, "");
 
         assertThat(rest.assets()).extracting(Asset::getRef).containsExactly(OTHER);
         assertThat(due("b1", true)).contains(PAGE, OTHER);
-        assertThat(ledger.refreshAccess(Optional.empty(), "c1", 0).assets()).isEmpty();
+        assertThat(ledger.refreshAccess(Optional.empty(), "c1", 0, "").assets()).isEmpty();
     }
 
     @Test
     void aLateObservationIsStillLateAndAGuardStillStaleAfterTheRestart() throws Exception {
         record(asset(PAGE, "2").setObservedAt(time(200)));
-        ledger.delete(PAGE, "run-2", "", Optional.of(time(300)));
+        delete(ledger, PAGE, "run-2", "", Optional.of(time(300)));
         Asset revived = record(asset(PAGE, "3").setObservedAt(time(400)));
 
         restart();
@@ -157,5 +160,31 @@ class SqliteLedgerRestartTest {
         assertThat(row(PAGE).getRevisionId()).isEqualTo("3");
         assertThat(revived.getDeletedPosition()).isPositive();
         assertThat(startedBeforeTheDelete.recorded()).isFalse();
+    }
+
+    @Test
+    void aCascadeCutShortByTheRestartIsFinishedByIt() throws Exception {
+        record(asset(SPACE, "1"));
+        record(asset(PAGE, "1").setScope(SPACE));
+        record(derived(TEXT, "t1", PAGE, "1"));
+        record(asset(OTHER, "1").setScope(SPACE));
+        ledger.close();
+        HoldingStore failing = new HoldingStore(
+                SqliteLedgerStore.open("jdbc:sqlite:" + directory.resolve("ledger.db")));
+        ledger = new Ledger(failing, clock, 1);
+        failing.failAfter(2);
+        assertThatThrownBy(() -> delete(ledger, SPACE, "run-2", "", Optional.of(time(300))))
+                .hasMessage("the disk is full");
+        assertThat(row(PAGE).getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_DELETED);
+        assertThat(row(TEXT).getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_PENDING);
+        assertThat(row(OTHER).getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_PENDING);
+
+        restart();
+
+        assertThat(List.of(TEXT, OTHER)).allSatisfy(ref -> {
+            assertThat(row(ref).getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_DELETED);
+            assertThat(row(ref).getRunId()).isEqualTo("run-2");
+            assertThat(row(ref).getObservedAt()).isEqualTo(time(300));
+        });
     }
 }

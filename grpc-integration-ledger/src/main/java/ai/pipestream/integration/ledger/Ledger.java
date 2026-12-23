@@ -7,6 +7,7 @@ import ai.pipestream.integration.v1.Checkpoint;
 import ai.pipestream.integration.v1.DeliveryAck;
 import ai.pipestream.integration.v1.EntityAccess;
 import ai.pipestream.integration.v1.EntityRef;
+import ai.pipestream.integration.v1.EntityRevision;
 import ai.pipestream.integration.v1.HookRun;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.ScopeCursor;
@@ -26,9 +27,15 @@ import java.security.NoSuchAlgorithmException;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.time.InstantSource;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -41,24 +48,41 @@ import java.util.function.Supplier;
 
 /**
  * The ledger: rows, their history, checkpoints and the one sequence of
- * positions, with the rules of {@code LedgerWriteService}. Every call is
- * atomic. What it holds lives in a {@link LedgerStore}.
+ * positions, with the rules of {@code LedgerWriteService}. What it holds
+ * lives in a {@link LedgerStore}, which one call at a time has under a
+ * lock. A call that has more rows to read or to change than the batch size
+ * does so in several holds of the lock, each stored together or not at all,
+ * and calls that wait get the lock in between, in the order they came.
  */
 public final class Ledger implements AutoCloseable {
 
-    /** Rows a page holds when the request names no size. */
-    private static final int DEFAULT_PAGE_SIZE = 500;
+    /** Rows read or changed in one hold of the lock when no batch size is given. */
+    public static final int DEFAULT_BATCH_SIZE = 500;
 
     private final InstantSource clock;
     private final LedgerStore store;
-    private final ReentrantLock lock = new ReentrantLock();
+    private final int batchSize;
+    private final ReentrantLock lock = new ReentrantLock(true);
     private final CopyOnWriteArrayList<Consumer<Asset>> watchers = new CopyOnWriteArrayList<>();
+    private final Map<Long, Cascading> cascading = new TreeMap<>();
     private final List<Asset> unpublished = new ArrayList<>();
+    private final List<Runnable> onceStored = new ArrayList<>();
+    private final List<Asset> withoutCursor = new ArrayList<>();
     private StatusRuntimeException refusal;
 
     /** Creates an empty in-memory ledger on the system clock. Nothing survives the process. */
     public Ledger() {
-        this(InstantSource.system());
+        this(DEFAULT_BATCH_SIZE);
+    }
+
+    /**
+     * Creates an empty in-memory ledger on the system clock. Nothing survives the process.
+     *
+     * @param batchSize the most rows one hold of the ledger's lock reads or changes
+     * @throws IllegalArgumentException when the batch size is less than 1
+     */
+    public Ledger(int batchSize) {
+        this(new MemoryLedgerStore(), InstantSource.system(), batchSize);
     }
 
     /**
@@ -67,7 +91,7 @@ public final class Ledger implements AutoCloseable {
      * @param clock source of the timestamps the ledger fills
      */
     public Ledger(InstantSource clock) {
-        this(new MemoryLedgerStore(), clock);
+        this(new MemoryLedgerStore(), clock, DEFAULT_BATCH_SIZE);
     }
 
     /**
@@ -79,16 +103,57 @@ public final class Ledger implements AutoCloseable {
      * @throws SQLException when the database cannot be opened
      */
     public static Ledger open(String jdbcUrl) throws SQLException {
-        return open(jdbcUrl, InstantSource.system());
+        return open(jdbcUrl, DEFAULT_BATCH_SIZE);
     }
 
-    static Ledger open(String jdbcUrl, InstantSource clock) throws SQLException {
-        return new Ledger(SqliteLedgerStore.open(jdbcUrl), clock);
+    /**
+     * Opens a ledger kept in a SQLite database, creating its tables when
+     * the database is new. What was recorded before is there again, and the
+     * cascades of deletes that were cut short are finished.
+     *
+     * @param jdbcUrl {@code jdbc:sqlite:<file>}
+     * @param batchSize the most rows one hold of the ledger's lock reads or changes
+     * @return the ledger, on the system clock
+     * @throws SQLException when the database cannot be opened
+     * @throws IllegalArgumentException when the batch size is less than 1
+     */
+    public static Ledger open(String jdbcUrl, int batchSize) throws SQLException {
+        return open(jdbcUrl, InstantSource.system(), batchSize);
     }
 
-    Ledger(LedgerStore store, InstantSource clock) {
+    static Ledger open(String jdbcUrl, InstantSource clock, int batchSize) throws SQLException {
+        LedgerStore store = SqliteLedgerStore.open(jdbcUrl);
+        try {
+            return new Ledger(store, clock, batchSize);
+        } catch (RuntimeException e) {
+            store.close();
+            throw e;
+        }
+    }
+
+    /** Opens the ledger over a store and finishes the cascades it holds. */
+    Ledger(LedgerStore store, InstantSource clock, int batchSize) {
         this.store = Objects.requireNonNull(store, "store");
         this.clock = Objects.requireNonNull(clock, "clock");
+        if (batchSize < 1) {
+            throw new IllegalArgumentException("batchSize must be positive");
+        }
+        this.batchSize = batchSize;
+        read(store::cascades).forEach((position, connectionId) ->
+                cascading.put(position, new Cascading(position, connectionId, null)));
+        for (String connectionId : cascading.values().stream().map(Cascading::connectionId).distinct().toList()) {
+            sweep(connectionId, (sweep, left) -> 0, marked -> { });
+        }
+    }
+
+    /** The most rows one hold of the lock reads or changes. */
+    int batchSize() {
+        return batchSize;
+    }
+
+    /** The rows a page takes in one hold of the lock: the size asked for, at most the batch size. */
+    private int inOneHold(int pageSize) {
+        return pageSize > 0 ? Math.min(pageSize, batchSize) : batchSize;
     }
 
     /** Releases the store. */
@@ -103,15 +168,19 @@ public final class Ledger implements AutoCloseable {
     }
 
     /**
-     * Runs one write call: its changes are stored together or not at all,
-     * and watchers hear of them only once they are stored.
+     * Holds the lock for one write: its changes are stored together or not
+     * at all, and watchers hear of them only once they are stored.
      */
     private <T> T write(Supplier<T> work) {
         lock.lock();
         try {
-            unpublished.clear();
-            refusal = null;
-            T result = store.atomic(work);
+            forget();
+            T result = store.atomic(() -> {
+                T done = work.get();
+                dropCursors();
+                return done;
+            });
+            onceStored.forEach(Runnable::run);
             for (Asset row : unpublished) {
                 for (Consumer<Asset> watcher : watchers) {
                     watcher.accept(row);
@@ -122,10 +191,17 @@ public final class Ledger implements AutoCloseable {
             }
             return result;
         } finally {
-            unpublished.clear();
-            refusal = null;
+            forget();
             lock.unlock();
         }
+    }
+
+    /** Clears what one write collects until it is stored. */
+    private void forget() {
+        unpublished.clear();
+        onceStored.clear();
+        withoutCursor.clear();
+        refusal = null;
     }
 
     private <T> T read(Supplier<T> work) {
@@ -151,7 +227,7 @@ public final class Ledger implements AutoCloseable {
     }
 
     /** One page of refreshed rows. */
-    record Refreshed(List<Asset> assets, boolean more) {
+    record Refreshed(List<Asset> assets, String nextPageToken) {
     }
 
     /** A checkpoint after a merge, with the scopes whose cursor was left out. */
@@ -186,14 +262,15 @@ public final class Ledger implements AutoCloseable {
         incoming.getLineage().getDerivedFromList().forEach(source -> AssetIds.of(source.getRef()));
         LedgerStore.controls(incoming.getAccess());
         return write(() -> {
+            Asset row = current(id);
+            boolean staleSource = guard.isPresent() && staleSource(guard.get());
             long at = store.nextPosition();
             Timestamp now = now();
-            Asset row = store.row(id);
             if (row != null) {
                 row = seen(row, incoming.getRunId(), at, now);
                 store.put(row);
             }
-            if (guard.isPresent() && staleSource(guard.get())) {
+            if (staleSource) {
                 store.remember(incoming);
                 if (row != null) {
                     publish(row);
@@ -204,12 +281,17 @@ public final class Ledger implements AutoCloseable {
                 Asset created = withAccess(fresh(null, incoming, id, at, now), incoming, at).asset();
                 return stored(created);
             }
+            boolean deleted = row.getStatus() == AssetStatus.ASSET_STATUS_DELETED;
+            if (!deleted && !row.getRevisionId().isEmpty() && otherSources(row, incoming)) {
+                publish(row);
+                refusal = LedgerErrors.lineageConflict(id, row.getLineage().getDerivedFromList());
+                return null;
+            }
             if (isLate(incoming, row)) {
                 store.remember(incoming);
                 publish(row);
                 return new Recorded(row, false, false, true, false);
             }
-            boolean deleted = row.getStatus() == AssetStatus.ASSET_STATUS_DELETED;
             boolean sameRevision = !deleted && row.getRevisionId().equals(incoming.getRevisionId());
             if (deleted || !sameRevision || (row.getPartial() && !incoming.getPartial())) {
                 Asset written = withAccess(fresh(row, incoming, id, at, now), incoming, at).asset();
@@ -241,7 +323,7 @@ public final class Ledger implements AutoCloseable {
     boolean markSeen(EntityRef ref, String runId) {
         String id = AssetIds.of(ref);
         return write(() -> {
-            Asset row = store.row(id);
+            Asset row = current(id);
             if (row == null || row.getStatus() == AssetStatus.ASSET_STATUS_DELETED) {
                 return false;
             }
@@ -252,72 +334,95 @@ public final class Ledger implements AutoCloseable {
         });
     }
 
-    /** Refreshes the stale rows one control guards, or all of a connection. */
-    Refreshed refreshAccess(Optional<EntityRef> control, String connectionId, int pageSize) {
-        String controlId = control.map(AssetIds::of).orElse("");
+    /**
+     * Refreshes the stale rows one control guards, or all of a connection, a
+     * page in one hold of the lock. The token names the control to go on with.
+     */
+    Refreshed refreshAccess(Optional<EntityRef> control, String connectionId, int pageSize, String pageToken) {
+        String only = control.map(AssetIds::of).orElse("");
         if (control.isEmpty() && connectionId.isEmpty()) {
             throw LedgerErrors.invalid("connection_id is required when control is unset");
         }
-        int limit = pageSize > 0 ? pageSize : DEFAULT_PAGE_SIZE;
+        String guarded = control.isPresent() ? "" : connectionId;
+        int limit = inOneHold(pageSize);
         return write(() -> {
-            List<Asset> stale = store.stale(controlId, control.isPresent() ? "" : connectionId,
-                    limit + 1);
             List<Asset> refreshed = new ArrayList<>();
-            for (Asset row : stale.subList(0, Math.min(limit, stale.size()))) {
-                long at = store.nextPosition();
-                Asset next = row.toBuilder().setRowVersion(at).setAccessPosition(at).build();
-                store.put(next);
-                publish(next);
-                refreshed.add(next);
+            String controlId = !only.isEmpty() ? only
+                    : pageToken.isEmpty() ? store.nextControl(guarded, "") : pageToken;
+            int left = limit;
+            while (controlId != null && left > 0) {
+                Asset row = store.row(controlId);
+                List<Asset> stale = store.guarded(controlId, guarded, row == null ? 0 : row.getChangePosition(),
+                        left + 1);
+                for (Asset found : stale.subList(0, Math.min(left, stale.size()))) {
+                    refreshed.add(refreshed(found));
+                }
+                if (stale.size() > left) {
+                    break;
+                }
+                left -= Math.max(1, stale.size());
+                controlId = only.isEmpty() ? store.nextControl(guarded, controlId) : null;
             }
-            return new Refreshed(refreshed, stale.size() > limit);
+            return new Refreshed(refreshed, controlId == null ? "" : controlId);
         });
     }
 
-    /** Marks one row deleted, with the cascades. */
-    List<Deleted> delete(EntityRef ref, String runId, String cursor, Optional<Timestamp> observedAt) {
+    private Asset refreshed(Asset row) {
+        long at = store.nextPosition();
+        Asset next = row.toBuilder().setRowVersion(at).setAccessPosition(at).build();
+        store.put(next);
+        publish(next);
+        return next;
+    }
+
+    /** Marks one row deleted, with the cascades, and hands over each row marked once it is stored. */
+    void delete(EntityRef ref, String runId, String cursor, Optional<Timestamp> observedAt,
+            Consumer<Deleted> answer) {
         String id = AssetIds.of(ref);
-        return write(() -> {
-            Asset row = store.row(id);
-            Timestamp now = now();
-            if (row == null) {
-                if (observedAt.isPresent()) {
-                    long at = store.nextPosition();
-                    store.put(Asset.newBuilder()
-                            .setAssetId(id)
-                            .setRef(ref)
-                            .setPhase(AssetPhase.ASSET_PHASE_DELETE)
-                            .setStatus(AssetStatus.ASSET_STATUS_DELETED)
-                            .setRunId(runId)
-                            .setCursor(cursor)
-                            .setDeletedAt(now)
-                            .setObservedAt(observedAt.get())
-                            .setRowVersion(at)
-                            .setChangePosition(at)
-                            .setDeletedPosition(at)
-                            .build());
-                }
-                return List.<Deleted>of();
+        Iterator<String> named = List.of(id).iterator();
+        sweep(ref.getConnectionId(), (sweep, left) -> {
+            if (!named.hasNext()) {
+                return 0;
             }
-            if (row.getStatus() == AssetStatus.ASSET_STATUS_DELETED) {
+            Asset row = current(named.next());
+            if (row == null) {
+                observedAt.ifPresent(at -> store.put(neverHeld(ref, runId, cursor, at)));
+            } else if (row.getStatus() == AssetStatus.ASSET_STATUS_DELETED) {
                 if (observedAt.isPresent() && later(observedAt.get(), row)) {
                     store.put(row.toBuilder().setObservedAt(observedAt.get()).build());
                 }
-                return List.<Deleted>of();
+            } else if (observedAt.isEmpty() || !row.hasObservedAt()
+                    || compare(observedAt.get(), row.getObservedAt()) >= 0) {
+                begin(sweep, row, cursor, marks(runId, observedAt));
             }
-            if (observedAt.isPresent() && row.hasObservedAt()
-                    && compare(observedAt.get(), row.getObservedAt()) < 0) {
-                return List.<Deleted>of();
-            }
-            List<Deleted> marked = new ArrayList<>();
-            cascade(row, false, runId, cursor, observedAt, now, marked);
-            return marked;
-        });
+            return 1;
+        }, answer);
     }
 
-    /** Marks the rows a sweep listed in full and no run has seen since. */
-    List<Deleted> reconcile(String connectionId, String runId, List<String> kinds,
-            Optional<EntityRef> scope, long beginPosition, Optional<Timestamp> observedAt) {
+    /** The DELETED row of an entity the ledger held no row for. */
+    private Asset neverHeld(EntityRef ref, String runId, String cursor, Timestamp observedAt) {
+        long at = store.nextPosition();
+        return Asset.newBuilder()
+                .setAssetId(AssetIds.of(ref))
+                .setRef(ref)
+                .setPhase(AssetPhase.ASSET_PHASE_DELETE)
+                .setStatus(AssetStatus.ASSET_STATUS_DELETED)
+                .setRunId(runId)
+                .setCursor(cursor)
+                .setDeletedAt(now())
+                .setObservedAt(observedAt)
+                .setRowVersion(at)
+                .setChangePosition(at)
+                .setDeletedPosition(at)
+                .build();
+    }
+
+    /**
+     * Marks the rows a sweep listed in full and no run has seen since, and
+     * hands over each row marked once it is stored.
+     */
+    void reconcile(String connectionId, String runId, List<String> kinds, Optional<EntityRef> scope,
+            long beginPosition, Optional<Timestamp> observedAt, Consumer<Deleted> answer) {
         if (connectionId.isEmpty()) {
             throw LedgerErrors.invalid("connection_id is required");
         }
@@ -327,20 +432,8 @@ public final class Ledger implements AutoCloseable {
         if (beginPosition <= 0) {
             throw LedgerErrors.invalid("begin_position is required");
         }
-        Set<String> wanted = Set.copyOf(kinds);
-        scope.ifPresent(AssetIds::of);
-        return write(() -> {
-            Timestamp now = now();
-            List<Deleted> marked = new ArrayList<>();
-            for (Asset candidate : store.unseen(connectionId, wanted, scope, beginPosition)) {
-                Asset row = store.row(candidate.getAssetId());
-                if (row.getStatus() != AssetStatus.ASSET_STATUS_DELETED && !receiptOnly(row)
-                        && row.getSeenPosition() < beginPosition) {
-                    cascade(row, false, runId, "", observedAt, now, marked);
-                }
-            }
-            return marked;
-        });
+        sweep(connectionId, new Unseen(connectionId, scope.map(AssetIds::of).orElse(""),
+                List.copyOf(new LinkedHashSet<>(kinds)), beginPosition, runId, observedAt), answer);
     }
 
     /** Merges a pass's cursors into the checkpoint of its connection. */
@@ -356,6 +449,12 @@ public final class Ledger implements AutoCloseable {
         }
         incoming.getCursorsList().forEach(Ledger::scopeKey);
         return write(() -> {
+            Map<String, Asset> scopes = new HashMap<>();
+            for (ScopeCursor cursor : incoming.getCursorsList()) {
+                String key = scopeKey(cursor);
+                scopes.put(key, key.isEmpty() ? null : current(key));
+            }
+            dropCursors();
             Checkpoint stored = store.checkpoint(incoming.getConnectionId());
             TreeMap<String, ScopeCursor> cursors = new TreeMap<>(AssetIds.ORDER);
             if (stored != null) {
@@ -364,7 +463,7 @@ public final class Ledger implements AutoCloseable {
             List<EntityRef> skipped = new ArrayList<>();
             for (ScopeCursor cursor : incoming.getCursorsList()) {
                 String key = scopeKey(cursor);
-                Asset scopeRow = key.isEmpty() ? null : store.row(key);
+                Asset scopeRow = scopes.get(key);
                 if (scopeRow != null && scopeRow.getDeletedPosition() > beginPosition) {
                     skipped.add(cursor.getScope());
                 } else {
@@ -476,7 +575,7 @@ public final class Ledger implements AutoCloseable {
             throw LedgerErrors.invalid("hook_run.revision_id is required");
         }
         return write(() -> {
-            Asset row = store.row(id);
+            Asset row = current(id);
             if (row == null) {
                 throw LedgerErrors.notFound(id);
             }
@@ -500,34 +599,42 @@ public final class Ledger implements AutoCloseable {
         });
     }
 
-    /** Lists the rows a request selects, a page at a time, in asset_id order. */
+    /**
+     * Lists the rows a request selects, a page at a time, in asset_id order.
+     * A page holds the lock for a batch of rows at a time.
+     */
     Page list(ListAssetsRequest request) {
-        int limit = request.getPageSize() > 0 ? request.getPageSize() : DEFAULT_PAGE_SIZE;
+        int limit = request.getPageSize() > 0 ? request.getPageSize() : batchSize;
         Set<String> kinds = Set.copyOf(request.getKindsList());
         String accessControl = request.hasAccessControl() ? AssetIds.of(request.getAccessControl()) : "";
         if (request.hasDerivedFrom()) {
             AssetIds.of(request.getDerivedFrom());
         }
-        return read(() -> {
-            List<Asset> page = new ArrayList<>();
-            String after = request.getPageToken();
-            while (true) {
-                List<Asset> batch = store.after(after, request, limit + 1);
-                for (Asset row : batch) {
-                    after = row.getAssetId();
-                    if (receiptOnly(row) || !matches(row, request, kinds, accessControl)) {
-                        continue;
-                    }
+        if (request.hasScope()) {
+            AssetIds.of(request.getScope());
+        }
+        List<Asset> page = new ArrayList<>();
+        String after = request.getPageToken();
+        int reading = limit < batchSize ? limit + 1 : batchSize;
+        while (true) {
+            String from = after;
+            int most = reading;
+            List<LedgerStore.Listed> read = read(() -> store.after(from, request, most));
+            for (LedgerStore.Listed entry : read) {
+                Asset row = entry.row();
+                if (row != null && !receiptOnly(row) && matches(row, request, kinds, accessControl)) {
                     if (page.size() == limit) {
-                        return new Page(page, page.get(page.size() - 1).getAssetId());
+                        return new Page(page, page.get(limit - 1).getAssetId());
                     }
                     page.add(row);
                 }
-                if (batch.size() <= limit) {
-                    return new Page(page, "");
-                }
+                after = entry.assetId();
             }
-        });
+            if (read.size() < most) {
+                return new Page(page, "");
+            }
+            reading = batchSize;
+        }
     }
 
     /**
@@ -556,7 +663,7 @@ public final class Ledger implements AutoCloseable {
         if (token < 0) {
             throw LedgerErrors.invalid("page_token is not one this ledger returned");
         }
-        int limit = pageSize > 0 ? pageSize : DEFAULT_PAGE_SIZE;
+        int limit = inOneHold(pageSize);
         Set<String> kinds = Set.copyOf(kindList);
         String filter = deliveryFilter(kinds, afterPosition, resolveAccess);
         return read(() -> {
@@ -587,7 +694,7 @@ public final class Ledger implements AutoCloseable {
     /** Lists what was recorded for one entity, newest first. */
     Page revisions(EntityRef ref, int pageSize, String pageToken) {
         String id = AssetIds.of(ref);
-        int limit = pageSize > 0 ? pageSize : DEFAULT_PAGE_SIZE;
+        int limit = pageSize > 0 ? pageSize : batchSize;
         int offset;
         try {
             offset = pageToken.isEmpty() ? 0 : Integer.parseInt(pageToken);
@@ -627,15 +734,16 @@ public final class Ledger implements AutoCloseable {
     void snapshot(String after, ListAssetsRequest filter, int limit, Consumer<SnapshotPage> taker) {
         Set<String> kinds = Set.copyOf(filter.getKindsList());
         read(() -> {
-            List<Asset> batch = store.after(after, filter, limit);
+            List<LedgerStore.Listed> batch = store.after(after, filter, limit);
             List<Asset> rows = new ArrayList<>();
-            for (Asset row : batch) {
-                if (!row.getRevisionId().isEmpty() && matches(row, filter, kinds, "")) {
+            for (LedgerStore.Listed entry : batch) {
+                Asset row = entry.row();
+                if (row != null && !row.getRevisionId().isEmpty() && matches(row, filter, kinds, "")) {
                     rows.add(row);
                 }
             }
             taker.accept(new SnapshotPage(rows,
-                    batch.isEmpty() ? after : batch.get(batch.size() - 1).getAssetId(),
+                    batch.isEmpty() ? after : batch.get(batch.size() - 1).assetId(),
                     batch.size() < limit));
             return null;
         });
@@ -694,11 +802,26 @@ public final class Ledger implements AutoCloseable {
     }
 
     private boolean staleSource(SourceGuard guard) {
-        Asset source = store.row(AssetIds.of(guard.getSource()));
+        Asset source = current(AssetIds.of(guard.getSource()));
         return source == null
                 || source.getStatus() == AssetStatus.ASSET_STATUS_DELETED
                 || source.getDeletedPosition() != guard.getDeletedPosition()
                 || !source.getRevisionId().equals(guard.getRevisionId());
+    }
+
+    /**
+     * True when an observation is derived from other entities than the row:
+     * neither is derived from an entity the other is derived from, and at
+     * least one is derived.
+     */
+    private static boolean otherSources(Asset row, Asset incoming) {
+        List<EntityRevision> held = row.getLineage().getDerivedFromList();
+        List<EntityRevision> offered = incoming.getLineage().getDerivedFromList();
+        if (held.isEmpty() && offered.isEmpty()) {
+            return false;
+        }
+        return held.stream().noneMatch(source -> offered.stream()
+                .anyMatch(other -> sameEntity(source.getRef(), other.getRef())));
     }
 
     private static boolean isLate(Asset incoming, Asset row) {
@@ -790,58 +913,321 @@ public final class Ledger implements AutoCloseable {
         return new AccessApplied(settle(next), !revisionWritten);
     }
 
-    /** Marks {@code row} deleted, then the rows derived from it and recorded under it. */
-    private void cascade(Asset row, boolean cascaded, String runId, String cursor,
-            Optional<Timestamp> observedAt, Timestamp now, List<Deleted> marked) {
+    // ---- deletes and their cascades ----------------------------------------
+
+    /** A cascade with rows still to mark. */
+    private static final class Cascading {
+
+        private final long position;
+        private final String connectionId;
+        /** The call that marks its rows; null when that call failed. */
+        private Sweep sweep;
+        /** Rows it marked that no call has answered. */
+        private final List<Deleted> marked = new ArrayList<>();
+
+        Cascading(long position, String connectionId, Sweep sweep) {
+            this.position = position;
+            this.connectionId = connectionId;
+            this.sweep = sweep;
+        }
+
+        String connectionId() {
+            return connectionId;
+        }
+    }
+
+    /** One DeleteAsset, Reconcile or ReconcileScope call. */
+    private static final class Sweep {
+
+        private final String connectionId;
+        /** Position of the cascade it is at; 0 when it is at none. */
+        private long cascade;
+        /** Rows stored in the last hold of the lock. */
+        private final List<Deleted> marked = new ArrayList<>();
+
+        Sweep(String connectionId) {
+            this.connectionId = connectionId;
+        }
+    }
+
+    /** What a sweep deletes, apart from the cascades. */
+    private interface Named {
+
+        /**
+         * Looks at the next row and marks it when it is to be deleted.
+         *
+         * @param sweep the call
+         * @param left the most rows to read
+         * @return 0 when no row was left to look at
+         */
+        int next(Sweep sweep, int left);
+    }
+
+    /** The rows of some kinds and one scope that no run has seen since a pass began. */
+    private final class Unseen implements Named {
+
+        private final String connectionId;
+        private final String scopeId;
+        private final Iterator<String> kinds;
+        private final long beginPosition;
+        private final String runId;
+        private final Optional<Timestamp> observedAt;
+        private final ArrayDeque<LedgerStore.Seen> found = new ArrayDeque<>();
+        private String kind;
+        private long reached;
+
+        Unseen(String connectionId, String scopeId, List<String> kinds, long beginPosition, String runId,
+                Optional<Timestamp> observedAt) {
+            this.connectionId = connectionId;
+            this.scopeId = scopeId;
+            this.kinds = kinds.iterator();
+            this.beginPosition = beginPosition;
+            this.runId = runId;
+            this.observedAt = observedAt;
+        }
+
+        @Override
+        public int next(Sweep sweep, int left) {
+            if (!found.isEmpty()) {
+                Asset row = current(found.remove().assetId());
+                if (row.getStatus() != AssetStatus.ASSET_STATUS_DELETED && !receiptOnly(row)
+                        && row.getSeenPosition() < beginPosition) {
+                    begin(sweep, row, "", marks(runId, observedAt));
+                }
+                return 1;
+            }
+            if (kind == null) {
+                if (!kinds.hasNext()) {
+                    return 0;
+                }
+                kind = kinds.next();
+                reached = 0;
+            }
+            List<LedgerStore.Seen> page = store.unseen(connectionId, scopeId, kind, reached, beginPosition, left);
+            found.addAll(page);
+            if (page.size() < left) {
+                kind = null;
+            } else {
+                reached = page.get(left - 1).seenPosition();
+            }
+            return 1;
+        }
+    }
+
+    /**
+     * Marks the rows a call names and those under them, a batch in each hold
+     * of the lock, then finishes the cascades failed calls left on the
+     * connection. Rows are handed over once they are stored.
+     */
+    private void sweep(String connectionId, Named named, Consumer<Deleted> answer) {
+        Sweep sweep = new Sweep(connectionId);
+        try {
+            boolean more = true;
+            while (more) {
+                more = write(() -> step(sweep, named));
+                sweep.marked.forEach(answer);
+                sweep.marked.clear();
+            }
+        } finally {
+            lock.lock();
+            try {
+                cascading.values().stream().filter(cascade -> cascade.sweep == sweep)
+                        .forEach(cascade -> cascade.sweep = null);
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    /** Marks the next batch of a sweep; false when nothing is left to mark. */
+    private boolean step(Sweep sweep, Named named) {
+        int left = batchSize;
+        while (left > 0) {
+            if (sweep.cascade > 0) {
+                left -= advance(sweep, left);
+            } else {
+                int looked = named.next(sweep, left);
+                if (looked == 0 && !resume(sweep)) {
+                    return false;
+                }
+                left -= looked;
+            }
+        }
+        long at = sweep.cascade;
+        if (at > 0) {
+            onceStored.add(() -> {
+                Cascading open = cascading.get(at);
+                sweep.marked.addAll(open.marked);
+                open.marked.clear();
+            });
+        }
+        return true;
+    }
+
+    /** Takes over a cascade a failed call left on the sweep's connection; false when there is none. */
+    private boolean resume(Sweep sweep) {
+        for (Cascading left : cascading.values()) {
+            if (left.sweep == null && left.connectionId.equals(sweep.connectionId)) {
+                left.sweep = sweep;
+                sweep.cascade = left.position;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** What a delete sets on every row it marks: run_id, deleted_at and observed_at. */
+    private Asset marks(String runId, Optional<Timestamp> observedAt) {
+        Asset.Builder marks = Asset.newBuilder().setRunId(runId).setDeletedAt(now());
+        observedAt.ifPresent(marks::setObservedAt);
+        return marks.build();
+    }
+
+    /** Marks a live row deleted and begins its cascade, for the sweep to go on with. */
+    private void begin(Sweep sweep, Asset row, String cursor, Asset marks) {
         long at = store.nextPosition();
+        Asset deleted = mark(row, at, cursor, marks);
+        onceStored.add(() -> sweep.marked.add(new Deleted(deleted, false)));
+        String connectionId = row.getRef().getConnectionId();
+        if (under(deleted, at, connectionId, marks)) {
+            sweep.cascade = at;
+            onceStored.add(() -> cascading.put(at, new Cascading(at, connectionId, sweep)));
+        }
+    }
+
+    /**
+     * Marks rows under the row the sweep's cascade added last, or ends the
+     * cascade when no row is left under any.
+     *
+     * @return the rows read
+     */
+    private int advance(Sweep sweep, int left) {
+        long at = sweep.cascade;
+        LedgerStore.Cascade cascade = store.cascade(at);
+        if (cascade == null) {
+            sweep.cascade = 0;
+            onceStored.add(() -> sweep.marked.addAll(cascading.remove(at).marked));
+            return 0;
+        }
+        List<String> page = store.dependents(cascade.parentId(), cascade.reached(), left);
+        for (String id : page) {
+            settled(store.row(id), new HashSet<>());
+        }
+        if (page.size() < left) {
+            store.removeCascade(cascade);
+        } else {
+            store.putCascade(new LedgerStore.Cascade(cascade.parentId(), at, cascade.connectionId(),
+                    page.get(left - 1), cascade.marks()));
+        }
+        return Math.max(1, page.size());
+    }
+
+    /** The row as every delete stored so far leaves it: one a cascade has still to reach is marked now. */
+    private Asset current(String id) {
+        Asset row = store.row(id);
+        return row == null || cascading.isEmpty() ? row : settled(row, new HashSet<>());
+    }
+
+    /**
+     * Marks a live row that a cascade covers: a parent of it, by scope or by
+     * lineage, was marked, and no run has seen the row since the cascade
+     * began. Parents are settled first.
+     */
+    private Asset settled(Asset row, Set<String> visited) {
+        if (row.getStatus() == AssetStatus.ASSET_STATUS_DELETED || !visited.add(row.getAssetId())) {
+            return row;
+        }
+        LedgerStore.Cascade first = null;
+        for (String parentId : parents(row)) {
+            Asset parent = store.row(parentId);
+            if (parent != null) {
+                settled(parent, visited);
+            }
+            for (LedgerStore.Cascade cascade : store.cascades(parentId)) {
+                if (row.getSeenPosition() < cascade.position()
+                        && (first == null || cascade.position() < first.position())) {
+                    first = cascade;
+                }
+            }
+        }
+        if (first == null) {
+            return row;
+        }
+        long began = first.position();
+        Asset deleted = mark(row, store.nextPosition(), "", first.marks());
+        onceStored.add(() -> cascading.get(began).marked.add(new Deleted(deleted, true)));
+        under(deleted, began, first.connectionId(), first.marks());
+        return deleted;
+    }
+
+    private static Set<String> parents(Asset row) {
+        Set<String> parents = new LinkedHashSet<>();
+        if (row.hasScope()) {
+            parents.add(AssetIds.of(row.getScope()));
+        }
+        row.getLineage().getDerivedFromList().forEach(source -> parents.add(AssetIds.of(source.getRef())));
+        return parents;
+    }
+
+    /** Stores a live row as deleted at a position. */
+    private Asset mark(Asset row, long at, String cursor, Asset marks) {
         Asset.Builder next = row.toBuilder()
                 .setPhase(AssetPhase.ASSET_PHASE_DELETE)
                 .setStatus(AssetStatus.ASSET_STATUS_DELETED)
-                .setDeletedAt(now)
+                .setDeletedAt(marks.getDeletedAt())
                 .setRowVersion(at)
                 .setChangePosition(at)
                 .setDeletedPosition(at)
                 .clearHookRuns()
                 .clearErrorMessage();
-        if (!runId.isEmpty()) {
-            next.setRunId(runId);
+        if (!marks.getRunId().isEmpty()) {
+            next.setRunId(marks.getRunId());
         }
         if (!cursor.isEmpty()) {
             next.setCursor(cursor);
         }
-        if (observedAt.isPresent() && later(observedAt.get(), row)) {
-            next.setObservedAt(observedAt.get());
+        if (marks.hasObservedAt() && later(marks.getObservedAt(), row)) {
+            next.setObservedAt(marks.getObservedAt());
         }
         Asset deleted = next.build();
         store.put(deleted);
         store.remember(deleted);
         publish(deleted);
-        marked.add(new Deleted(deleted, cascaded));
-        dropCursor(deleted);
-        for (Asset candidate : store.dependents(deleted.getRef())) {
-            Asset other = store.row(candidate.getAssetId());
-            if (other.getStatus() != AssetStatus.ASSET_STATUS_DELETED) {
-                cascade(other, true, runId, "", observedAt, now, marked);
-            }
-        }
+        withoutCursor.add(deleted);
+        return deleted;
     }
 
-    private void dropCursor(Asset scope) {
-        Checkpoint stored = store.checkpoint(scope.getRef().getConnectionId());
-        if (stored == null) {
-            return;
+    /** Leaves the rows under a deleted row to its cascade; false when there are none. */
+    private boolean under(Asset deleted, long position, String connectionId, Asset marks) {
+        if (store.dependents(deleted.getAssetId(), "", 1).isEmpty()) {
+            return false;
         }
-        List<ScopeCursor> kept = new ArrayList<>();
-        for (ScopeCursor cursor : stored.getCursorsList()) {
-            if (!scopeKey(cursor).equals(scope.getAssetId())) {
-                kept.add(cursor);
-            }
-        }
-        if (kept.size() != stored.getCursorsCount()) {
-            store.putCheckpoint(
-                    stored.toBuilder().clearCursors().addAllCursors(kept).setUpdatedAt(now()).build());
-        }
+        store.putCascade(new LedgerStore.Cascade(deleted.getAssetId(), position, connectionId, "", marks));
+        return true;
     }
+
+    /** Removes the cursors of the scopes deleted since the last call from their checkpoints. */
+    private void dropCursors() {
+        Map<String, Set<String>> deleted = new HashMap<>();
+        for (Asset scope : withoutCursor) {
+            deleted.computeIfAbsent(scope.getRef().getConnectionId(), key -> new HashSet<>()).add(scope.getAssetId());
+        }
+        withoutCursor.clear();
+        deleted.forEach((connectionId, scopes) -> {
+            Checkpoint stored = store.checkpoint(connectionId);
+            if (stored == null) {
+                return;
+            }
+            List<ScopeCursor> kept = stored.getCursorsList().stream()
+                    .filter(cursor -> !scopes.contains(scopeKey(cursor))).toList();
+            if (kept.size() != stored.getCursorsCount()) {
+                store.putCheckpoint(
+                        stored.toBuilder().clearCursors().addAllCursors(kept).setUpdatedAt(now()).build());
+            }
+        });
+    }
+
+    // ---- fields -------------------------------------------------------------
 
     private static String scopeKey(ScopeCursor cursor) {
         return cursor.hasScope() ? AssetIds.of(cursor.getScope()) : "";

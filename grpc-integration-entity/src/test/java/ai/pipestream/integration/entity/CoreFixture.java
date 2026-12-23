@@ -18,6 +18,7 @@ import com.google.protobuf.Duration;
 import com.google.protobuf.Message;
 import com.google.protobuf.Timestamp;
 import io.grpc.BindableService;
+import io.grpc.ForwardingServerCall;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
 import io.grpc.Server;
@@ -38,6 +39,7 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
@@ -68,6 +70,10 @@ final class CoreFixture implements AutoCloseable {
     final List<String> ledgerWrites = new CopyOnWriteArrayList<>();
     /** The LedgerWriteService call that fails with INTERNAL, by name; empty = none. */
     volatile String failingLedgerWrite = "";
+    /** The messages the failing call answers before it fails. */
+    volatile int answersBeforeFailure;
+    /** Runs before the ledger answers a message of a LedgerWriteService call. */
+    volatile Consumer<Object> beforeLedgerAnswer = message -> { };
 
     /**
      * Starts the core around a connector, which it reaches in process, as it does every hook and sink.
@@ -78,7 +84,18 @@ final class CoreFixture implements AutoCloseable {
      */
     CoreFixture(BindableService connectorService, Message secrets, java.time.Duration hookTimeout)
             throws IOException, SQLException {
-        this(connectorService, secrets, hookTimeout, null);
+        this(connectorService, secrets, hookTimeout, null, Ledger.DEFAULT_BATCH_SIZE);
+    }
+
+    /**
+     * Starts the core around a connector with a ledger that works through its rows in batches of a size.
+     *
+     * @param connectorService the connector under test
+     * @param ledgerBatchSize the ledger's batch size
+     */
+    CoreFixture(BindableService connectorService, int ledgerBatchSize) throws IOException, SQLException {
+        this(connectorService, Timestamp.getDefaultInstance(), java.time.Duration.ofSeconds(5), null,
+                ledgerBatchSize);
     }
 
     /**
@@ -88,13 +105,14 @@ final class CoreFixture implements AutoCloseable {
      * @param transport the core's transport, for its channels to connectors, hooks and sinks
      */
     CoreFixture(BindableService connectorService, GrpcTransport transport) throws IOException, SQLException {
-        this(connectorService, Timestamp.getDefaultInstance(), java.time.Duration.ofSeconds(5), transport);
+        this(connectorService, Timestamp.getDefaultInstance(), java.time.Duration.ofSeconds(5), transport,
+                Ledger.DEFAULT_BATCH_SIZE);
     }
 
     private CoreFixture(BindableService connectorService, Message secrets, java.time.Duration hookTimeout,
-            GrpcTransport transport) throws IOException, SQLException {
+            GrpcTransport transport, int ledgerBatchSize) throws IOException, SQLException {
         String ledgerName = InProcessServerBuilder.generateName();
-        store = new Ledger();
+        store = new Ledger(ledgerBatchSize);
         ledgerServer = InProcessServerBuilder.forName(ledgerName).executor(executor)
                 .addService(new LedgerGrpcService(store))
                 .addService(ServerInterceptors.intercept(new LedgerWriteGrpcService(store), ledgerWriteCalls()))
@@ -108,7 +126,8 @@ final class CoreFixture implements AutoCloseable {
         connector = connectorBuilder.executor(executor).addService(connectorService).build().start();
         String endpoint = transport == null ? connectorName : "localhost:" + connector.getPort();
         Function<String, ManagedChannel> endpoints = transport == null
-                ? target -> InProcessChannelBuilder.forName(target).build()
+                // A status has its cause on a channel to a port as well, when the channel itself fails.
+                ? target -> InProcessChannelBuilder.forName(target).propagateCauseWithStatus(true).build()
                 : target -> transport.channel(target).build();
         byte[] key = new byte[32];
         new SecureRandom().nextBytes(key);
@@ -136,14 +155,34 @@ final class CoreFixture implements AutoCloseable {
                     ServerCallHandler<Q, R> next) {
                 String name = call.getMethodDescriptor().getBareMethodName();
                 ledgerWrites.add(name);
-                if (name.equals(failingLedgerWrite)) {
-                    call.close(Status.INTERNAL.withDescription("ledger refused " + name), new Metadata());
+                if (name.equals(failingLedgerWrite) && answersBeforeFailure == 0) {
+                    call.close(refused(name), new Metadata());
                     return new ServerCall.Listener<>() {
                     };
                 }
-                return next.startCall(call, headers);
+                return next.startCall(new ForwardingServerCall.SimpleForwardingServerCall<>(call) {
+
+                    private int answers;
+
+                    @Override
+                    public void sendMessage(R message) {
+                        beforeLedgerAnswer.accept(message);
+                        answers++;
+                        super.sendMessage(message);
+                    }
+
+                    @Override
+                    public void close(Status status, Metadata trailers) {
+                        super.close(name.equals(failingLedgerWrite) && answers == answersBeforeFailure
+                                ? refused(name) : status, trailers);
+                    }
+                }, headers);
             }
         };
+    }
+
+    private static Status refused(String name) {
+        return Status.INTERNAL.withDescription("ledger refused " + name);
     }
 
     /**

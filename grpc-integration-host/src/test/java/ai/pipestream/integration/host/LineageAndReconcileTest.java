@@ -163,7 +163,7 @@ class LineageAndReconcileTest {
     }
 
     private void startHost() throws Exception {
-        host = IntegrationHost.start(new HostSettings(0, store("ledger"), store("catalog"), store("runs"),
+        host = IntegrationHost.start(new HostSettings(0, store("ledger"), 2, store("catalog"), store("runs"),
                 store("payloads"), key, TRANSPORT));
         channel = TRANSPORT.channel("localhost:" + host.port()).build();
     }
@@ -187,9 +187,10 @@ class LineageAndReconcileTest {
         return EntityServiceGrpc.newBlockingStub(channel);
     }
 
+    /** An entity of the connector, or for kind {@code summary} of the hook, which owns that kind. */
     private static EntityRef ref(String kind, String nativeId) {
-        return EntityRef.newBuilder().setConnectorId("fake").setConnectionId("conn-1").setKind(kind)
-                .setNativeId(nativeId).build();
+        return EntityRef.newBuilder().setConnectorId(kind.equals("summary") ? "summarize" : "fake")
+                .setConnectionId("conn-1").setKind(kind).setNativeId(nativeId).build();
     }
 
     private static ExtractEvent change(EntityRef ref, String space) {

@@ -38,11 +38,11 @@ public interface LedgerPositions {
 
             @Override
             public void refreshAccess(String connectionId) {
-                RefreshAccessRequest request = RefreshAccessRequest.newBuilder().setConnectionId(connectionId).build();
-                boolean more = true;
-                while (more) {
-                    more = ledger.refreshAccess(request).getMore();
-                }
+                String token = "";
+                do {
+                    token = ledger.refreshAccess(RefreshAccessRequest.newBuilder().setConnectionId(connectionId)
+                            .setPageToken(token).build()).getNextPageToken();
+                } while (!token.isEmpty());
             }
         };
     }

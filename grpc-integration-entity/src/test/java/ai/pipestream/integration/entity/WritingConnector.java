@@ -37,11 +37,14 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Timestamp;
 import com.google.rpc.Code;
 import com.google.rpc.ErrorInfo;
+import io.grpc.Context;
+import io.grpc.Deadline;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import java.util.List;
+import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -59,7 +62,7 @@ import java.util.concurrent.locks.LockSupport;
  * is refused with WRITE_CONFLICT. Extract streams {@link #extractFrames};
  * WatchChanges plays {@link #watchScripts} and keeps the acks. Fetch answers
  * {@link #fetched}, or NOT_FOUND when it is unset, unless {@link #fetchFailure}
- * is set.
+ * or {@link #fetchSilent} is set.
  */
 final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBase {
 
@@ -84,6 +87,10 @@ final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBa
     volatile Entity fetched;
     /** When set, Fetch fails with it. */
     volatile StatusRuntimeException fetchFailure;
+    /** While true, a Fetch is received and never answered. */
+    volatile boolean fetchSilent;
+    /** The deadline of every Fetch received, in order; empty for one without. */
+    final List<Optional<Deadline>> fetchDeadlines = new CopyOnWriteArrayList<>();
 
     /**
      * One WatchChanges stream: its frames, numbered from 1 (a null entry waits there until the
@@ -168,7 +175,11 @@ final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBa
 
     @Override
     public void fetch(FetchRequest request, StreamObserver<FetchResponse> observer) {
+        fetchDeadlines.add(Optional.ofNullable(Context.current().getDeadline()));
         calls.add(request);
+        if (fetchSilent) {
+            return;
+        }
         if (fetchFailure != null) {
             observer.onError(fetchFailure);
             return;

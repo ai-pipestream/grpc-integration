@@ -1,13 +1,14 @@
 package ai.pipestream.server;
 
-import ai.pipestream.integration.v1.Change;
 import ai.pipestream.integration.v1.ChangeSource;
 import ai.pipestream.integration.v1.ConnectorServiceGrpc;
+import ai.pipestream.integration.v1.Entity;
 import ai.pipestream.integration.v1.EntityError;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.ExtractEvent;
 import ai.pipestream.integration.v1.ExtractResponse;
 import ai.pipestream.integration.v1.PassCompleted;
+import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.WatchChangesResponse;
 import com.google.protobuf.Any;
 import com.google.rpc.ErrorInfo;
@@ -26,9 +27,11 @@ import java.util.Set;
  * Keeps an entity that is too large for the caller from ending an
  * {@code Extract} or {@code WatchChanges} stream of a
  * {@code ConnectorService}. A change whose frame is over the limit is sent
- * as an {@code entity_error} with reason {@value #ENTITY_TOO_LARGE}, and the
- * {@code pass_completed} that follows counts it as an error and not as an
- * entity. The limit is the smaller of the caller's
+ * as an {@code entity_error} with reason {@value #ENTITY_TOO_LARGE}. The
+ * {@code scope_completed} of the scope its entity names, or the
+ * connection-level one when it names none, no longer counts it as an entity,
+ * and the {@code pass_completed} that follows counts it as an error and not
+ * as an entity. The limit is the smaller of the caller's
  * {@link GrpcTransport#MAX_MESSAGE_BYTES} header and the process's own
  * setting. Other rpcs and frames pass through unchanged.
  */
@@ -88,7 +91,10 @@ public final class EntitySizeGuard implements ServerInterceptor {
     private static final class Stream {
 
         private final long limit;
+        /** How many entities of each kind the pass had replaced. */
         private final Map<String, Integer> replaced = new HashMap<>();
+        /** The same per scope, until its marker; the default instance is the scope of an entity that names none. */
+        private final Map<EntityRef, Map<String, Integer>> replacedInScope = new HashMap<>();
 
         private Stream(long limit) {
             this.limit = limit;
@@ -111,29 +117,46 @@ public final class EntitySizeGuard implements ServerInterceptor {
                 return replaced.isEmpty() ? event
                         : event.toBuilder().setPassCompleted(corrected(event.getPassCompleted())).build();
             }
+            if (event.hasScopeCompleted()) {
+                ScopeCompleted completed = event.getScopeCompleted();
+                Map<String, Integer> inScope = replacedInScope.remove(completed.getScope());
+                return inScope == null ? event : event.toBuilder().setScopeCompleted(completed.toBuilder()
+                        .putAllEntityCounts(lowered(completed.getEntityCountsMap(), inScope))).build();
+            }
             // protobuf's int size of a message over 2 GiB wraps around; read unsigned it is still the size.
             long size = Integer.toUnsignedLong(frameSize);
             if (!event.hasChange() || size <= limit) {
                 return event;
             }
-            Change change = event.getChange();
+            Entity entity = event.getChange().getEntity();
             if (inPass) {
-                replaced.merge(change.getEntity().getRef().getKind(), 1, Integer::sum);
+                String kind = entity.getRef().getKind();
+                replaced.merge(kind, 1, Integer::sum);
+                replacedInScope.computeIfAbsent(entity.getScope(), scope -> new HashMap<>())
+                        .merge(kind, 1, Integer::sum);
             }
-            return ExtractEvent.newBuilder().setEntityError(tooLarge(change.getEntity().getRef(), size)).build();
+            return ExtractEvent.newBuilder().setEntityError(tooLarge(entity.getRef(), size)).build();
         }
 
         /** The marker of a pass with what was replaced counted as errors. */
         private PassCompleted corrected(PassCompleted completed) {
-            PassCompleted.Builder corrected = completed.toBuilder();
+            PassCompleted corrected = completed.toBuilder()
+                    .setErrors(completed.getErrors() + replaced.values().stream().mapToInt(Integer::intValue).sum())
+                    .putAllEntityCounts(lowered(completed.getEntityCountsMap(), replaced)).build();
+            replaced.clear();
+            replacedInScope.clear();
+            return corrected;
+        }
+
+        /** The counts of the kinds that had entities replaced, without those entities. */
+        private static Map<String, Long> lowered(Map<String, Long> counts, Map<String, Integer> replaced) {
+            Map<String, Long> lowered = new HashMap<>();
             replaced.forEach((kind, count) -> {
-                corrected.setErrors(corrected.getErrors() + count);
-                if (corrected.containsEntityCounts(kind)) {
-                    corrected.putEntityCounts(kind, Math.max(0, corrected.getEntityCountsOrThrow(kind) - count));
+                if (counts.containsKey(kind)) {
+                    lowered.put(kind, Math.max(0, counts.get(kind) - count));
                 }
             });
-            replaced.clear();
-            return corrected.build();
+            return lowered;
         }
 
         private EntityError tooLarge(EntityRef ref, long size) {

@@ -27,7 +27,6 @@ import ai.pipestream.integration.v1.TakePositionRequest;
 import ai.pipestream.integration.v1.TakePositionResponse;
 import io.grpc.stub.StreamObserver;
 
-import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -106,9 +105,9 @@ public final class LedgerWriteGrpcService extends LedgerWriteServiceGrpc.LedgerW
         try {
             Ledger.Refreshed refreshed = ledger.refreshAccess(
                     request.hasControl() ? Optional.of(request.getControl()) : Optional.empty(),
-                    request.getConnectionId(), request.getPageSize());
+                    request.getConnectionId(), request.getPageSize(), request.getPageToken());
             observer.onNext(RefreshAccessResponse.newBuilder()
-                    .addAllAssets(refreshed.assets()).setMore(refreshed.more()).build());
+                    .addAllAssets(refreshed.assets()).setNextPageToken(refreshed.nextPageToken()).build());
             observer.onCompleted();
         } catch (Throwable t) {
             LedgerErrors.fail(observer, t);
@@ -117,53 +116,34 @@ public final class LedgerWriteGrpcService extends LedgerWriteServiceGrpc.LedgerW
 
     @Override
     public void deleteAsset(DeleteAssetRequest request, StreamObserver<DeleteAssetResponse> observer) {
-        try {
-            List<Ledger.Deleted> marked = ledger.delete(request.getRef(), request.getRunId(),
-                    request.getCursor(),
-                    request.hasObservedAt() ? Optional.of(request.getObservedAt()) : Optional.empty());
-            Paced.send(observer, marked.stream()
-                    .map(row -> DeleteAssetResponse.newBuilder()
-                            .setAsset(row.asset()).setCascaded(row.cascaded()).build())
-                    .toList());
-        } catch (Throwable t) {
-            LedgerErrors.fail(observer, t);
-        }
+        Paced.send(observer, marked -> ledger.delete(request.getRef(), request.getRunId(), request.getCursor(),
+                request.hasObservedAt() ? Optional.of(request.getObservedAt()) : Optional.empty(),
+                row -> marked.accept(DeleteAssetResponse.newBuilder()
+                        .setAsset(row.asset()).setCascaded(row.cascaded()).build())));
     }
 
     @Override
     public void reconcile(ReconcileRequest request, StreamObserver<ReconcileResponse> observer) {
-        try {
-            List<Ledger.Deleted> marked = ledger.reconcile(request.getConnectionId(),
-                    request.getRunId(), request.getKindsList(), Optional.empty(),
-                    request.getBeginPosition(),
-                    request.hasObservedAt() ? Optional.of(request.getObservedAt()) : Optional.empty());
-            Paced.send(observer, marked.stream()
-                    .map(row -> ReconcileResponse.newBuilder()
-                            .setAsset(row.asset()).setCascaded(row.cascaded()).build())
-                    .toList());
-        } catch (Throwable t) {
-            LedgerErrors.fail(observer, t);
-        }
+        Paced.send(observer, marked -> ledger.reconcile(request.getConnectionId(), request.getRunId(),
+                request.getKindsList(), Optional.empty(), request.getBeginPosition(),
+                request.hasObservedAt() ? Optional.of(request.getObservedAt()) : Optional.empty(),
+                row -> marked.accept(ReconcileResponse.newBuilder()
+                        .setAsset(row.asset()).setCascaded(row.cascaded()).build())));
     }
 
     @Override
     public void reconcileScope(ReconcileScopeRequest request,
             StreamObserver<ReconcileScopeResponse> observer) {
-        try {
+        Paced.send(observer, marked -> {
             if (!request.hasScope()) {
                 throw LedgerErrors.invalid("scope is required");
             }
-            List<Ledger.Deleted> marked = ledger.reconcile(request.getConnectionId(),
-                    request.getRunId(), request.getKindsList(), Optional.of(request.getScope()),
-                    request.getBeginPosition(),
-                    request.hasObservedAt() ? Optional.of(request.getObservedAt()) : Optional.empty());
-            Paced.send(observer, marked.stream()
-                    .map(row -> ReconcileScopeResponse.newBuilder()
-                            .setAsset(row.asset()).setCascaded(row.cascaded()).build())
-                    .toList());
-        } catch (Throwable t) {
-            LedgerErrors.fail(observer, t);
-        }
+            ledger.reconcile(request.getConnectionId(), request.getRunId(), request.getKindsList(),
+                    Optional.of(request.getScope()), request.getBeginPosition(),
+                    request.hasObservedAt() ? Optional.of(request.getObservedAt()) : Optional.empty(),
+                    row -> marked.accept(ReconcileScopeResponse.newBuilder()
+                            .setAsset(row.asset()).setCascaded(row.cascaded()).build()));
+        });
     }
 
     @Override

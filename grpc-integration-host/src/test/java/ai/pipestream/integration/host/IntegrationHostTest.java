@@ -3,6 +3,7 @@ package ai.pipestream.integration.host;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import ai.pipestream.integration.ledger.Ledger;
 import ai.pipestream.integration.v1.Action;
 import ai.pipestream.integration.v1.ActionSupport;
 import ai.pipestream.integration.v1.Asset;
@@ -54,6 +55,7 @@ import ai.pipestream.integration.v1.TakePositionRequest;
 import ai.pipestream.integration.v1.WatchRunRequest;
 import ai.pipestream.server.EntitySizeGuard;
 import ai.pipestream.server.GrpcTransport;
+import ai.pipestream.server.TestAuthority;
 import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.BytesValue;
@@ -79,6 +81,7 @@ import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -205,7 +208,7 @@ class IntegrationHostTest {
     }
 
     private IntegrationHost host(String ledger, String catalog, String runs) throws Exception {
-        return host(new HostSettings(0, ledger, catalog, runs, "", key, TRANSPORT));
+        return host(new HostSettings(0, ledger, Ledger.DEFAULT_BATCH_SIZE, catalog, runs, "", key, TRANSPORT));
     }
 
     private IntegrationHost host(HostSettings settings) throws Exception {
@@ -432,21 +435,39 @@ class IntegrationHostTest {
     }
 
     @Test
-    void settingsComeFromTheEnvironment() {
+    void settingsComeFromTheEnvironment() throws Exception {
         HostSettings settings = HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
                 GrpcTransport.ENV_AUTH_TOKENS, "accepted-token", GrpcTransport.ENV_CALL_TOKEN, "sent-token",
+                GrpcTransport.ENV_TLS_TRUST_FILE, TestAuthority.in(dir).certificate().toString(),
                 HostSettings.ENV_LEDGER_JDBC_URL, " jdbc:sqlite:/data/ledger.db ",
+                HostSettings.ENV_LEDGER_BATCH_SIZE, " 40 ",
                 HostSettings.ENV_RUN_JDBC_URL, "jdbc:sqlite:/data/runs.db",
                 HostSettings.ENV_PAYLOAD_JDBC_URL, "jdbc:sqlite:/data/payloads.db"));
 
         assertThat(settings.port()).isEqualTo(HostSettings.DEFAULT_GRPC_PORT);
         assertThat(settings.ledgerJdbcUrl()).isEqualTo("jdbc:sqlite:/data/ledger.db");
+        assertThat(settings.ledgerBatchSize()).isEqualTo(40);
         assertThat(settings.catalogJdbcUrl()).isEmpty();
         assertThat(settings.runJdbcUrl()).isEqualTo("jdbc:sqlite:/data/runs.db");
         assertThat(settings.payloadJdbcUrl()).isEqualTo("jdbc:sqlite:/data/payloads.db");
         assertThat(settings.transport().maxMessageBytes()).isEqualTo(Integer.MAX_VALUE);
         assertThat(settings.toString()).doesNotContain(key, "accepted-token", "sent-token")
                 .contains("security=tls", "maxMessageBytes=2147483647");
+    }
+
+    @Test
+    void theLedgersBatchSizeIsAWholeNumberFromOneOnAndHasADefault() {
+        Map<String, String> env = Map.of(HostSettings.ENV_SECRET_KEY, key,
+                GrpcTransport.ENV_SECURITY, "plaintext");
+
+        assertThat(HostSettings.from(env).ledgerBatchSize()).isEqualTo(Ledger.DEFAULT_BATCH_SIZE);
+        for (String unusable : List.of("many", "1.5", "0", "-3", "9999999999")) {
+            Map<String, String> changed = new HashMap<>(env);
+            changed.put(HostSettings.ENV_LEDGER_BATCH_SIZE, unusable);
+            assertThatThrownBy(() -> HostSettings.from(changed)).as(unusable)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(HostSettings.ENV_LEDGER_BATCH_SIZE);
+        }
     }
 
     @Test
@@ -462,7 +483,7 @@ class IntegrationHostTest {
         assertThatThrownBy(() -> HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
                 GrpcTransport.ENV_MAX_MESSAGE_BYTES, "0")))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("GRPC_MAX_MESSAGE_BYTES");
-        assertThatThrownBy(() -> IntegrationHost.start(new HostSettings(0, "", "", "", "",
+        assertThatThrownBy(() -> IntegrationHost.start(new HostSettings(0, "", 1, "", "", "",
                 Base64.getEncoder().encodeToString(new byte[16]), TRANSPORT)))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("32 bytes");
         assertThatThrownBy(() -> IntegrationHost.start(HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,

@@ -21,8 +21,10 @@ import ai.pipestream.integration.v1.TakePositionRequest;
 import ai.pipestream.integration.v1.UnregisterSinkRequest;
 import com.google.protobuf.Any;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -30,6 +32,7 @@ import java.util.Map;
 import static ai.pipestream.integration.catalog.CatalogFixtures.SINK_SECRETS;
 import static ai.pipestream.integration.catalog.CatalogFixtures.code;
 import static ai.pipestream.integration.catalog.CatalogFixtures.confluence;
+import static ai.pipestream.integration.catalog.CatalogFixtures.failure;
 import static ai.pipestream.integration.catalog.CatalogFixtures.read;
 import static ai.pipestream.integration.catalog.CatalogFixtures.s3;
 import static ai.pipestream.integration.catalog.CatalogFixtures.settings;
@@ -76,8 +79,12 @@ class CatalogSinkTest extends CatalogTestBase {
 
     /** Records a page guarded by an access control that then changed, so the page's access is stale. */
     private EntityRef stalePage(String connectionId) {
-        EntityRef acl = ref(connectionId, "space-acl", "S1");
-        EntityRef page = ref(connectionId, "page", "1");
+        return stalePage(connectionId, "S1", "1");
+    }
+
+    private EntityRef stalePage(String connectionId, String space, String nativeId) {
+        EntityRef acl = ref(connectionId, "space-acl", space);
+        EntityRef page = ref(connectionId, "page", nativeId);
         record(Asset.newBuilder().setRef(acl).setRevisionId("1").setFingerprint("a1"));
         record(Asset.newBuilder().setRef(page).setRevisionId("1").setFingerprint("p1")
                 .setAccess(EntityAccess.newBuilder().addControls(acl)
@@ -120,6 +127,25 @@ class CatalogSinkTest extends CatalogTestBase {
         assertThat(code(() -> registerSink("s3", s3().setSecretsType("fixtures.s3.Missing"))))
                 .isEqualTo(Status.Code.FAILED_PRECONDITION);
         assertThat(catalog.listSinks().getSinksList()).isEmpty();
+    }
+
+    @Test
+    void theRefusalOfASinkThatCannotBeDescribedHoldsTheCodeAndDescriptionOfItsStatusAlone() throws Exception {
+        FakeSink sink = sink("s3:9200", s3());
+        sink.failure = Status.UNAVAILABLE.withDescription("io exception")
+                .withCause(new IOException("handshake timed out after 10000ms"));
+
+        StatusRuntimeException refused = failure(() -> catalog.registerSink(RegisterSinkRequest.newBuilder()
+                .setEndpoint("s3:9200").build()));
+
+        assertThat(refused.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+        assertThat(refused.getStatus().getDescription())
+                .isEqualTo("SinkService at s3:9200 did not describe itself: UNAVAILABLE: io exception");
+
+        sink.failure = Status.DEADLINE_EXCEEDED;
+        assertThat(failure(() -> catalog.registerSink(RegisterSinkRequest.newBuilder().setEndpoint("s3:9200")
+                .build())).getStatus().getDescription())
+                .isEqualTo("SinkService at s3:9200 did not describe itself: DEADLINE_EXCEEDED");
     }
 
     @Test
@@ -310,6 +336,22 @@ class CatalogSinkTest extends CatalogTestBase {
         assertThat(LedgerWriteServiceGrpc.newBlockingStub(ledgerChannel)
                 .refreshAccess(RefreshAccessRequest.newBuilder().setConnectionId("c1").build()).getAssetsList())
                 .isEmpty();
+    }
+
+    @Test
+    void aResolveAccessBindingRefreshesTheRowsOfEveryAccessControlOfAConnection() throws Exception {
+        registerSink("s3", s3());
+        register("confluence", confluence());
+        connect("c1");
+        List<EntityRef> pages = List.of(stalePage("c1", "S1", "1"), stalePage("c1", "S2", "2"),
+                stalePage("c1", "S3", "3"));
+        List<Long> stale = pages.stream().map(this::rowVersion).toList();
+
+        SinkBinding stored = put(binding("b").setConnectionId("c1").setResolveAccess(true));
+
+        for (int i = 0; i < pages.size(); i++) {
+            assertThat(rowVersion(pages.get(i))).isGreaterThan(stale.get(i)).isLessThan(stored.getStartPosition());
+        }
     }
 
     @Test

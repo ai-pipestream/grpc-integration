@@ -160,7 +160,7 @@ final class KafkaSink implements DeliverySink {
         } else {
             status = Status.FAILED_PRECONDITION;
         }
-        return status.withDescription(failure.toString()).withCause(failure);
+        return status.withDescription(SinkFailure.describe(failure)).withCause(failure);
     }
 
     @Override

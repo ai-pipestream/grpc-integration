@@ -3,7 +3,6 @@ package ai.pipestream.integration.entity;
 import ai.pipestream.integration.catalog.Catalog;
 import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
 import ai.pipestream.integration.v1.RefreshAccessRequest;
-import ai.pipestream.integration.v1.RefreshAccessResponse;
 import ai.pipestream.integration.v1.SinkBinding;
 import java.util.List;
 
@@ -59,9 +58,10 @@ final class AccessRefresh {
     }
 
     private void refresh(String connectionId) {
-        RefreshAccessResponse page;
+        String token = "";
         do {
-            page = ledger.refreshAccess(RefreshAccessRequest.newBuilder().setConnectionId(connectionId).build());
-        } while (page.getMore() && page.getAssetsCount() > 0);
+            token = ledger.refreshAccess(RefreshAccessRequest.newBuilder().setConnectionId(connectionId)
+                    .setPageToken(token).build()).getNextPageToken();
+        } while (!token.isEmpty());
     }
 }

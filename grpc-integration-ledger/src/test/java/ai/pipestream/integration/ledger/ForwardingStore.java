@@ -2,12 +2,11 @@ package ai.pipestream.integration.ledger;
 
 import ai.pipestream.integration.v1.Asset;
 import ai.pipestream.integration.v1.Checkpoint;
-import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
+import java.util.SortedMap;
 import java.util.function.Supplier;
 
 /** A store that passes every call to another, for tests that change or count some of them. */
@@ -70,24 +69,54 @@ class ForwardingStore implements LedgerStore {
     }
 
     @Override
-    public List<Asset> after(String assetId, ListAssetsRequest filter, int limit) {
+    public List<Listed> after(String assetId, ListAssetsRequest filter, int limit) {
         return store.after(assetId, filter, limit);
     }
 
     @Override
-    public List<Asset> dependents(EntityRef parent) {
-        return store.dependents(parent);
+    public List<String> dependents(String parentId, String assetId, int limit) {
+        return store.dependents(parentId, assetId, limit);
     }
 
     @Override
-    public List<Asset> unseen(String connectionId, Set<String> kinds, Optional<EntityRef> scope,
-            long beginPosition) {
-        return store.unseen(connectionId, kinds, scope, beginPosition);
+    public List<Seen> unseen(String connectionId, String scopeId, String kind, long seenPosition,
+            long beginPosition, int limit) {
+        return store.unseen(connectionId, scopeId, kind, seenPosition, beginPosition, limit);
     }
 
     @Override
-    public List<Asset> stale(String controlId, String connectionId, int limit) {
-        return store.stale(controlId, connectionId, limit);
+    public List<Asset> guarded(String controlId, String connectionId, long position, int limit) {
+        return store.guarded(controlId, connectionId, position, limit);
+    }
+
+    @Override
+    public String nextControl(String connectionId, String controlId) {
+        return store.nextControl(connectionId, controlId);
+    }
+
+    @Override
+    public void putCascade(Cascade cascade) {
+        store.putCascade(cascade);
+    }
+
+    @Override
+    public void removeCascade(Cascade cascade) {
+        store.removeCascade(cascade);
+    }
+
+    @Override
+    public Cascade cascade(long position) {
+        return store.cascade(position);
+    }
+
+    @Override
+    public List<Cascade> cascades(String parentId) {
+        return store.cascades(parentId);
+    }
+
+    @Override
+    public SortedMap<Long, String> cascades() {
+        return store.cascades();
     }
 
     @Override

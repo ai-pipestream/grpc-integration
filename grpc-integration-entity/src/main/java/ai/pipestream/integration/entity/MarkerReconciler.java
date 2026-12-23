@@ -7,7 +7,6 @@ import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
 import ai.pipestream.integration.v1.ReconcileRequest;
 import ai.pipestream.integration.v1.ReconcileScopeRequest;
 import ai.pipestream.integration.v1.ScopeCompleted;
-import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -59,7 +58,13 @@ final class MarkerReconciler {
      */
     int reconcile(ConnectorRegistration registration, RunStore.Pass pass, ScopeCompleted marker,
             List<String> kinds) {
-        List<EntityRef> deleted = new ArrayList<>();
+        return recorder.deleting(registration, deleted -> {
+            reconcile(pass, marker, kinds, deleted);
+            return deleted.size();
+        });
+    }
+
+    private void reconcile(RunStore.Pass pass, ScopeCompleted marker, List<String> kinds, List<EntityRef> deleted) {
         if (marker.hasScope()) {
             ReconcileScopeRequest.Builder scoped = ReconcileScopeRequest.newBuilder()
                     .setConnectionId(pass.connectionId()).setRunId(pass.passRunId()).addAllKinds(kinds)
@@ -77,7 +82,5 @@ final class MarkerReconciler {
             }
             ledger.reconcile(whole.build()).forEachRemaining(row -> deleted.add(row.getAsset().getRef()));
         }
-        recorder.reconciled(registration, deleted);
-        return deleted.size();
     }
 }

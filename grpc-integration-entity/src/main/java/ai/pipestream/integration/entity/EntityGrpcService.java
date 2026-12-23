@@ -150,15 +150,15 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
                 connectors::channel, hookTimeout);
         this.customActions = new CustomActions(connectors, hooks, postHooks, recorder);
         this.writes = new WriteEntities(connectors, hooks, recorder, LedgerServiceGrpc.newBlockingStub(ledger));
+        this.lineage = new LineageWalk(LedgerServiceGrpc.newBlockingStub(ledger));
         this.contentReads = new ContentReads(connectors, recorder, payloads,
-                LedgerServiceGrpc.newBlockingStub(ledger));
+                LedgerServiceGrpc.newBlockingStub(ledger), lineage);
         this.runLog = new RunLog(runs);
         AccessRefresh accessRefresh = new AccessRefresh(catalog, LedgerWriteServiceGrpc.newBlockingStub(ledger));
         this.runs = new Runs(connectors, hooks, postHooks, recorder, LedgerWriteServiceGrpc.newBlockingStub(ledger),
                 LedgerServiceGrpc.newBlockingStub(ledger), LedgerServiceGrpc.newStub(ledger), runLog, accessRefresh);
         this.reconciles = new Reconciles(connectors, hooks, runs,
                 new MarkerReconciler(LedgerWriteServiceGrpc.newBlockingStub(ledger), recorder));
-        this.lineage = new LineageWalk(LedgerServiceGrpc.newBlockingStub(ledger));
         this.transforms = new Transforms(catalog, hooks, recorder,
                 new TransformInputs(connectors, recorder, payloads, LedgerServiceGrpc.newBlockingStub(ledger),
                         lineage),

@@ -116,6 +116,6 @@ final class S3Targets implements OutputTargets {
         if (failure instanceof SdkException sdk && !sdk.retryable() && !(sdk instanceof SdkClientException)) {
             return Status.FAILED_PRECONDITION.withDescription(sdk.getMessage()).withCause(failure);
         }
-        return Status.UNAVAILABLE.withDescription(failure.toString()).withCause(failure);
+        return Status.UNAVAILABLE.withDescription(SinkFailure.describe(failure)).withCause(failure);
     }
 }

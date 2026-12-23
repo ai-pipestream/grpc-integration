@@ -9,11 +9,14 @@ import ai.pipestream.integration.v1.Asset;
 import ai.pipestream.integration.v1.Content;
 import ai.pipestream.integration.v1.DeliverRequest;
 import ai.pipestream.integration.v1.Entity;
+import ai.pipestream.integration.v1.EntityServiceGrpc;
 import ai.pipestream.integration.v1.ExtractEvent;
 import ai.pipestream.integration.v1.GetAssetRequest;
 import ai.pipestream.integration.v1.GetRunRequest;
 import ai.pipestream.integration.v1.PassCompleted;
 import ai.pipestream.integration.v1.PutSinkBindingRequest;
+import ai.pipestream.integration.v1.ReadContentRequest;
+import ai.pipestream.integration.v1.ReadContentResponse;
 import ai.pipestream.integration.v1.RegisterSinkRequest;
 import ai.pipestream.integration.v1.Run;
 import ai.pipestream.integration.v1.RunState;
@@ -29,6 +32,7 @@ import com.google.protobuf.Duration;
 import com.google.protobuf.Timestamp;
 import io.grpc.Server;
 import io.grpc.Status;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -57,9 +61,9 @@ class MessageTooLargeTest {
         }
     }
 
+    /** A page whose envelope alone is larger than a 1 MiB limit accepts. */
     private static Entity large(String nativeId) {
-        return page(nativeId, "r1", 5).toBuilder().setContent(Content.newBuilder()
-                .setInline(ByteString.copyFrom(new byte[2 * MIB]))).build();
+        return page(nativeId, "r1", 5).toBuilder().setTitle("t".repeat(2 * MIB)).build();
     }
 
     /** Binds the fake sink, on a port, to the connection. */
@@ -151,6 +155,31 @@ class MessageTooLargeTest {
 
         assertDelivered("P4");
         assertThat(received()).containsExactly("P1", "P3", "P4");
+    }
+
+    @Test
+    void inlineContentLargerThanTheSinkAcceptsIsDeliveredByClaimCheckAndReadAsAStream() throws Exception {
+        core = new CoreFixture(connector, UNLIMITED);
+        bind(ONE_MIB);
+        ByteString bytes = ByteString.copyFrom(new byte[2 * MIB]);
+        record(page("P1", "r1", 1).toBuilder().setContent(Content.newBuilder().setInline(bytes)).build());
+
+        core.service.deliveries().deliverDue();
+
+        assertDelivered("P1");
+        Content delivered = sink.received.getFirst().getChange().getEntity().getContent();
+        assertThat(delivered).isEqualTo(Content.newBuilder().setSizeBytes(2 * MIB)
+                .setReference(ClaimChecks.mint(ref("page", "P1"), "r1")).build());
+        assertThat(row("P1").getContent()).isEqualTo(delivered);
+        ByteString read = ByteString.EMPTY;
+        Iterator<ReadContentResponse> frames = EntityServiceGrpc.newBlockingStub(core.channel())
+                .readContent(ReadContentRequest.newBuilder().setReference(delivered.getReference()).build());
+        while (frames.hasNext()) {
+            ReadContentResponse frame = frames.next();
+            assertThat(frame.getSerializedSize()).isLessThan(MIB);
+            read = read.concat(frame.getChunk());
+        }
+        assertThat(read).isEqualTo(bytes);
     }
 
     @Test

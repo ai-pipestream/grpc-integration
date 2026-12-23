@@ -29,12 +29,15 @@ import java.util.Optional;
 /**
  * Serves {@code EntityService.ReadContent}: the content bytes of one
  * recorded revision, as a header and chunks. Bytes recorded inline come from
- * the payload store. Any other content is streamed from the connector's
+ * the payload store, which holds them for the row's current revision. Any
+ * other content is streamed from the connector's
  * Fetch through the saved connection, one frame at a time, so the caller's
  * reading pace is the connector's sending pace. The bytes are served only
  * when the connector's envelope is the revision asked for, or holds the same
  * content; a revision that is no longer the current one is fetched only for
- * a kind with supports_revision_fetch. The core stores no fetched bytes: a
+ * a kind with supports_revision_fetch, and is otherwise read as the current
+ * one when both were recorded with the same content (content_revision_id or
+ * SHA-256). The core stores no fetched bytes: a
  * claim check ({@link ClaimChecks}) names a revision and is read as that
  * revision. A derived entity whose content is the claim check of its source
  * is read as the source.
@@ -44,13 +47,14 @@ final class ContentReads {
     /** The revision's bytes cannot be read: it is not stored and the connector cannot fetch it. */
     static final String CONTENT_UNAVAILABLE = "CONTENT_UNAVAILABLE";
 
-    /** Size of the chunks inline content is served in. */
-    private static final int INLINE_CHUNK_BYTES = 64 * 1024;
+    /** The most bytes a chunk of a read carries, whatever size the bytes were stored or fetched in. */
+    private static final int CHUNK_BYTES = 64 * 1024;
 
     private final Connectors connectors;
     private final EntityRecorder recorder;
     private final PayloadStore payloads;
     private final LedgerServiceGrpc.LedgerServiceBlockingStub ledger;
+    private final LineageWalk history;
 
     /**
      * Creates the reader.
@@ -59,13 +63,15 @@ final class ContentReads {
      * @param recorder computes the revision of a fetched envelope and settles the payload store
      * @param payloads holds the recorded envelopes
      * @param ledger reads the rows
+     * @param history finds a revision that is no longer the row's current one
      */
     ContentReads(Connectors connectors, EntityRecorder recorder, PayloadStore payloads,
-            LedgerServiceGrpc.LedgerServiceBlockingStub ledger) {
+            LedgerServiceGrpc.LedgerServiceBlockingStub ledger, LineageWalk history) {
         this.connectors = connectors;
         this.recorder = recorder;
         this.payloads = payloads;
         this.ledger = ledger;
+        this.history = history;
     }
 
     /**
@@ -105,8 +111,7 @@ final class ContentReads {
             throw EntityErrors.invalid("revision.revision_id is required");
         }
         Connectors.Resolved connection = connectors.saved(ref.getConnectionId());
-        EntityGrpcService.sameConnection(ref, connection, field);
-        Asset row = ledger.getAsset(GetAssetRequest.newBuilder().setRef(ref).build()).getAsset();
+        Asset row = row(ref, connection, field);
         boolean current = !row.hasDeletedAt() && row.getRevisionId().equals(revision.getRevisionId());
         if (current) {
             Optional<Content> inline = recorder.settled(ref, () -> payloads.get(row.getAssetId()))
@@ -118,7 +123,7 @@ final class ContentReads {
             }
         }
         if (row.hasLineage()) {
-            Optional<EntityRevision> source = current ? contentSource(row) : Optional.empty();
+            Optional<EntityRevision> source = current ? contentSource(row) : currentOfTheSameContent(row, revision);
             revision(source.orElseThrow(() -> unavailable("derived entity " + row.getAssetId()
                     + " holds no content of revision " + revision.getRevisionId(), row)), field, offset, length,
                     observer);
@@ -130,10 +135,46 @@ final class ContentReads {
                         + connection.connectorId()));
         boolean exact = kind.getCapabilities().getSupportsRevisionFetch();
         if (!current && !exact) {
-            throw unavailable("revision " + revision.getRevisionId() + " of " + row.getAssetId()
-                    + " is not the current one, and kind " + ref.getKind() + " cannot fetch a past revision", row);
+            revision(currentOfTheSameContent(row, revision).orElseThrow(() -> unavailable("revision "
+                    + revision.getRevisionId() + " of " + row.getAssetId() + " is not the current one, its content"
+                    + " is not that of the current one, and kind " + ref.getKind()
+                    + " cannot fetch a past revision", row)), field, offset, length, observer);
+            return;
         }
         fetch(new Fetched(connection, row, current, exact, revision.getRevisionId()), offset, length, observer);
+    }
+
+    /**
+     * Reads the row of an entity. A connector's entity names the connector of
+     * its connection; a derived one names its producer.
+     */
+    private Asset row(EntityRef ref, Connectors.Resolved connection, String field) {
+        Asset row;
+        try {
+            row = ledger.getAsset(GetAssetRequest.newBuilder().setRef(ref).build()).getAsset();
+        } catch (StatusRuntimeException e) {
+            if (e.getStatus().getCode() == Status.Code.NOT_FOUND) {
+                EntityGrpcService.sameConnection(ref, connection, field);
+            }
+            throw e;
+        }
+        if (!row.hasLineage()) {
+            EntityGrpcService.sameConnection(ref, connection, field);
+        }
+        return row;
+    }
+
+    /**
+     * The current revision of a live row, when the revision asked for was
+     * recorded with the same content revision or the same digest; else empty.
+     */
+    private Optional<EntityRevision> currentOfTheSameContent(Asset row, EntityRevision revision) {
+        if (row.hasDeletedAt()) {
+            return Optional.empty();
+        }
+        return history.recorded(revision)
+                .filter(past -> sameContent(row, past.getContentRevisionId(), past.getContent().getSha256()))
+                .map(past -> revision.toBuilder().setRevisionId(row.getRevisionId()).build());
     }
 
     /** The source revision whose claim check a derived row holds as its content; empty when it holds none. */
@@ -159,7 +200,7 @@ final class ContentReads {
         int from = (int) offset;
         int end = from + (int) Math.min(bytes.size() - offset, length == 0 ? Long.MAX_VALUE : length);
         while (from < end) {
-            int to = Math.min(end, from + INLINE_CHUNK_BYTES);
+            int to = Math.min(end, from + CHUNK_BYTES);
             observer.onNext(ReadContentResponse.newBuilder().setChunk(bytes.substring(from, to)).build());
             from = to;
         }
@@ -262,10 +303,13 @@ final class ContentReads {
 
     /** True when the row and the fetched envelope name the same content revision or the same digest. */
     private static boolean sameContent(Asset row, Entity fetched) {
-        return (!row.getContentRevisionId().isEmpty()
-                && row.getContentRevisionId().equals(fetched.getContentRevisionId()))
-                || (!row.getContent().getSha256().isEmpty()
-                        && row.getContent().getSha256().equalsIgnoreCase(fetched.getContent().getSha256()));
+        return sameContent(row, fetched.getContentRevisionId(), fetched.getContent().getSha256());
+    }
+
+    /** True when the row names that content revision or that digest. */
+    private static boolean sameContent(Asset row, String contentRevisionId, String sha256) {
+        return (!row.getContentRevisionId().isEmpty() && row.getContentRevisionId().equals(contentRevisionId))
+                || (!row.getContent().getSha256().isEmpty() && row.getContent().getSha256().equalsIgnoreCase(sha256));
     }
 
     private static StatusRuntimeException unavailable(String message, Asset row) {
@@ -279,7 +323,10 @@ final class ContentReads {
                 + size + " bytes)").asRuntimeException();
     }
 
-    /** Passes on the asked range of the connector's chunks and checks the whole against what the connector declared. */
+    /**
+     * Passes on the asked range of the connector's chunks, cut to {@link #CHUNK_BYTES}, and checks the whole
+     * against what the connector declared.
+     */
     private static final class Relay {
 
         private final StreamObserver<ReadContentResponse> observer;
@@ -319,7 +366,10 @@ final class ContentReads {
             int to = from + (int) Math.min(bytes.size() - skip, remaining);
             skip = 0;
             remaining -= to - from;
-            observer.onNext(ReadContentResponse.newBuilder().setChunk(bytes.substring(from, to)).build());
+            for (int at = from; at < to; at += CHUNK_BYTES) {
+                observer.onNext(ReadContentResponse.newBuilder()
+                        .setChunk(bytes.substring(at, Math.min(to, at + CHUNK_BYTES))).build());
+            }
         }
 
         /** Checks the count and the digests once the connector streamed the whole object. */

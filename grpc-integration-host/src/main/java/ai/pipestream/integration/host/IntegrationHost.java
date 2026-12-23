@@ -72,7 +72,8 @@ public final class IntegrationHost implements AutoCloseable {
         Function<String, ManagedChannel> endpoints = target -> transport.channel(target).build();
         Deque<AutoCloseable> opened = new ArrayDeque<>();
         try {
-            Ledger ledger = settings.ledgerJdbcUrl().isEmpty() ? new Ledger() : Ledger.open(settings.ledgerJdbcUrl());
+            Ledger ledger = settings.ledgerJdbcUrl().isEmpty() ? new Ledger(settings.ledgerBatchSize())
+                    : Ledger.open(settings.ledgerJdbcUrl(), settings.ledgerBatchSize());
             opened.push(ledger);
             String name = InProcessServerBuilder.generateName();
             ExecutorService ledgerCalls = Executors.newVirtualThreadPerTaskExecutor();

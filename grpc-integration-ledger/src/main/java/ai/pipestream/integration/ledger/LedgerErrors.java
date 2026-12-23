@@ -1,5 +1,6 @@
 package ai.pipestream.integration.ledger;
 
+import ai.pipestream.integration.v1.EntityRevision;
 import com.google.protobuf.Any;
 import com.google.rpc.Code;
 import com.google.rpc.ErrorInfo;
@@ -7,6 +8,8 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.StreamObserver;
+import java.util.List;
+import java.util.stream.Collectors;
 
 /** Builds the gRPC failures the ledger answers with and ends calls with them. */
 final class LedgerErrors {
@@ -16,6 +19,9 @@ final class LedgerErrors {
 
     /** Reason of a current revision recorded with another fingerprint. */
     static final String REVISION_CONFLICT = "REVISION_CONFLICT";
+
+    /** Reason of a derived revision offered for a live row that other entities are the sources of. */
+    static final String LINEAGE_CONFLICT = "LINEAGE_CONFLICT";
 
     private LedgerErrors() {
     }
@@ -73,6 +79,30 @@ final class LedgerErrors {
                 .setCode(Code.FAILED_PRECONDITION_VALUE)
                 .setMessage("revision " + revisionId + " of " + assetId
                         + " was recorded with another fingerprint")
+                .addDetails(Any.pack(info))
+                .build());
+    }
+
+    /**
+     * A revision offered for a live row that is derived from other entities than the row is.
+     *
+     * @param assetId the row key
+     * @param sources the source revisions the row is derived from; empty for a row that is not derived
+     * @return FAILED_PRECONDITION with reason LINEAGE_CONFLICT
+     */
+    static StatusRuntimeException lineageConflict(String assetId, List<EntityRevision> sources) {
+        String held = sources.stream().map(source -> AssetIds.of(source.getRef())).distinct()
+                .collect(Collectors.joining(", "));
+        ErrorInfo info = ErrorInfo.newBuilder()
+                .setReason(LINEAGE_CONFLICT)
+                .setDomain(DOMAIN)
+                .putMetadata("asset_id", assetId)
+                .putMetadata("derived_from", held)
+                .build();
+        return StatusProto.toStatusRuntimeException(com.google.rpc.Status.newBuilder()
+                .setCode(Code.FAILED_PRECONDITION_VALUE)
+                .setMessage(assetId + " is live and " + (held.isEmpty() ? "not derived"
+                        : "derived from " + held) + "; another source cannot write it")
                 .addDetails(Any.pack(info))
                 .build());
     }

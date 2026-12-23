@@ -135,8 +135,9 @@ final class Transforms {
      *     accepts; NOT_FOUND for an unknown transform, connection, entity or revision;
      *     FAILED_PRECONDITION when a type of the definition is not registered, a stored mapping no
      *     longer compiles, the mapping fails on the input, the envelope cannot be read
-     *     (CONTENT_UNAVAILABLE), a PRE hook stops the call or an output's revision is recorded with
-     *     another fingerprint (REVISION_CONFLICT)
+     *     (CONTENT_UNAVAILABLE), a PRE hook stops the call, an output's revision is recorded with
+     *     another fingerprint (REVISION_CONFLICT) or an output's row is live and derived from
+     *     another entity (LINEAGE_CONFLICT)
      */
     void map(MapEntityRequest request, StreamObserver<MapEntityResponse> observer) {
         Definition definition = switch (request.getMappingCase()) {

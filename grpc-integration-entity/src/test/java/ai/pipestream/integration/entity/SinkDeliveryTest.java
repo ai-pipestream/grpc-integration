@@ -39,6 +39,7 @@ import com.google.protobuf.Timestamp;
 import com.google.rpc.Code;
 import com.google.rpc.RetryInfo;
 import io.grpc.Server;
+import io.grpc.Status;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.StreamObserver;
 import java.util.List;
@@ -47,10 +48,13 @@ import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Sink delivery over a real catalog, ledger and payload store, to a fake sink. */
 class SinkDeliveryTest {
@@ -72,6 +76,8 @@ class SinkDeliveryTest {
         final AtomicInteger cancelled = new AtomicInteger();
         /** While true, a delivery is received and never answered. */
         volatile boolean silent;
+        /** When set, the next delivery ends its stream with it. */
+        final AtomicReference<Status> refusal = new AtomicReference<>();
         private final String sinkId;
 
         /** A sink registered as "fake-sink". */
@@ -104,6 +110,11 @@ class SinkDeliveryTest {
                 public void onNext(DeliverRequest request) {
                     received.add(request);
                     if (silent) {
+                        return;
+                    }
+                    Status refused = refusal.getAndSet(null);
+                    if (refused != null) {
+                        observer.onError(refused.asRuntimeException());
                         return;
                     }
                     Function<DeliverRequest, DeliverResponse> answer = answers.poll();
@@ -255,6 +266,32 @@ class SinkDeliveryTest {
 
         deliveries.deliverDue();
         assertThat(sink.received).hasSize(3);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"SERVER: Received message larger than max (5000000 vs. 4194304)",
+            "grpc: received message larger than max (5000000 vs. 4194304)",
+            "Received message larger than max (5000000 vs 4194304)",
+            "Received message exceeds the maximum configured message size."})
+    void aDeliveryTooLargeForASinkInAnotherLanguageFailsItsRowForGoodAndTheBindingGoesOn(String text) {
+        bind("b1", false);
+        recorder.record(source, upsert("c1", page("P1", "r1", 5)));
+        recorder.record(source, upsert("c2", page("P2", "r1", 6)));
+        sink.refusal.set(Status.RESOURCE_EXHAUSTED.withDescription(text));
+
+        deliveries.deliverDue();
+        deliveries.deliverDue();
+
+        assertThat(sink.received).extracting(request -> request.getChange().getEntity().getRef().getNativeId())
+                .containsExactly("P1", "P2");
+        assertThat(deliveries.backoff("b1")).isEmpty();
+        Asset large = row(ref("page", "P1"));
+        SinkDelivery failed = entry(large, "b1").orElseThrow();
+        assertThat(failed.getFailedRowVersion()).isEqualTo(large.getRowVersion());
+        assertThat(failed.getErrorMessage())
+                .isEqualTo("the delivery is larger than the sink accepts: RESOURCE_EXHAUSTED: " + text);
+        Asset next = row(ref("page", "P2"));
+        assertThat(entry(next, "b1").orElseThrow().getDeliveredRowVersion()).isEqualTo(next.getRowVersion());
     }
 
     @Test

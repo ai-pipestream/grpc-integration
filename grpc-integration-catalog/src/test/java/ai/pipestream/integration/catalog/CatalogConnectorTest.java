@@ -20,6 +20,7 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.function.Consumer;
 
@@ -98,6 +99,18 @@ class CatalogConnectorTest extends CatalogTestBase {
         assertThat(code(() -> catalog.registerConnector(RegisterConnectorRequest.getDefaultInstance())))
                 .isEqualTo(Status.Code.INVALID_ARGUMENT);
         assertThat(catalog.listConnectors().getConnectorsList()).isEmpty();
+    }
+
+    @Test
+    void theRefusalOfAConnectorThatCannotBeDescribedHoldsTheCodeAndDescriptionOfItsStatusAlone() throws Exception {
+        connector("conn:9095", confluence()).failure = Status.UNAVAILABLE.withDescription("io exception")
+                .withCause(new IOException("handshake timed out after 10000ms"));
+
+        StatusRuntimeException refused = failure(() -> catalog.registerConnector(at("conn:9095").build()));
+
+        assertThat(refused.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+        assertThat(refused.getStatus().getDescription())
+                .isEqualTo("ConnectorService at conn:9095 did not describe itself: UNAVAILABLE: io exception");
     }
 
     @Test

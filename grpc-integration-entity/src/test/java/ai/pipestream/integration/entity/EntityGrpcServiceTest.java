@@ -168,7 +168,7 @@ class EntityGrpcServiceTest {
                     observer.onCompleted();
                 }
                 case "broken" -> observer.onError(Status.INTERNAL.withDescription("parser crashed")
-                        .asRuntimeException());
+                        .withCause(new IllegalStateException("at the parser")).asRuntimeException());
                 case "slow" -> {
                     // never answers; the core's deadline ends the call
                 }
@@ -312,12 +312,23 @@ class EntityGrpcServiceTest {
     }
 
     @Test
+    void theFailureOfAnActionAHookStoppedHoldsTheCodeAndDescriptionOfTheHooksStatusAlone() {
+        hook("broken", Action.ACTION_FETCH, 0, HookFailurePolicy.HOOK_FAILURE_POLICY_FAIL_ACTION);
+        List<StatusRuntimeException> failure = new ArrayList<>();
+
+        drain(stub.fetchEntity(fetchPage()), failure);
+
+        assertThat(failure).singleElement().satisfies(e -> assertThat(e.getStatus().getDescription())
+                .isEqualTo("hook broken failed: INTERNAL: parser crashed"));
+    }
+
+    @Test
     void aFailedHookStopsTheActionUnlessItsPolicyIsContinue() throws Exception {
         hook("broken", Action.ACTION_FETCH, 0, HookFailurePolicy.HOOK_FAILURE_POLICY_CONTINUE);
         List<FetchEntityResponse> frames = new ArrayList<>();
         stub.fetchEntity(fetchPage()).forEachRemaining(frames::add);
         assertThat(frames.getFirst().getHook().getResult()).isEqualTo(HookResult.HOOK_RESULT_FAILED);
-        assertThat(frames.getFirst().getHook().getErrorMessage()).contains("parser crashed");
+        assertThat(frames.getFirst().getHook().getErrorMessage()).isEqualTo("INTERNAL: parser crashed");
         assertThat(frames).hasSize(4);
 
         hook("slow", Action.ACTION_FETCH, 1, HookFailurePolicy.HOOK_FAILURE_POLICY_UNSPECIFIED);

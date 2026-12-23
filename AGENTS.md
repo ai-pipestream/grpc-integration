@@ -56,7 +56,8 @@ results per caller.
 envelope, connector service, catalog, hooks, sinks, ledger, CEL Map /
 Project) is signed off as revision 5 and its protos are in this repo's
 `grpc-integration-api` module. `grpc-integration-ledger` implements its two
-ledger services over a ledger kept in memory or in SQLite, and
+ledger services over a ledger kept in memory or in SQLite, which works
+through many rows in batches so that no call keeps the others waiting, and
 `grpc-integration-catalog` implements its `CatalogService` with secrets
 sealed at rest. `grpc-integration-entity` serves its
 `EntityService` (`ListActions`, `ProbeConnection`,
@@ -204,6 +205,10 @@ if it works.
   built through `ai.pipestream.server.GrpcTransport`; one built any other
   way has gRPC's 4 MiB default, no TLS and no check of its callers, and is a
   finding.
+- No ledger call holds the ledger's lock for work that grows with a connection
+  or a scope. The rows of one hold are bounded by
+  `INTEGRATION_LEDGER_BATCH_SIZE`, and a store read has an index to its first
+  row.
 
 **Transport security**
 - Connection secrets travel between the processes, so TLS and authenticated

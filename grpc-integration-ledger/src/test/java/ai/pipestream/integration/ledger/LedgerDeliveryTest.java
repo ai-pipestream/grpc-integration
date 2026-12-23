@@ -23,6 +23,7 @@ import java.util.Optional;
 
 import static ai.pipestream.integration.ledger.LedgerFixtures.access;
 import static ai.pipestream.integration.ledger.LedgerFixtures.asset;
+import static ai.pipestream.integration.ledger.LedgerFixtures.delete;
 import static ai.pipestream.integration.ledger.LedgerFixtures.derived;
 import static ai.pipestream.integration.ledger.LedgerFixtures.ref;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -87,10 +88,10 @@ class LedgerDeliveryTest {
         record(asset(ACL, "1"));
         record(asset(PAGE, "1").setAccess(access(ACL)));
 
-        Ledger.Refreshed refreshed = ledger.refreshAccess(Optional.of(ACL), "", 0);
+        Ledger.Refreshed refreshed = ledger.refreshAccess(Optional.of(ACL), "", 0, "");
 
         assertThat(refreshed.assets()).isEmpty();
-        assertThat(refreshed.more()).isFalse();
+        assertThat(refreshed.nextPageToken()).isEmpty();
     }
 
     @Test
@@ -99,8 +100,8 @@ class LedgerDeliveryTest {
         Asset before = record(asset(PAGE, "1").setAccess(access(ACL)));
         Asset written = record(asset(ACL, "2").setRunId("run-2"));
 
-        Ledger.Refreshed refreshed = ledger.refreshAccess(Optional.of(ACL), "", 0);
-        Ledger.Refreshed again = ledger.refreshAccess(Optional.of(ACL), "", 0);
+        Ledger.Refreshed refreshed = ledger.refreshAccess(Optional.of(ACL), "", 0, "");
+        Ledger.Refreshed again = ledger.refreshAccess(Optional.of(ACL), "", 0, "");
 
         assertThat(refreshed.assets()).hasSize(1);
         Asset after = refreshed.assets().get(0);
@@ -118,9 +119,9 @@ class LedgerDeliveryTest {
     void aDeleteOfAControlMakesTheRowsThatNameItStale() {
         record(asset(ACL, "1"));
         record(asset(PAGE, "1").setAccess(access(ACL)));
-        ledger.delete(ACL, "run-2", "", Optional.empty());
+        delete(ledger, ACL, "run-2", "", Optional.empty());
 
-        assertThat(ledger.refreshAccess(Optional.of(ACL), "", 0).assets())
+        assertThat(ledger.refreshAccess(Optional.of(ACL), "", 0, "").assets())
                 .extracting(Asset::getRef).containsExactly(PAGE);
     }
 
@@ -133,7 +134,7 @@ class LedgerDeliveryTest {
                 .setAccess(EntityAccess.newBuilder().addAllOf(access(ACL))));
         record(asset(ACL, "2"));
 
-        assertThat(ledger.refreshAccess(Optional.of(ACL), "", 0).assets())
+        assertThat(ledger.refreshAccess(Optional.of(ACL), "", 0, "").assets())
                 .extracting(Asset::getRef).containsExactly(PAGE, text);
     }
 
@@ -145,8 +146,8 @@ class LedgerDeliveryTest {
         record(asset(PAGE, "1").setAccess(access(ACL)));
         record(asset(parent, "2"));
 
-        Ledger.Refreshed controls = ledger.refreshAccess(Optional.of(parent), "", 0);
-        Ledger.Refreshed pages = ledger.refreshAccess(Optional.of(ACL), "", 0);
+        Ledger.Refreshed controls = ledger.refreshAccess(Optional.of(parent), "", 0, "");
+        Ledger.Refreshed pages = ledger.refreshAccess(Optional.of(ACL), "", 0, "");
 
         assertThat(controls.assets()).extracting(Asset::getRef).containsExactly(ACL);
         assertThat(pages.assets()).isEmpty();
@@ -158,10 +159,10 @@ class LedgerDeliveryTest {
         record(asset(ACL, "1"));
         record(asset(gone, "1").setAccess(access(ACL)));
         record(asset(PAGE, "1"));
-        ledger.delete(gone, "run-1", "", Optional.empty());
+        delete(ledger, gone, "run-1", "", Optional.empty());
         record(asset(ACL, "2"));
 
-        assertThat(ledger.refreshAccess(Optional.of(ACL), "", 0).assets()).isEmpty();
+        assertThat(ledger.refreshAccess(Optional.of(ACL), "", 0, "").assets()).isEmpty();
     }
 
     @Test
@@ -172,15 +173,15 @@ class LedgerDeliveryTest {
         }
         record(asset(ACL, "2"));
 
-        Ledger.Refreshed first = ledger.refreshAccess(Optional.of(ACL), "", 2);
-        Ledger.Refreshed second = ledger.refreshAccess(Optional.of(ACL), "", 2);
+        Ledger.Refreshed first = ledger.refreshAccess(Optional.of(ACL), "", 2, "");
+        Ledger.Refreshed second = ledger.refreshAccess(Optional.of(ACL), "", 2, "");
 
         assertThat(first.assets()).extracting(asset -> asset.getRef().getNativeId())
                 .containsExactly("a", "b");
-        assertThat(first.more()).isTrue();
+        assertThat(first.nextPageToken()).isNotEmpty();
         assertThat(second.assets()).extracting(asset -> asset.getRef().getNativeId())
                 .containsExactly("c");
-        assertThat(second.more()).isFalse();
+        assertThat(second.nextPageToken()).isEmpty();
     }
 
     @Test
@@ -194,12 +195,12 @@ class LedgerDeliveryTest {
         record(asset(ACL, "2"));
         record(asset(otherAcl, "2"));
 
-        Ledger.Refreshed refreshed = ledger.refreshAccess(Optional.empty(), "c1", 0);
+        Ledger.Refreshed refreshed = ledger.refreshAccess(Optional.empty(), "c1", 0, "");
 
         assertThat(refreshed.assets()).extracting(Asset::getRef).containsExactly(PAGE);
         assertThat(row(otherPage).getAccessPosition()).isLessThan(row(otherAcl).getChangePosition());
         assertThat(catchThrowableOfType(StatusRuntimeException.class,
-                () -> ledger.refreshAccess(Optional.empty(), "", 0)).getStatus().getCode())
+                () -> ledger.refreshAccess(Optional.empty(), "", 0, "")).getStatus().getCode())
                 .isEqualTo(Status.Code.INVALID_ARGUMENT);
     }
 
@@ -324,7 +325,7 @@ class LedgerDeliveryTest {
     void anAckOfADeleteKeepsTheRowDeleted() {
         Asset one = record(asset(PAGE, "1"));
         ledger.recordDelivery(PAGE, "b1", one.getRowVersion(), Optional.of(ack(1)), "");
-        Asset deleted = ledger.delete(PAGE, "run-2", "", Optional.empty()).get(0).asset();
+        Asset deleted = delete(ledger, PAGE, "run-2", "", Optional.empty()).get(0).asset();
 
         Asset row = acked(PAGE, "b1", deleted.getRowVersion());
 
@@ -384,7 +385,7 @@ class LedgerDeliveryTest {
         Asset acl = record(asset(ACL, "2"));
         acked(ACL, "b1", acl.getRowVersion());
 
-        ledger.refreshAccess(Optional.of(ACL), "", 0);
+        ledger.refreshAccess(Optional.of(ACL), "", 0, "");
 
         assertThat(due("b1", 0, false)).isEmpty();
         assertThat(due("b1", 0, true)).containsExactly(PAGE);
@@ -408,8 +409,8 @@ class LedgerDeliveryTest {
         record(asset(never, "1"));
         acked(PAGE, "b1", one.getRowVersion());
 
-        ledger.delete(PAGE, "run-2", "", Optional.empty());
-        ledger.delete(never, "run-2", "", Optional.empty());
+        delete(ledger, PAGE, "run-2", "", Optional.empty());
+        delete(ledger, never, "run-2", "", Optional.empty());
 
         assertThat(due("b1", 0, false)).containsExactly(PAGE);
         assertThat(due("b2", 0, false)).isEmpty();
@@ -456,7 +457,7 @@ class LedgerDeliveryTest {
     @Test
     void aHookRunOnADeletedRowOrOneDeletedSinceItStartedIsIgnored() {
         record(asset(PAGE, "1"));
-        ledger.delete(PAGE, "run-2", "", Optional.empty());
+        delete(ledger, PAGE, "run-2", "", Optional.empty());
 
         Ledger.HookRecorded onDeleted = ledger.recordHookRun(PAGE, run("parse", "1", "1"), 0);
         Asset revived = record(asset(PAGE, "1"));
@@ -500,7 +501,7 @@ class LedgerDeliveryTest {
         record(asset(elsewhere, "1"));
         record(asset(foreign, "1"));
         record(asset(child, "2").setScope(space).addParents(PAGE));
-        ledger.delete(elsewhere, "run-2", "", Optional.empty());
+        delete(ledger, elsewhere, "run-2", "", Optional.empty());
 
         assertThat(listed(ListAssetsRequest.newBuilder()))
                 .containsExactly(PAGE, child, space, elsewhere, foreign);
@@ -574,7 +575,7 @@ class LedgerDeliveryTest {
         Asset marked = row(PAGE);
         Asset delivered = acked(PAGE, "b1", written.getRowVersion());
         Asset hooked = ledger.recordHookRun(PAGE, run("parse", "1", "1"), 0).asset();
-        Asset deleted = ledger.delete(PAGE, "run-3", "", Optional.empty()).get(0).asset();
+        Asset deleted = delete(ledger, PAGE, "run-3", "", Optional.empty()).get(0).asset();
         cancel.run();
         record(asset(PAGE, "2"));
 

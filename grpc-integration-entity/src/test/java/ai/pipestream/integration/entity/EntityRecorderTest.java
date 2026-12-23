@@ -11,6 +11,7 @@ import ai.pipestream.integration.v1.Change;
 import ai.pipestream.integration.v1.ChangeOperation;
 import ai.pipestream.integration.v1.ConnectorRegistration;
 import ai.pipestream.integration.v1.Content;
+import ai.pipestream.integration.v1.DeleteAssetResponse;
 import ai.pipestream.integration.v1.Entity;
 import ai.pipestream.integration.v1.EntityAccess;
 import ai.pipestream.integration.v1.GetAssetRequest;
@@ -257,5 +258,76 @@ class EntityRecorderTest {
                 .setEntity(Entity.newBuilder().setRef(ref("group", "G1")))
                 .setOccurredAt(Timestamp.newBuilder().setSeconds(1_900_000_000L)).build());
         assertThat(row("page", "P1").getRowVersion()).isGreaterThan(refreshed.getRowVersion());
+    }
+
+    private Change guardedPage(String nativeId, String group) {
+        return upsert("u" + nativeId, page(nativeId, "v1", 5).toBuilder()
+                .setAccess(EntityAccess.newBuilder().addControls(ref("group", group))).build());
+    }
+
+    private static Change deleteOf(String kind, String nativeId) {
+        return Change.newBuilder().setChangeId("d-" + nativeId)
+                .setOperation(ChangeOperation.CHANGE_OPERATION_DELETE)
+                .setEntity(Entity.newBuilder().setRef(ref(kind, nativeId)))
+                .setOccurredAt(Timestamp.newBuilder().setSeconds(1_900_000_000L)).build();
+    }
+
+    @Test
+    void aDeleteThatFailsPartWayRefreshesTheRowsTheControlsMarkedByThenGuard() {
+        recorder.record(source, upsert("g1", group("G1", "r1")));
+        recorder.record(source, guardedPage("P1", "G1"));
+        Asset before = row("page", "P1");
+        core.failingLedgerWrite = "DeleteAsset";
+        core.answersBeforeFailure = 1;
+
+        assertThatThrownBy(() -> recorder.record(source, deleteOf("group", "G1")))
+                .hasMessageContaining("ledger refused DeleteAsset");
+
+        assertThat(row("group", "G1").hasDeletedAt()).isTrue();
+        assertThat(row("page", "P1").getRowVersion()).isGreaterThan(before.getRowVersion());
+    }
+
+    @Test
+    void aRowRecordedAgainBeforeADeletesCascadeIsAnsweredKeepsItsEnvelope() {
+        recorder.record(source, upsert("u1", Entity.newBuilder().setRef(ref("space", "S1")).setRevisionId("r1")
+                .setObservedAt(WritingConnector.READ_AT).setPayload(Any.pack(Timestamp.getDefaultInstance()))
+                .build()));
+        recorder.record(source, upsert("u2", page("P1", "v1", 5)));
+        recorder.record(source, upsert("u3", page("P2", "v1", 5)));
+        Entity again = page("P1", "v2", 6).toBuilder()
+                .setObservedAt(Timestamp.newBuilder().setSeconds(1_900_000_001L)).build();
+        core.beforeLedgerAnswer = message -> {
+            if (message instanceof DeleteAssetResponse deleted
+                    && deleted.getAsset().getRef().equals(ref("page", "P1"))) {
+                recorder.record(source, upsert("u4", again));
+            }
+        };
+
+        List<EntityRecorder.Recorded> marked = recorder.record(source, deleteOf("space", "S1"));
+
+        assertThat(marked).extracting(recorded -> recorded.change().getEntity().getRef().getNativeId())
+                .containsExactly("S1", "P1", "P2");
+        assertThat(row("page", "P1").hasDeletedAt()).isFalse();
+        assertThat(core.payloads.get(row("page", "P1").getAssetId()).orElseThrow().getPayload())
+                .isEqualTo(again.getPayload());
+        assertThat(core.payloads.get(row("page", "P2").getAssetId())).isEmpty();
+    }
+
+    @Test
+    void everyRowAControlGuardsIsRefreshedWhateverTheBatchSizeOfTheLedger() throws Exception {
+        try (CoreFixture small = new CoreFixture(new WritingConnector(), 1)) {
+            EntityRecorder batched = new EntityRecorder(small.catalog, small.ledgerWrite, small.payloads);
+            batched.record(source, upsert("g1", group("G1", "r1")));
+            for (int i = 0; i < 4; i++) {
+                batched.record(source, guardedPage("P" + i, "G1"));
+            }
+
+            long changed = batched.record(source, upsert("g2", group("G1", "r2"))).getFirst().row().getChangePosition();
+
+            for (int i = 0; i < 4; i++) {
+                assertThat(small.ledger.getAsset(GetAssetRequest.newBuilder().setRef(ref("page", "P" + i)).build())
+                        .getAsset().getAccessPosition()).isGreaterThan(changed);
+            }
+        }
     }
 }

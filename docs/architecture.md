@@ -99,8 +99,31 @@ rows a sink binding has still to receive are read by row version
 (`ListUndelivered`), a bounded number per call, from the position up to
 which the ledger last found none due for the binding. The core delivers
 each binding on a worker of its own and cancels a delivery its sink does
-not answer within the binding's `delivery_timeout`. The
-catalog holds connectors, hooks, sinks, sink bindings and connections.
+not answer within the binding's `delivery_timeout`; the `Fetch` of an entity
+whose envelope is lost has the same deadline.
+
+One call at a time has the ledger. A call with many rows to read or to
+change (`ListAssets`, the snapshot of `Watch`, `DeleteAsset`, `Reconcile`,
+`ReconcileScope`) works in batches of at most `INTEGRATION_LEDGER_BATCH_SIZE`
+rows, each stored together or not at all, and the calls that wait are served
+between two batches in the order they came. `ListUndelivered` and
+`RefreshAccess` answer at most a batch per page. An index leads to the rows
+of a connection, a kind, a scope, an access control or a source, to the rows
+no run has seen since a pass began and to those whose access is stale. A
+list that filters by parent, status, phase or producer reads the rows its
+other filters leave, a batch at a time.
+
+- A list is no snapshot: it returns each row as it is when it gets there.
+- A reconcile checks a row again at the moment it marks it, so one seen or
+  recorded since the pass began survives. Repeated after a failure, it marks
+  the rest.
+- The rows a delete cascades to are kept as work still to do, stored with
+  the delete. A write of such a row marks it deleted first, so the outcome is
+  that of a cascade done at once. When the call fails or the process stops,
+  the next delete or reconcile of the connection, or the next start, finishes
+  the cascade.
+
+The catalog holds connectors, hooks, sinks, sink bindings and connections.
 Secrets of connections and bindings are sealed and write-only: the
 catalog never returns them.
 
@@ -118,9 +141,16 @@ the fingerprint, so a source whose locator differs on every read keeps its
 revision.
 
 An entity the core passes on without recording it (`DiscoverEntities`,
-`FetchEntity`) carries no reference. A derived entity holds its content
-inline or carries the claim check of its source, which is all the core can
+`FetchEntity`) carries no reference. A hook emits the content of its output
+inline or copies the claim check of its subject, which is all the core can
 read for it; a hook that sends any other reference fails.
+
+Inline content bytes go no further than the payload store, which keeps
+them with the envelope of the row's current revision. The row, the run log,
+the hook subject and the deliveries carry the claim check of the entity's
+own revision instead, and `ReadContent` serves the bytes from the payload
+store. No size decides this: content is never inline in what the core hands
+on.
 
 ## OKF sink
 
