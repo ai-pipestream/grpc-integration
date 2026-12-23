@@ -52,6 +52,10 @@ import org.junit.jupiter.api.Test;
 /** Watch runs over a real catalog and ledger and a fake connector's WatchChanges. */
 class WatchRunTest {
 
+    /** The time the full sweeps of the scripts count from. */
+    private static final Timestamp SWEPT_AT = WritingConnector.READ_AT.toBuilder()
+            .setSeconds(WritingConnector.READ_AT.getSeconds() + 60).build();
+
     private final WritingConnector connector = new WritingConnector();
     private CoreFixture core;
 
@@ -84,6 +88,21 @@ class WatchRunTest {
     private static ExtractEvent marker() {
         return ExtractEvent.newBuilder().setScopeCompleted(ScopeCompleted.newBuilder().setScope(ref("space", "S1"))
                 .addEnumeratedKinds("page").setStartedAt(WritingConnector.READ_AT)).build();
+    }
+
+    /** The marker as a WatchChanges stream sends it for a scope whose full sweep counts from {@link #SWEPT_AT}. */
+    private static ExtractEvent fullSweepMarker() {
+        return ExtractEvent.newBuilder().setScopeCompleted(marker().getScopeCompleted().toBuilder()
+                .setFullSweepAt(SWEPT_AT).setCompletedAt(WritingConnector.READ_AT)).build();
+    }
+
+    private static ScopeCursor cursor(String cursor) {
+        return ScopeCursor.newBuilder().setScope(ref("space", "S1")).setCursor(cursor).build();
+    }
+
+    /** The entry as stored for a scope whose last full sweep counts from {@link #SWEPT_AT}. */
+    private static ScopeCursor swept(String cursor) {
+        return cursor(cursor).toBuilder().setFullSweepAt(SWEPT_AT).build();
     }
 
     private static ExtractEvent passCompleted(String cursor, boolean full) {
@@ -170,7 +189,6 @@ class WatchRunTest {
         assertThat(running.getState()).isEqualTo(RunState.RUN_STATE_RUNNING);
         assertThat(running.getEntityCountsMap()).containsEntry("space", 1L).containsEntry("page", 2L);
         assertThat(running.getCursorsList()).extracting(ScopeCursor::getCursor).containsExactly("c2");
-        assertThat(running.getLastFullPassAt()).isEqualTo(WritingConnector.READ_AT);
         assertThat(running.hasLastPassAt()).isTrue();
         assertThat(checkpoint()).extracting(ScopeCursor::getCursor).containsExactly("c2");
         assertThat(row("page", "P1").getRunId()).isEqualTo(started.getRunId() + "-pass-1");
@@ -196,32 +214,39 @@ class WatchRunTest {
     }
 
     @Test
-    void aFullPassIsReconciledOnlyWhenTheRunSetAFullPassInterval() throws Exception {
+    void aFullSweepMarkerIsReconciledAndDatesTheCursorItsPassEndsWith() throws Exception {
         connector.watchScripts.add(waiting(change(page("P1", "v1", 1)), change(page("P9", "v1", 9)), marker(),
-                passCompleted("c1", false), change(page("P1", "v1", 1)), marker(), passCompleted("c2", true)));
+                passCompleted("c1", false), change(page("P1", "v1", 1)), fullSweepMarker(),
+                passCompleted("c2", true), passCompleted("c3", false)));
 
         Run started = startWatch(request().setFullPassInterval(Duration.newBuilder().setSeconds(3600)).build());
-        Run running = until(started.getRunId(), run -> run.getPasses() == 2);
+        Run running = until(started.getRunId(), run -> run.getPasses() == 3);
         cancel(started.getRunId());
         List<PassRecorded> passes = frames(started.getRunId()).stream().filter(WatchRunResponse::hasPassRecorded)
                 .map(WatchRunResponse::getPassRecorded).toList();
 
         assertThat(row("page", "P9").getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_DELETED);
         assertThat(row("page", "P1").getStatus()).isNotEqualTo(AssetStatus.ASSET_STATUS_DELETED);
-        assertThat(passes).extracting(PassRecorded::getReconciled).containsExactly(0, 1);
+        assertThat(passes).extracting(PassRecorded::getReconciled).containsExactly(0, 1, 0);
+        assertThat(passes).extracting(PassRecorded::getCursorsList).containsExactly(List.of(cursor("c1")),
+                List.of(swept("c2")), List.of(swept("c3")));
         assertThat(running.getReconciled()).isEqualTo(1);
+        assertThat(running.getCursorsList()).containsExactly(swept("c3"));
+        assertThat(checkpoint()).containsExactly(swept("c3"));
         assertThat(opens(1).getFirst().getFullPassInterval().getSeconds()).isEqualTo(3600);
     }
 
     @Test
-    void aFullPassOfARunWithNoIntervalOrReconcileDeletesNothing() throws Exception {
-        connector.watchScripts.add(waiting(change(page("P9", "v1", 9)), passCompleted("c1", false), marker(),
-                passCompleted("c2", true)));
+    void aFullSweepMarkerOfARunWithNoIntervalOrReconcileDeletesNothingAndStoresNoTime() throws Exception {
+        connector.watchScripts.add(waiting(change(page("P9", "v1", 9)), passCompleted("c1", false),
+                fullSweepMarker(), passCompleted("c2", true)));
 
         Run started = startWatch(request().build());
-        until(started.getRunId(), run -> run.getPasses() == 2);
+        Run running = until(started.getRunId(), run -> run.getPasses() == 2);
 
         assertThat(row("page", "P9").getStatus()).isNotEqualTo(AssetStatus.ASSET_STATUS_DELETED);
+        assertThat(running.getCursorsList()).containsExactly(cursor("c2"));
+        assertThat(checkpoint()).containsExactly(cursor("c2"));
     }
 
     @Test
@@ -230,19 +255,19 @@ class WatchRunTest {
                 .setMessage("down").addDetails(Any.pack(RetryInfo.newBuilder()
                         .setRetryDelay(Duration.newBuilder().setNanos(20_000_000)).build())).build();
         connector.watchScripts.add(new WritingConnector.WatchScript(List.of(change(page("P1", "v1", 1)),
-                passCompleted("c1", true), change(page("P2", "v1", 2))),
+                fullSweepMarker(), passCompleted("c1", true), change(page("P2", "v1", 2))),
                 StatusProto.toStatusRuntimeException(unavailable)));
         connector.watchScripts.add(waiting(passCompleted("c3", false)));
 
-        Run started = startWatch(request().setSkipInitialPass(true).build());
+        Run started = startWatch(request().setSkipInitialPass(true)
+                .setFullPassInterval(Duration.newBuilder().setSeconds(3600)).build());
         Run running = until(started.getRunId(), run -> run.getPasses() == 2);
         List<WatchOpen> opens = opens(2);
 
         assertThat(running.getState()).isEqualTo(RunState.RUN_STATE_RUNNING);
-        assertThat(opens.get(1).getSinceList()).extracting(ScopeCursor::getCursor).containsExactly("c1");
+        assertThat(opens.get(1).getSinceList()).containsExactly(swept("c1"));
         assertThat(opens.get(1).getSkipInitialPass()).isFalse();
-        assertThat(opens.get(1).getLastFullPassAt()).isEqualTo(WritingConnector.READ_AT);
-        assertThat(checkpoint()).extracting(ScopeCursor::getCursor).containsExactly("c3");
+        assertThat(checkpoint()).containsExactly(swept("c3"));
     }
 
     @Test

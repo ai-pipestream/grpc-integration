@@ -234,14 +234,17 @@ message Asset {
   map<string, string> attributes = 99;
 }
 
-// Resume state for one connection: one cursor per scope, merged by scope.
+// Resume state for one connection: one entry per scope, merged by scope.
 // A pass replaces only the entries for the scopes it covered (an unset scope
-// is the connection-wide entry); other entries keep their cursors.
+// is the connection-wide entry); other entries stay as they are.
 message Checkpoint {
   // Connection the cursors belong to.
   string connection_id = 1;
-  // Current cursor per scope, each from the last sweep of that scope that
-  // was recorded to its end and whose FAIL_ACTION POST hooks succeeded.
+  // Current entry per scope: its cursor, from the last sweep of that scope
+  // that was recorded to its end and whose FAIL_ACTION POST hooks
+  // succeeded, and the time its last full sweep counts from. A stored
+  // entry holds a cursor, a time or both; a scope that has no cursor holds
+  // an empty one beside its time.
   repeated ScopeCursor cursors = 2;
   // Run that last merged into it.
   string run_id = 3;
@@ -402,12 +405,19 @@ service LedgerWriteService {
   // cascades included.
   rpc ReconcileScope(ReconcileScopeRequest) returns (stream ReconcileScopeResponse);
 
-  // Merge cursors of a pass into the connection checkpoint by scope: the
-  // one a scope marker carried, or those the pass ended with. The cursor of
-  // a scope whose row was deleted after the pass began (deleted_position
-  // greater than begin_position) is left out, whether or not the row lives
-  // again: the pass read that container from a cursor that no longer covers
-  // it, so the next pass sweeps it in full.
+  // Merge entries of a pass into the connection checkpoint by scope: the
+  // one of a scope marker, or those the pass ended with. Of a listed
+  // entry, the part that is unset keeps what is stored for its scope:
+  //   cursor and full_sweep_at  both are stored;
+  //   cursor only               the cursor is stored, the stored time kept;
+  //   full_sweep_at only        the time is stored, the stored cursor
+  //                             kept; an empty cursor when none is stored;
+  //   neither                   the scope's stored entry is removed, so
+  //                             the scope starts over.
+  // The entry of a scope whose row was deleted after the pass began
+  // (deleted_position greater than begin_position) is left out, whether or
+  // not the row lives again: the pass read that container from a cursor
+  // that no longer covers it, so the next pass sweeps it in full.
   rpc PutCheckpoint(PutCheckpointRequest) returns (PutCheckpointResponse);
 
   // Record the outcome of one sink delivery in the row's entry for the
@@ -764,7 +774,8 @@ message ReconcileScopeResponse {
 // Request to merge cursors into a checkpoint.
 message PutCheckpointRequest {
   // connection_id and run_id are required; cursors are merged by scope into
-  // the stored entries (listed scopes replaced, others kept).
+  // the stored entries, as PutCheckpoint says (listed scopes merged, others
+  // kept).
   Checkpoint checkpoint = 1;
   // BeginPassResponse.position of the pass the cursors come from. Required.
   int64 begin_position = 2;
@@ -774,7 +785,7 @@ message PutCheckpointRequest {
 message PutCheckpointResponse {
   // The full stored checkpoint with updated_at filled.
   Checkpoint checkpoint = 1;
-  // Scopes whose cursor was left out because the scope's row was deleted
+  // Scopes whose entry was left out because the scope's row was deleted
   // after the pass began.
   repeated EntityRef skipped_scopes = 2;
 }

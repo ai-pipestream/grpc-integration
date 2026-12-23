@@ -48,9 +48,14 @@ option java_package = "ai.pipestream.integration.v1";
 // scope the run finished from its stored cursor and the others where the
 // run started them (`since`, the checkpoint with `resume`, or in full); on
 // a watch run that has recorded a pass it starts from the stored
-// checkpoint. Any other stream failure fails the run, and so do a
-// FAIL_ACTION POST hook that failed and a frame larger than the core
-// accepts.
+// checkpoint. A stored entry carries the time its scope's last full sweep
+// counts from (ScopeCursor.full_sweep_at), so a watch run that set
+// full_pass_interval sweeps in full only the scopes that are due, on every
+// stream it opens, and a stream that goes on with a full sweep dates the
+// scopes it sweeps with the time of those swept before. A scope whose
+// markers carry no cursor has an entry with an empty cursor and that time.
+// Any other stream failure fails the run, and so do a FAIL_ACTION POST
+// hook that failed and a frame larger than the core accepts.
 //
 // Reconcile covers only what a sweep listed in full. For every
 // ScopeCompleted of a pass that is reconciled, the core reconciles the
@@ -59,8 +64,14 @@ option java_package = "ai.pipestream.integration.v1";
 // reconciled: not a kind read incrementally, not a kind the pass did not
 // read, not a scope whose sweep sent no marker. Which markers: all of a
 // pass when the request sets `reconcile`; whatever the request says, a
-// marker with ScopeCompleted.reswept, and every marker of a pass with
-// PassCompleted.full on a watch run that set full_pass_interval.
+// marker with ScopeCompleted.reswept, and on a watch run that set
+// full_pass_interval a marker with ScopeCompleted.full_sweep_at. Of the
+// markers a pass reconciles, those with full_sweep_at or `reswept` date
+// their scope: the core stores the time as the scope's
+// ScopeCursor.full_sweep_at, also when the marker listed no kind in full.
+// A marker the pass does not reconcile dates nothing, so a watch run with
+// neither `reconcile` nor full_pass_interval stores no time but that of a
+// `reswept` marker.
 //
 // The core calls LedgerWriteService.BeginPass before it reads the
 // checkpoint a pass starts from and before it records the pass's first
@@ -72,16 +83,14 @@ option java_package = "ai.pipestream.integration.v1";
 // recorded after the next pass's position, so that pass never deletes it.
 //
 // POST hooks run on each change as it is recorded, and end before the next
-// frame is handled. At a marker with a cursor the core reconciles the
-// marker, when it is one of those above, and then merges the cursor. Once
-// the pass has ended it reconciles the markers it has not reconciled yet,
-// then merges the other cursors, then (watch runs) sends PassRecorded. A
+// frame is handled. At a marker the core reconciles the marker, when it is
+// one of those above, and then merges the cursor the marker carries and
+// the time it dates its scope with. Once the pass has ended it merges the
+// cursors of its pass_completed, then (watch runs) sends PassRecorded. A
 // reconcile that fails ends the pass, and no cursor is merged after it. A
-// marker that PassCompleted.full decides about (enumerated_kinds, on a
-// watch run with full_pass_interval, without `reconcile` and `reswept`)
-// waits for the end of the pass with its cursor. A core that stops in
-// between reads the pass again from the cursors stored before; what was
-// recorded and not yet delivered is delivered from the ledger (sink.proto).
+// core that stops in between reads the pass again from the cursors stored
+// before; what was recorded and not yet delivered is delivered from the
+// ledger (sink.proto).
 //
 // A scope deleted under a watch run: an open WatchChanges stream holds its
 // cursors itself and would go on reading the container from a cursor that
@@ -217,11 +226,13 @@ message Run {
   map<string, int64> entity_counts = 7;
   // Entity errors so far.
   int32 errors = 8;
-  // Cursors the run merged into the checkpoint, the last one per scope: a
-  // scope's at its marker, the others at the end of the pass. Of a watch
-  // run, those of its last recorded pass and of the pass in progress. A
-  // cursor the merge left out (PutCheckpointResponse.skipped_scopes) is
-  // not listed.
+  // The checkpoint entries the run merged, the last one per scope, as
+  // stored: a scope's at its marker, the others at the end of the pass. Of
+  // a watch run, those of its last recorded pass and of the pass in
+  // progress. An entry with an empty cursor and a full_sweep_at dates a
+  // scope that has no cursor; one with neither is a scope the connector
+  // started over. A cursor the merge left out
+  // (PutCheckpointResponse.skipped_scopes) is not listed.
   repeated ScopeCursor cursors = 9;
   // EXTRACT runs only: true once the pass ended and its last cursors were
   // merged. False on a run that ended before, whatever `cursors` holds.
@@ -243,9 +254,6 @@ message Run {
   // BeginPassResponse.position of the pass in progress (EXTRACT: of the
   // run's one pass). Reconcile and the checkpoint merge use it.
   int64 begin_position = 18;
-  // WATCH: when the last recorded pass with PassCompleted.full completed;
-  // sent to the connector as WatchOpen.last_full_pass_at.
-  google.protobuf.Timestamp last_full_pass_at = 19;
 }
 
 // WATCH runs: one pass was recorded. Sent after the connector's
@@ -259,14 +267,14 @@ message PassRecorded {
   // begin_position, and is recorded on the rows the pass's reconcile
   // deletes.
   string pass_run_id = 2;
-  // The cursors the pass merged into the checkpoint, the last one per
-  // scope: those of its markers and of its pass_completed.
+  // The checkpoint entries the pass merged, the last one per scope, as
+  // Run.cursors: those of its markers and of its pass_completed.
   repeated ScopeCursor cursors = 3;
   // Changes recorded per kind in this pass.
   map<string, int64> entity_counts = 4;
   // Entity errors in this pass.
   int32 errors = 5;
-  // Rows the pass's reconciles deleted, at its markers and at its end.
+  // Rows the pass's reconciles deleted, at its markers.
   int32 reconciled = 6;
   // BeginPassResponse.position the pass began at.
   int64 begin_position = 7;
@@ -503,8 +511,8 @@ message StartExtractRequest {
   // Kinds to emit; empty = every kind.
   repeated string kinds = 3;
   // When true, start from the stored checkpoint; when false, a full pass.
-  // The connector is sent every stored cursor of the connection and uses
-  // those of what `scope` has it read.
+  // The connector is sent every stored cursor of the connection
+  // (ExtractRequest.since) and uses those of what `scope` has it read.
   bool resume = 4;
   // When true, large bodies may be left out of payloads.
   bool metadata_only = 5;
@@ -549,11 +557,15 @@ message StartWatchRequest {
   google.protobuf.Duration poll_interval = 10;
   // When true, no pass runs at start; the feed begins with events.
   bool skip_initial_pass = 11;
-  // How often a pass enumerates every scope in full, so deletes no
-  // incremental pass reports are found; unset = never.
+  // How long a scope's full sweep counts before a pass sweeps the scope in
+  // full again, so deletes no incremental pass reports are found; unset =
+  // never. A scope is due by the time stored for it (WatchOpen
+  // .full_pass_interval), which the checkpoint keeps across streams and
+  // runs and which the scopes of one full sweep share. The time is stored
+  // only by a run that reconciled the sweep.
   google.protobuf.Duration full_pass_interval = 12;
-  // Cursors to start from, in place of the stored checkpoint; overrides
-  // `resume`.
+  // Checkpoint entries to start from, in place of the stored ones;
+  // overrides `resume`. Each is sent on as it is, with its full_sweep_at.
   repeated ScopeCursor since = 13;
 }
 

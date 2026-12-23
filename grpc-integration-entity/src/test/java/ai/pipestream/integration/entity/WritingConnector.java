@@ -30,6 +30,8 @@ import ai.pipestream.integration.v1.WriteOperation;
 import ai.pipestream.integration.v1.WriteReceipt;
 import ai.pipestream.integration.v1.WriteRequest;
 import ai.pipestream.integration.v1.WriteResponse;
+import ai.pipestream.server.WatchSource;
+import ai.pipestream.server.WatchStream;
 import com.google.protobuf.Any;
 import com.google.protobuf.DescriptorProtos.FileDescriptorSet;
 import com.google.protobuf.Duration;
@@ -43,6 +45,7 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
+import java.time.InstantSource;
 import java.util.List;
 import java.util.Optional;
 import java.util.Queue;
@@ -60,7 +63,8 @@ import java.util.concurrent.locks.LockSupport;
  * {@code refresh} on the connection (streams a page with no scope). A write
  * answers a receipt with revision {@code w<seconds>}; a patch of 13 seconds
  * is refused with WRITE_CONFLICT. Extract streams {@link #extractFrames};
- * WatchChanges plays {@link #watchScripts} and keeps the acks. Fetch answers
+ * WatchChanges plays {@link #watchScripts} and keeps the acks, or runs a
+ * {@link WatchStream} over {@link #watchSource} when that is set. Fetch answers
  * {@link #fetched}, or NOT_FOUND when it is unset, unless {@link #fetchFailure}
  * or {@link #fetchSilent} is set.
  */
@@ -81,6 +85,10 @@ final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBa
     volatile Status extractFailure;
     /** The scripts of the next WatchChanges streams, one per stream opened; with none left a stream waits. */
     final Queue<WatchScript> watchScripts = new ConcurrentLinkedQueue<>();
+    /** When set, a WatchChanges stream is a {@link WatchStream} over this source, as a Java connector serves it. */
+    volatile WatchSource watchSource;
+    /** The clock of those streams. */
+    volatile InstantSource watchClock = InstantSource.system();
     /** Every WatchChanges ack received, in order. */
     final List<Long> acks = new CopyOnWriteArrayList<>();
     /** What Fetch answers; unset = NOT_FOUND. */
@@ -216,6 +224,10 @@ final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBa
     @Override
     public StreamObserver<WatchChangesRequest> watchChanges(StreamObserver<WatchChangesResponse> observer) {
         ServerCallStreamObserver<WatchChangesResponse> call = (ServerCallStreamObserver<WatchChangesResponse>) observer;
+        WatchSource source = watchSource;
+        if (source != null) {
+            return watchStream(observer, source);
+        }
         return new StreamObserver<>() {
             @Override
             public void onNext(WatchChangesRequest request) {
@@ -236,6 +248,34 @@ final class WritingConnector extends ConnectorServiceGrpc.ConnectorServiceImplBa
             @Override
             public void onCompleted() {
                 // the caller sends no more acks
+            }
+        };
+    }
+
+    /** A {@link WatchStream} over the source, which keeps each open as it arrived. */
+    private StreamObserver<WatchChangesRequest> watchStream(StreamObserver<WatchChangesResponse> observer,
+            WatchSource source) {
+        WatchStream stream = new WatchStream(observer, open -> source, failure -> failure
+                instanceof StatusRuntimeException status ? status
+                : Status.INTERNAL.withCause(failure).asRuntimeException(), java.time.Duration.ofMinutes(15),
+                watchClock);
+        return new StreamObserver<>() {
+            @Override
+            public void onNext(WatchChangesRequest request) {
+                if (request.hasOpen()) {
+                    calls.add(request.getOpen());
+                }
+                stream.onNext(request);
+            }
+
+            @Override
+            public void onError(Throwable failure) {
+                stream.onError(failure);
+            }
+
+            @Override
+            public void onCompleted() {
+                stream.onCompleted();
             }
         };
     }

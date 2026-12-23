@@ -55,9 +55,16 @@ import org.junit.jupiter.api.Test;
 /**
  * The cursors scope markers carry, in Extract and watch runs over a real
  * catalog and ledger: each scope is reconciled and its cursor stored at its
- * marker, and stays stored whatever happens to the rest of the pass.
+ * marker, with the time of its full sweep when the marker carries one and
+ * the pass reconciles it, and stays stored whatever happens to the rest of
+ * the pass.
  */
 class ScopeCursorTest {
+
+    /** The time the full sweeps of the scripts count from. */
+    private static final Timestamp SWEPT_AT = READ_AT.toBuilder().setSeconds(READ_AT.getSeconds() + 60).build();
+    /** When the sweeps of the scripts completed. */
+    private static final Timestamp COMPLETED_AT = READ_AT.toBuilder().setSeconds(READ_AT.getSeconds() + 90).build();
 
     private final WritingConnector connector = new WritingConnector();
     private CoreFixture core;
@@ -95,6 +102,21 @@ class ScopeCursorTest {
     private static ExtractEvent marker(String space, String cursor, String... kinds) {
         return ExtractEvent.newBuilder().setScopeCompleted(ScopeCompleted.newBuilder().setScope(ref("space", space))
                 .setCursor(cursor).setStartedAt(READ_AT).addAllEnumeratedKinds(Arrays.asList(kinds))).build();
+    }
+
+    /** The marker as a WatchChanges stream sends it for a scope whose full sweep counts from {@link #SWEPT_AT}. */
+    private static ExtractEvent fullSweep(ExtractEvent marker) {
+        return ExtractEvent.newBuilder().setScopeCompleted(marker.getScopeCompleted().toBuilder()
+                .setFullSweepAt(SWEPT_AT).setCompletedAt(COMPLETED_AT)).build();
+    }
+
+    /** The entry as stored for a scope whose last full sweep counts from {@link #SWEPT_AT}. */
+    private static ScopeCursor swept(ScopeCursor cursor) {
+        return cursor.toBuilder().setFullSweepAt(SWEPT_AT).build();
+    }
+
+    private static Duration anHour() {
+        return Duration.newBuilder().setSeconds(3600).build();
     }
 
     private static ScopeCursor cursor(String space, String cursor) {
@@ -154,18 +176,23 @@ class ScopeCursorTest {
         return run;
     }
 
-    /** The cursors the {@code number}th WatchChanges opened from, waiting for up to ten seconds until it did. */
-    private List<ScopeCursor> openedFrom(int number) throws InterruptedException {
+    /** The open of the {@code number}th WatchChanges, waiting for up to ten seconds until it came. */
+    private WatchOpen opened(int number) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (System.nanoTime() < deadline) {
             List<WatchOpen> opens = connector.calls.stream().filter(WatchOpen.class::isInstance)
                     .map(WatchOpen.class::cast).toList();
             if (opens.size() >= number) {
-                return opens.get(number - 1).getSinceList();
+                return opens.get(number - 1);
             }
             Thread.sleep(20);
         }
         throw new AssertionError("fewer than " + number + " WatchChanges opens: " + connector.calls);
+    }
+
+    /** The cursors the {@code number}th WatchChanges opened from. */
+    private List<ScopeCursor> openedFrom(int number) throws InterruptedException {
+        return opened(number).getSinceList();
     }
 
     private List<ScopeCursor> extractedFrom() {
@@ -277,7 +304,8 @@ class ScopeCursorTest {
     @Test
     void aMarkerIsReconciledWhenItsScopeWasReweptAndLaterByTheRunsIdWhenNoReconcileWasAsked() {
         seed();
-        ScopeCompleted reswept = marker("S2", "b1", "page").getScopeCompleted().toBuilder().setReswept(true).build();
+        ScopeCompleted reswept = marker("S2", "b1", "page").getScopeCompleted().toBuilder().setReswept(true)
+                .setCompletedAt(SWEPT_AT).build();
         connector.extractFailure = Status.INTERNAL.withDescription("bug");
 
         Run failed = run(extract(), pageIn("S1", "P1"), marker("S1", "a1", "page"), pageIn("S2", "P8"),
@@ -286,7 +314,7 @@ class ScopeCursorTest {
         assertThat(failed.getReconciled()).as("P9").isEqualTo(1);
         assertThat(deleted("page", "P9")).isTrue();
         assertThat(deleted("page", "P2")).isFalse();
-        assertThat(checkpoint()).containsExactly(cursor("S1", "a1"), cursor("S2", "b1"));
+        assertThat(checkpoint()).containsExactly(cursor("S1", "a1"), swept(cursor("S2", "b1")));
         assertThat(core.stub.reconcileEntityScope(ReconcileEntityScopeRequest.newBuilder()
                 .setConnectionId(CoreFixture.CONNECTION).setRunId(failed.getRunId()).setScope(ref("space", "S1"))
                 .build()).getDeleted()).as("P2 and P3").isEqualTo(2);
@@ -484,45 +512,345 @@ class ScopeCursorTest {
     }
 
     @Test
-    void aMarkerThatOnlyAFullPassReconcilesWaitsForTheEndOfThePass() throws Exception {
+    void aFullSweepMarkerIsReconciledAndItsCursorStoredWithItsTimeBeforeThePassEnds() throws Exception {
         seed();
-        connector.watchScripts.add(failing(down(), pageIn("S1", "P1"), marker("S1", "a1", "page"),
-                marker("S2", "b1")));
-        connector.watchScripts.add(waiting(pageIn("S1", "P1"), marker("S1", "a2", "page"), marker("S2", "b2"),
-                passCompleted(true), pageIn("S2", "P8"), marker("S2", "b3", "page"), passCompleted(false)));
+        connector.watchScripts.add(waiting(pageIn("S1", "P1"), fullSweep(marker("S1", "a1", "page")),
+                pageIn("S2", "P8")));
 
-        String run = startWatch(watch().setFullPassInterval(Duration.newBuilder().setSeconds(3600)));
+        String run = startWatch(watch().setFullPassInterval(anHour()));
+        Run reading = until(run, read -> read.getCursorsCount() == 1);
 
-        assertThat(openedFrom(2)).as("S1 listed kinds and its pass did not end").containsExactly(cursor("S2", "b1"));
-        until(run, reading -> reading.getPasses() == 2);
-        assertThat(checkpoint()).containsExactly(cursor("S1", "a2"), cursor("S2", "b3"));
-        assertThat(endings()).as("S2 at its first two markers, S1 after the full pass, S2 after the other")
-                .containsExactly("PutCheckpoint", "PutCheckpoint", "ReconcileScope", "PutCheckpoint",
-                        "PutCheckpoint");
+        assertThat(reading.getPasses()).isZero();
+        assertThat(reading.getReconciled()).as("P2 and P3").isEqualTo(2);
+        assertThat(reading.getCursorsList()).containsExactly(swept(cursor("S1", "a1")));
+        assertThat(endings()).containsExactly("ReconcileScope", "PutCheckpoint");
+        assertThat(checkpoint()).containsExactly(swept(cursor("S1", "a1")));
         assertThat(deleted("page", "P2")).isTrue();
-        assertThat(deleted("page", "P9")).isFalse();
-        cancel(run);
-        assertThat(passes(run)).extracting(PassRecorded::getReconciled).containsExactly(2, 0);
-        assertThat(passes(run).getFirst().getCursorsList()).containsExactlyInAnyOrder(cursor("S1", "a2"),
-                cursor("S2", "b2"));
+        assertThat(deleted("page", "P3")).isTrue();
+        assertThat(deleted("page", "P1")).isFalse();
+        assertThat(deleted("page", "P9")).as("in the scope that was not finished").isFalse();
+        assertThat(cancel(run).getState()).isEqualTo(RunState.RUN_STATE_CANCELLED);
+        assertThat(ended(run).getCursorsList()).containsExactly(swept(cursor("S1", "a1")));
+        assertThat(checkpoint()).containsExactly(swept(cursor("S1", "a1")));
     }
 
     @Test
-    void aResweptMarkerOfAWatchThatReconcilesItsFullPassesIsReconciledAndItsCursorMergedAtTheMarker()
+    void aStreamThatFailsAfterAFullSweepMarkerIsOpenedAgainFromItsCursorAndItsTime() throws Exception {
+        seed();
+        connector.watchScripts.add(failing(down(), pageIn("S1", "P1"), fullSweep(marker("S1", "a1", "page")),
+                pageIn("S2", "P8")));
+        connector.watchScripts.add(waiting());
+
+        String run = startWatch(watch().setFullPassInterval(anHour()));
+
+        assertThat(openedFrom(2)).containsExactly(swept(cursor("S1", "a1")));
+        assertThat(opened(2).getFullPassInterval()).isEqualTo(anHour());
+        assertThat(endings()).containsExactly("ReconcileScope", "PutCheckpoint");
+        assertThat(checkpoint()).containsExactly(swept(cursor("S1", "a1")));
+        assertThat(current(run).getPasses()).isZero();
+        assertThat(deleted("page", "P2")).isTrue();
+        assertThat(deleted("page", "P9")).isFalse();
+        cancel(run);
+    }
+
+    @Test
+    void aFullSweepThatBrokeGoesOnOnTheNextStreamWithItsTimeAndReconcilesOnlyTheScopesSweptThere()
             throws Exception {
         seed();
-        ScopeCompleted reswept = marker("S1", "a1", "page").getScopeCompleted().toBuilder().setReswept(true).build();
+        connector.watchScripts.add(failing(down(), pageIn("S1", "P1"), pageIn("S1", "P2"),
+                fullSweep(marker("S1", "a1", "page")), pageIn("S2", "P8")));
+        connector.watchScripts.add(waiting(marker("S1", "a2", "page"), pageIn("S2", "P8"),
+                fullSweep(marker("S2", "b1", "page")), passCompleted(false)));
+
+        String run = startWatch(watch().setFullPassInterval(anHour()));
+        Run reading = until(run, read -> read.getPasses() == 1);
+
+        ScopeCursor finished = swept(cursor("S1", "a2"));
+        ScopeCursor sweptLater = swept(cursor("S2", "b1"));
+        assertThat(openedFrom(2)).containsExactly(swept(cursor("S1", "a1")));
+        assertThat(endings()).containsExactly("ReconcileScope", "PutCheckpoint", "PutCheckpoint", "ReconcileScope",
+                "PutCheckpoint", "PutCheckpoint");
+        assertThat(reading.getReconciled()).as("P3, then P9").isEqualTo(2);
+        assertThat(reading.getCursorsList()).containsExactly(finished, sweptLater);
+        assertThat(checkpoint()).containsExactly(finished, sweptLater);
+        assertThat(deleted("page", "P3")).isTrue();
+        assertThat(deleted("page", "P9")).isTrue();
+        assertThat(deleted("page", "P1")).as("in the scope read from its cursor on the second stream").isFalse();
+        assertThat(deleted("page", "P2")).as("in the scope read from its cursor on the second stream").isFalse();
+        assertThat(deleted("page", "P8")).isFalse();
+        cancel(run);
+        PassRecorded pass = passes(run).getFirst();
+        assertThat(pass.getPassRunId()).isEqualTo(run + "-pass-1");
+        assertThat(pass.getCursorsList()).containsExactly(finished, sweptLater);
+        assertThat(pass.getReconciled()).as("on the stream that ended the pass").isEqualTo(1);
+        assertThat(pass.getBeginPosition()).isEqualTo(core.runs.pass(run + "-pass-1").orElseThrow().beginPosition());
+    }
+
+    @Test
+    void aMarkerWithoutFullSweepIsNotReconciledAndItsCursorIsStoredAtOnce() throws Exception {
+        seed(cursor("S1", "a0"));
+        connector.watchScripts.add(waiting(pageIn("S1", "P1"), marker("S1", "a1", "page"), pageIn("S2", "P8")));
+
+        String run = startWatch(watch().setResume(true).setFullPassInterval(anHour()));
+        Run reading = until(run, read -> read.getCursorsList().contains(cursor("S1", "a1")));
+
+        assertThat(openedFrom(1)).containsExactly(cursor("S1", "a0"));
+        assertThat(reading.getPasses()).isZero();
+        assertThat(reading.getReconciled()).isZero();
+        assertThat(endings()).containsExactly("PutCheckpoint");
+        assertThat(checkpoint()).containsExactly(cursor("S1", "a1"));
+        assertThat(deleted("page", "P2")).isFalse();
+        cancel(run);
+    }
+
+    @Test
+    void aCursorMergedWithoutAFullSweepKeepsTheTimeStoredForItsScope() throws Exception {
+        store(swept(cursor("S1", "a0")), swept(ScopeCursor.newBuilder().setCursor("w0").build()));
+        connector.watchScripts.add(waiting(marker("S1", "a1"), passCompleted(false, cursor("S1", "a2"),
+                ScopeCursor.newBuilder().setCursor("w1").build())));
+
+        String run = startWatch(watch().setResume(true).setFullPassInterval(anHour()));
+        until(run, read -> read.getPasses() == 1);
+
+        ScopeCursor wide = swept(ScopeCursor.newBuilder().setCursor("w1").build());
+        assertThat(openedFrom(1)).containsExactlyInAnyOrder(swept(cursor("S1", "a0")),
+                swept(ScopeCursor.newBuilder().setCursor("w0").build()));
+        assertThat(checkpoint()).containsExactly(wide, swept(cursor("S1", "a2")));
+        assertThat(current(run).getCursorsList()).containsExactlyInAnyOrder(wide, swept(cursor("S1", "a2")));
+        cancel(run);
+        assertThat(passes(run).getFirst().getCursorsList()).containsExactlyInAnyOrder(wide,
+                swept(cursor("S1", "a2")));
+    }
+
+    @Test
+    void anExtractKeepsTheTimeStoredForAScopeAndSendsItWithTheCursor() {
+        store(swept(cursor("S1", "a0")));
+
+        Run resumed = run(extract().setResume(true).setReconcile(true), marker("S1", "a1", "page"),
+                passCompleted(true));
+
+        assertThat(resumed.getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+        assertThat(extractedFrom()).containsExactly(swept(cursor("S1", "a0")));
+        assertThat(resumed.getCursorsList()).containsExactly(swept(cursor("S1", "a1")));
+        assertThat(checkpoint()).containsExactly(swept(cursor("S1", "a1")));
+    }
+
+    @Test
+    void anExtractWithoutACursorStoresNoFullSweepTime() {
+        Run full = run(extract().setReconcile(true), space("S1"), pageIn("S1", "P1"), marker("S1", "a1", "page"),
+                passCompleted(true));
+
+        assertThat(full.getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+        assertThat(checkpoint()).containsExactly(cursor("S1", "a1"));
+    }
+
+    @Test
+    void theConnectionLevelMarkerWithFullSweepIsReconciledAndDatesTheConnectionWideCursor() throws Exception {
+        seed();
+        ExtractEvent connection = fullSweep(ExtractEvent.newBuilder().setScopeCompleted(ScopeCompleted.newBuilder()
+                .setCursor("w1").addEnumeratedKinds("space")).build());
+        connector.watchScripts.add(waiting(space("S1"), marker("S1", "a1", "page"), connection));
+
+        String run = startWatch(watch().setFullPassInterval(anHour()));
+        until(run, read -> read.getCursorsCount() == 2);
+
+        assertThat(endings()).containsExactly("PutCheckpoint", "Reconcile", "PutCheckpoint");
+        assertThat(checkpoint()).containsExactly(swept(ScopeCursor.newBuilder().setCursor("w1").build()),
+                cursor("S1", "a1"));
+        assertThat(deleted("space", "S2")).isTrue();
+        assertThat(deleted("page", "P2")).as("its marker carried no full_sweep_at").isFalse();
+        cancel(run);
+    }
+
+    @Test
+    void aResweptMarkerWithNoTimeOfItsOwnDatesItsScopeWithTheTimeItIsMerged() throws Exception {
+        ScopeCompleted undated = marker("S1", "a1").getScopeCompleted().toBuilder().setReswept(true).build();
+        connector.watchScripts.add(waiting(ExtractEvent.newBuilder().setScopeCompleted(undated).build()));
+        long before = java.time.Instant.now().getEpochSecond();
+
+        String run = startWatch(watch().setFullPassInterval(anHour()));
+        until(run, read -> read.getCursorsCount() == 1);
+
+        assertThat(checkpoint()).singleElement().matches(ScopeCursor::hasFullSweepAt);
+        assertThat(checkpoint().getFirst().getFullSweepAt().getSeconds()).isBetween(before,
+                java.time.Instant.now().getEpochSecond());
+        cancel(run);
+    }
+
+    @Test
+    void passCompletedFullIsPassedOnAndDecidesNeitherAReconcileNorATime() throws Exception {
+        seed();
+        connector.watchScripts.add(failing(down(), pageIn("S1", "P1"), fullSweep(marker("S1", "a1", "page")),
+                passCompleted(false)));
+        connector.watchScripts.add(waiting(pageIn("S2", "P8"), marker("S2", "b1", "page"), passCompleted(true)));
+
+        String run = startWatch(watch().setFullPassInterval(anHour()));
+        until(run, read -> read.getPasses() == 2);
+
+        assertThat(openedFrom(2)).containsExactly(swept(cursor("S1", "a1")));
+        assertThat(endings()).containsExactly("ReconcileScope", "PutCheckpoint", "PutCheckpoint", "PutCheckpoint",
+                "PutCheckpoint");
+        assertThat(deleted("page", "P2")).as("its marker carried full_sweep_at").isTrue();
+        assertThat(deleted("page", "P9")).as("its marker carried none").isFalse();
+        assertThat(checkpoint()).containsExactly(swept(cursor("S1", "a1")), cursor("S2", "b1"));
+        cancel(run);
+        assertThat(passes(run)).extracting(PassRecorded::getFull).containsExactly(false, true);
+        assertThat(passes(run)).extracting(PassRecorded::getReconciled).containsExactly(2, 0);
+    }
+
+    @Test
+    void aMarkerWithNoCursorIsReconciledAtTheMarker() {
+        seed();
+        connector.extractFailure = Status.INTERNAL.withDescription("bug");
+
+        Run failed = run(extract().setReconcile(true), pageIn("S1", "P1"), marker("S1", "", "page"),
+                pageIn("S2", "P8"));
+
+        assertThat(failed.getState()).isEqualTo(RunState.RUN_STATE_FAILED);
+        assertThat(endings()).containsExactly("ReconcileScope");
+        assertThat(failed.getReconciled()).as("P2 and P3").isEqualTo(2);
+        assertThat(failed.getCursorsList()).isEmpty();
+        assertThat(checkpoint()).isEmpty();
+        assertThat(deleted("page", "P2")).isTrue();
+        assertThat(deleted("page", "P9")).isFalse();
+    }
+
+    @Test
+    void aResweptMarkerOfAWatchIsReconciledAndItsCursorMergedWithTheTimeTheStreamGaveIt() throws Exception {
+        seed();
+        ScopeCompleted reswept = fullSweep(marker("S1", "a1", "page")).getScopeCompleted().toBuilder()
+                .setReswept(true).build();
         connector.watchScripts.add(failing(down(), pageIn("S1", "P1"), pageIn("S1", "P3"),
                 ExtractEvent.newBuilder().setScopeCompleted(reswept).build(), pageIn("S2", "P8")));
         connector.watchScripts.add(waiting());
 
-        String run = startWatch(watch().setFullPassInterval(Duration.newBuilder().setSeconds(3600)));
+        String run = startWatch(watch());
 
-        assertThat(openedFrom(2)).containsExactly(cursor("S1", "a1"));
+        assertThat(openedFrom(2)).containsExactly(swept(cursor("S1", "a1")));
         assertThat(endings()).containsExactly("ReconcileScope", "PutCheckpoint");
-        assertThat(checkpoint()).containsExactly(cursor("S1", "a1"));
+        assertThat(checkpoint()).containsExactly(swept(cursor("S1", "a1")));
         assertThat(deleted("page", "P2")).isTrue();
         assertThat(deleted("page", "P9")).isFalse();
+        cancel(run);
+    }
+
+    private static ScopeCursor wide(String cursor) {
+        return ScopeCursor.newBuilder().setCursor(cursor).build();
+    }
+
+    @Test
+    void aFullSweepMarkerWithNoCursorStoresTheTimeOfItsScopeWhichTheNextOpenCarriesAndAnExtractIsNotSent()
+            throws Exception {
+        seed();
+        ExtractEvent connection = fullSweep(ExtractEvent.newBuilder()
+                .setScopeCompleted(ScopeCompleted.getDefaultInstance()).build());
+        connector.watchScripts.add(failing(down(), pageIn("S1", "P1"), fullSweep(marker("S1", "", "page")),
+                connection));
+        connector.watchScripts.add(waiting(marker("S1", "", "page"), marker("S2", "b1")));
+
+        String run = startWatch(watch().setFullPassInterval(anHour()));
+        Run reading = until(run, read -> read.getCursorsList().contains(cursor("S2", "b1")));
+
+        assertThat(openedFrom(2)).containsExactlyInAnyOrder(swept(wide("")), swept(cursor("S1", "")));
+        assertThat(endings()).as("the marker of S1 on the second stream is not dated and merges nothing")
+                .containsExactly("ReconcileScope", "PutCheckpoint", "PutCheckpoint", "PutCheckpoint");
+        assertThat(reading.getReconciled()).as("P2 and P3").isEqualTo(2);
+        assertThat(reading.getCursorsList()).containsExactlyInAnyOrder(swept(wide("")), swept(cursor("S1", "")),
+                cursor("S2", "b1"));
+        assertThat(checkpoint()).containsExactly(swept(wide("")), swept(cursor("S1", "")), cursor("S2", "b1"));
+        cancel(run);
+
+        Run extracted = run(extract().setResume(true), marker("S1", "a1"), passCompleted(false));
+
+        assertThat(extracted.getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+        assertThat(extractedFrom()).containsExactly(cursor("S2", "b1"));
+        assertThat(checkpoint()).containsExactly(swept(wide("")), swept(cursor("S1", "a1")), cursor("S2", "b1"));
+    }
+
+    @Test
+    void aFullSweepMarkerWithNoCursorKeepsTheCursorStoredForItsScopeUntilThePassEndsWithOne() throws Exception {
+        store(cursor("S1", "a0"));
+        connector.watchScripts.add(failing(down(), fullSweep(marker("S1", ""))));
+        connector.watchScripts.add(waiting(marker("S1", ""), passCompleted(false, cursor("S1", "a1"))));
+
+        String run = startWatch(watch().setResume(true).setFullPassInterval(anHour()));
+
+        assertThat(openedFrom(1)).containsExactly(cursor("S1", "a0"));
+        assertThat(openedFrom(2)).as("stored at the marker").containsExactly(swept(cursor("S1", "a0")));
+        until(run, read -> read.getPasses() == 1);
+        assertThat(checkpoint()).containsExactly(swept(cursor("S1", "a1")));
+        cancel(run);
+        assertThat(passes(run).getFirst().getCursorsList()).containsExactly(swept(cursor("S1", "a1")));
+    }
+
+    @Test
+    void anEmptyCursorAtTheEndOfAPassStartsItsScopeOverThoughItsMarkerDatedIt() throws Exception {
+        seed();
+        store(swept(cursor("S1", "a0")), swept(cursor("S2", "b0")));
+        core.ledgerWrites.clear();
+        connector.watchScripts.add(failing(down(), pageIn("S1", "P1"), fullSweep(marker("S1", "", "page")),
+                marker("S2", ""), passCompleted(false, cursor("S1", ""), cursor("S2", ""))));
+        connector.watchScripts.add(waiting());
+
+        String run = startWatch(watch().setResume(true).setFullPassInterval(anHour()));
+
+        assertThat(openedFrom(2)).isEmpty();
+        assertThat(endings()).containsExactly("ReconcileScope", "PutCheckpoint", "PutCheckpoint");
+        assertThat(checkpoint()).isEmpty();
+        assertThat(current(run).getCursorsList()).containsExactly(cursor("S1", ""), cursor("S2", ""));
+        cancel(run);
+    }
+
+    @Test
+    void aRunThatReconcilesNoMarkerStoresNoTime() throws Exception {
+        seed();
+        connector.watchScripts.add(failing(down(), pageIn("S1", "P1"), fullSweep(marker("S1", "a1", "page")),
+                fullSweep(marker("S2", "", "page"))));
+        connector.watchScripts.add(waiting());
+
+        String run = startWatch(watch());
+
+        assertThat(openedFrom(2)).containsExactly(cursor("S1", "a1"));
+        assertThat(endings()).containsExactly("PutCheckpoint");
+        assertThat(checkpoint()).containsExactly(cursor("S1", "a1"));
+        assertThat(deleted("page", "P2")).isFalse();
+        cancel(run);
+    }
+
+    /** A run that reconciles every marker: all are reconciled, and those with full_sweep_at date their scope. */
+    private void reconcilingEveryMarker(StartWatchRequest.Builder request) throws Exception {
+        seed();
+        connector.watchScripts.add(waiting(pageIn("S1", "P1"), marker("S1", "a1", "page"), pageIn("S2", "P8"),
+                fullSweep(marker("S2", "b1", "page"))));
+
+        String run = startWatch(request.setReconcile(true));
+        Run reading = until(run, read -> read.getCursorsCount() == 2);
+
+        assertThat(endings()).containsExactly("ReconcileScope", "PutCheckpoint", "ReconcileScope", "PutCheckpoint");
+        assertThat(reading.getReconciled()).as("P2, P3 and P9").isEqualTo(3);
+        assertThat(checkpoint()).containsExactly(cursor("S1", "a1"), swept(cursor("S2", "b1")));
+        cancel(run);
+    }
+
+    @Test
+    void aRunWithReconcileAndAFullPassIntervalDatesOnlyTheScopesOfMarkersWithFullSweepAt() throws Exception {
+        reconcilingEveryMarker(watch().setFullPassInterval(anHour()));
+    }
+
+    @Test
+    void aRunWithReconcileAndNoFullPassIntervalDatesTheScopesOfMarkersWithFullSweepAt() throws Exception {
+        reconcilingEveryMarker(watch());
+    }
+
+    @Test
+    void aFullSweepMarkerThatListedNoKindInFullDatesItsScope() throws Exception {
+        connector.watchScripts.add(waiting(fullSweep(marker("S1", "a1"))));
+
+        String run = startWatch(watch().setFullPassInterval(anHour()));
+        until(run, read -> read.getCursorsCount() == 1);
+
+        assertThat(endings()).containsExactly("PutCheckpoint");
+        assertThat(checkpoint()).containsExactly(swept(cursor("S1", "a1")));
         cancel(run);
     }
 }

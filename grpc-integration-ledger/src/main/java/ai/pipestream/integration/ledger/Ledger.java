@@ -436,7 +436,11 @@ public final class Ledger implements AutoCloseable {
                 List.copyOf(new LinkedHashSet<>(kinds)), beginPosition, runId, observedAt), answer);
     }
 
-    /** Merges a pass's cursors into the checkpoint of its connection. */
+    /**
+     * Merges a pass's entries into the checkpoint of its connection: an entry's empty cursor or
+     * unset full_sweep_at keeps what is stored for its scope, and one with neither removes the
+     * scope's entry.
+     */
     Merged putCheckpoint(Checkpoint incoming, long beginPosition) {
         if (incoming.getConnectionId().isEmpty()) {
             throw LedgerErrors.invalid("checkpoint.connection_id is required");
@@ -466,9 +470,21 @@ public final class Ledger implements AutoCloseable {
                 Asset scopeRow = scopes.get(key);
                 if (scopeRow != null && scopeRow.getDeletedPosition() > beginPosition) {
                     skipped.add(cursor.getScope());
-                } else {
-                    cursors.put(key, cursor);
+                    continue;
                 }
+                if (cursor.getCursor().isEmpty() && !cursor.hasFullSweepAt()) {
+                    cursors.remove(key);
+                    continue;
+                }
+                ScopeCursor held = cursors.get(key);
+                ScopeCursor.Builder merged = cursor.toBuilder();
+                if (held != null && cursor.getCursor().isEmpty()) {
+                    merged.setCursor(held.getCursor());
+                }
+                if (held != null && !cursor.hasFullSweepAt() && held.hasFullSweepAt()) {
+                    merged.setFullSweepAt(held.getFullSweepAt());
+                }
+                cursors.put(key, merged.build());
             }
             Checkpoint merged = Checkpoint.newBuilder()
                     .setConnectionId(incoming.getConnectionId())

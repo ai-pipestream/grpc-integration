@@ -89,12 +89,23 @@ The ledger keeps one row per asset, keyed by connector, connection, kind
 and native id, with its revision, access and deliveries. A pass that
 lists a scope in full reconciles it, so rows not seen become `DELETED`;
 reconcile is scoped to the connection and to the scope listed, and can
-be asked for later by the run's id. The checkpoint holds one resume cursor
-per scope. A scope marker that carries a cursor ends its scope there and
-then: once every change before it is recorded and its POST hooks have ended,
-the scope is reconciled if the pass reconciles, and then the cursor is
+be asked for later by the run's id. The checkpoint holds one entry
+per scope. A scope marker ends its scope there and then: once every change
+before it is recorded and its POST hooks have ended, the scope is reconciled
+if the pass reconciles the marker, and then the cursor the marker carries is
 stored. Cursors of the other scopes are stored at the end of the pass. A
-pass that fails or is cancelled therefore keeps the scopes it finished. The
+pass that fails or is cancelled therefore keeps the scopes it finished. An
+entry holds its scope's cursor and the time the scope's last full sweep
+counts from (`ScopeCursor.full_sweep_at`); a scope whose markers carry no
+cursor has an entry with an empty cursor and that time, and an empty cursor
+at the end of a pass removes its scope's entry. On a watch run with
+`full_pass_interval` a scope is swept in full again once that time is the
+interval ago or longer: the stream gives the pass nothing for it and sets
+`ScopeCompleted.full_sweep_at` on its marker, and the core reconciles the
+markers that carry it and stores their time. The time is the same on every
+marker of a pass, the earliest of the scopes that were not due or the time
+the pass started, so the scopes of one full sweep fall due together. A run
+that reconciles no marker stores no time. The
 rows a sink binding has still to receive are read by row version
 (`ListUndelivered`), a bounded number per call, from the position up to
 which the ledger last found none due for the binding. The core delivers

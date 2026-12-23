@@ -290,7 +290,22 @@ core reconciles it, so rows not seen become `DELETED`. A connector sends a
 scope's resume cursor on its marker (`ScopeCompleted.cursor`) as soon as the
 scope is done: the core reconciles the scope and stores the cursor there, and
 a run that fails, is cancelled or is interrupted goes on from it. Cursors
-sent only in `PassCompleted` are stored at the end of the pass.
+sent only in `PassCompleted` are stored at the end of the pass; an empty one
+there removes the scope's entry, so the scope starts over. A checkpoint
+entry holds its scope's cursor and the time the scope's last full sweep
+counts from (`ScopeCursor.full_sweep_at`); a scope whose markers carry no
+cursor has an entry with an empty cursor and that time. On a watch run with
+`full_pass_interval` `WatchStream` gives a pass the cursors of the scopes
+whose time is within the interval and nothing for the others, so the
+connector sweeps those in full. It sets `ScopeCompleted.full_sweep_at` on
+the marker of every scope that was due: the earliest time of the scopes
+that were not, or the time the pass started when there is none, so the
+scopes of one full sweep hold one time and fall due together, also when the
+sweep went on over several streams. Those are the markers the core
+reconciles, and it stores a marker's time only when it reconciled the
+marker. The marker of a scope that is not due is not reconciled, whether
+the scope has a cursor or not. An Extract is not sent the entries that hold
+no cursor.
 
 **Change streams (PoC, open PRs grpc-confluence #29 and grpc-microsoft #4).**
 - Confluence: a Forge app with no UI stores product events in Forge KVS

@@ -73,6 +73,11 @@ class LedgerDeleteTest {
         return cursor.build();
     }
 
+    /** The cursor with the time its scope was last swept in full. */
+    private static ScopeCursor swept(ScopeCursor cursor, long seconds) {
+        return cursor.toBuilder().setFullSweepAt(time(seconds)).build();
+    }
+
     private static Checkpoint checkpoint(String runId, ScopeCursor... cursors) {
         return Checkpoint.newBuilder().setConnectionId("c1").setRunId(runId)
                 .addAllCursors(List.of(cursors)).build();
@@ -380,6 +385,84 @@ class LedgerDeleteTest {
         assertThat(merged.checkpoint().getCursorsList()).containsExactly(
                 cursor(null, "all-2"), cursor(DRIVE, "d-2"), cursor(OTHER_DRIVE, "d2-1"));
         assertThat(ledger.checkpoint("c1")).isEqualTo(merged.checkpoint());
+    }
+
+    @Test
+    void aCursorWithoutAFullSweepTimeKeepsTheOneStoredForItsScope() {
+        recordTree();
+        long begin = ledger.takePosition();
+        ledger.putCheckpoint(checkpoint("run-1", swept(cursor(null, "all-1"), 10), swept(cursor(DRIVE, "d-1"), 20),
+                cursor(OTHER_DRIVE, "d2-1")), begin);
+
+        Ledger.Merged merged = ledger.putCheckpoint(checkpoint("run-2", cursor(null, "all-2"),
+                cursor(DRIVE, "d-2"), cursor(OTHER_DRIVE, "d2-2")), begin);
+
+        assertThat(merged.checkpoint().getCursorsList()).containsExactly(swept(cursor(null, "all-2"), 10),
+                swept(cursor(DRIVE, "d-2"), 20), cursor(OTHER_DRIVE, "d2-2"));
+        assertThat(ledger.checkpoint("c1")).isEqualTo(merged.checkpoint());
+    }
+
+    @Test
+    void aCursorWithAFullSweepTimeReplacesTheOneStoredForItsScope() {
+        recordTree();
+        long begin = ledger.takePosition();
+        ledger.putCheckpoint(checkpoint("run-1", swept(cursor(DRIVE, "d-1"), 20)), begin);
+
+        Ledger.Merged merged = ledger.putCheckpoint(checkpoint("run-2", swept(cursor(DRIVE, "d-2"), 30)), begin);
+
+        assertThat(merged.checkpoint().getCursorsList()).containsExactly(swept(cursor(DRIVE, "d-2"), 30));
+    }
+
+    @Test
+    void anEntryWithOnlyAFullSweepTimeKeepsTheCursorStoredForItsScopeOrStoresAnEmptyOne() {
+        recordTree();
+        long begin = ledger.takePosition();
+        ledger.putCheckpoint(checkpoint("run-1", swept(cursor(null, "all-1"), 10), cursor(DRIVE, "d-1")), begin);
+
+        Ledger.Merged merged = ledger.putCheckpoint(checkpoint("run-2", swept(cursor(null, ""), 30),
+                swept(cursor(DRIVE, ""), 30), swept(cursor(SITE, ""), 30)), begin);
+
+        assertThat(merged.skippedScopes()).isEmpty();
+        assertThat(merged.checkpoint().getCursorsList()).containsExactlyInAnyOrder(swept(cursor(null, "all-1"), 30),
+                swept(cursor(DRIVE, "d-1"), 30), swept(cursor(SITE, ""), 30));
+        assertThat(ledger.checkpoint("c1")).isEqualTo(merged.checkpoint());
+
+        Ledger.Merged later = ledger.putCheckpoint(checkpoint("run-3", cursor(SITE, "s-1")), begin);
+
+        assertThat(later.checkpoint().getCursorsList()).contains(swept(cursor(SITE, "s-1"), 30));
+    }
+
+    @Test
+    void anEntryWithNeitherACursorNorAFullSweepTimeRemovesWhatIsStoredForItsScope() {
+        recordTree();
+        long begin = ledger.takePosition();
+        ledger.putCheckpoint(checkpoint("run-1", swept(cursor(null, "all-1"), 10), swept(cursor(DRIVE, "d-1"), 20),
+                swept(cursor(SITE, ""), 20), cursor(OTHER_DRIVE, "d2-1")), begin);
+
+        Ledger.Merged merged = ledger.putCheckpoint(checkpoint("run-2", cursor(null, ""), cursor(DRIVE, ""),
+                cursor(SITE, ""), cursor(OTHER_SITE, "")), begin);
+
+        assertThat(merged.skippedScopes()).isEmpty();
+        assertThat(merged.checkpoint().getRunId()).isEqualTo("run-2");
+        assertThat(merged.checkpoint().getCursorsList()).containsExactly(cursor(OTHER_DRIVE, "d2-1"));
+        assertThat(ledger.checkpoint("c1")).isEqualTo(merged.checkpoint());
+    }
+
+    @Test
+    void theFullSweepTimeOfADeletedScopeGoesWithItsCursor() {
+        recordTree();
+        long begin = ledger.takePosition();
+        ledger.putCheckpoint(checkpoint("run-1", swept(cursor(DRIVE, "d-1"), 20)), begin);
+        delete(ledger, DRIVE, "run-9", "", Optional.empty());
+        record(asset(DRIVE, "1").setScope(SITE));
+
+        Ledger.Merged left = ledger.putCheckpoint(checkpoint("run-2", cursor(DRIVE, "d-2")), begin);
+        Ledger.Merged merged = ledger.putCheckpoint(checkpoint("run-3", cursor(DRIVE, "d-3")),
+                ledger.takePosition());
+
+        assertThat(left.skippedScopes()).containsExactly(DRIVE);
+        assertThat(left.checkpoint().getCursorsList()).isEmpty();
+        assertThat(merged.checkpoint().getCursorsList()).containsExactly(cursor(DRIVE, "d-3"));
     }
 
     @Test
