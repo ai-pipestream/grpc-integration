@@ -36,6 +36,8 @@ public record HostSettings(int port, String ledgerJdbcUrl, int ledgerBatchSize, 
     public static final String ENV_SECRET_KEY = "INTEGRATION_SECRET_KEY";
     /** Listen port when {@link #ENV_GRPC_PORT} is unset. */
     public static final int DEFAULT_GRPC_PORT = 9098;
+    /** Rows the ledger reads or changes at a time when {@link #ENV_LEDGER_BATCH_SIZE} is unset. */
+    public static final int DEFAULT_LEDGER_BATCH_SIZE = Ledger.DEFAULT_BATCH_SIZE;
 
     /**
      * Checks the settings.
@@ -72,7 +74,7 @@ public record HostSettings(int port, String ledgerJdbcUrl, int ledgerBatchSize, 
     public static HostSettings from(Map<String, String> env) {
         return new HostSettings(number(env, ENV_GRPC_PORT, DEFAULT_GRPC_PORT),
                 env.getOrDefault(ENV_LEDGER_JDBC_URL, "").strip(),
-                number(env, ENV_LEDGER_BATCH_SIZE, Ledger.DEFAULT_BATCH_SIZE),
+                number(env, ENV_LEDGER_BATCH_SIZE, DEFAULT_LEDGER_BATCH_SIZE),
                 env.getOrDefault(ENV_CATALOG_JDBC_URL, "").strip(), env.getOrDefault(ENV_RUN_JDBC_URL, "").strip(),
                 env.getOrDefault(ENV_PAYLOAD_JDBC_URL, "").strip(), env.getOrDefault(ENV_SECRET_KEY, ""),
                 GrpcTransport.from(env));
