@@ -506,4 +506,23 @@ class ScopeCursorTest {
         assertThat(passes(run).getFirst().getCursorsList()).containsExactlyInAnyOrder(cursor("S1", "a2"),
                 cursor("S2", "b2"));
     }
+
+    @Test
+    void aResweptMarkerOfAWatchThatReconcilesItsFullPassesIsReconciledAndItsCursorMergedAtTheMarker()
+            throws Exception {
+        seed();
+        ScopeCompleted reswept = marker("S1", "a1", "page").getScopeCompleted().toBuilder().setReswept(true).build();
+        connector.watchScripts.add(failing(down(), pageIn("S1", "P1"), pageIn("S1", "P3"),
+                ExtractEvent.newBuilder().setScopeCompleted(reswept).build(), pageIn("S2", "P8")));
+        connector.watchScripts.add(waiting());
+
+        String run = startWatch(watch().setFullPassInterval(Duration.newBuilder().setSeconds(3600)));
+
+        assertThat(openedFrom(2)).containsExactly(cursor("S1", "a1"));
+        assertThat(endings()).containsExactly("ReconcileScope", "PutCheckpoint");
+        assertThat(checkpoint()).containsExactly(cursor("S1", "a1"));
+        assertThat(deleted("page", "P2")).isTrue();
+        assertThat(deleted("page", "P9")).isFalse();
+        cancel(run);
+    }
 }

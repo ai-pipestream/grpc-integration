@@ -30,6 +30,9 @@ import java.util.function.Predicate;
  * recorded with. Downstream, they are the revisions written with a lineage
  * that names it, of every row, live or deleted, whose current lineage names
  * its entity; rows go in asset_id order, the revisions of a row newest first.
+ * The ledger writes a live derived row only from an entity it is derived
+ * from, so a row leaves the walk of its source only when it was deleted and
+ * another source derived it again.
  * Each page walks from the start again and continues after the edge its token
  * names.
  */

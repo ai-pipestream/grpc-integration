@@ -130,6 +130,12 @@ enum ProducerKind {
 // source cascades to every derived entity by lineage. Reconcile touches
 // depth-0 rows only; derived rows die only by supersede or cascade.
 //
+// One source entity: a live derived entity is recorded again only from an
+// entity it is derived from. An output that another source entity gives
+// the same ref is refused (FAILED_PRECONDITION / LINEAGE_CONFLICT), so the
+// native_id a producer assigns must be unique to the source entity. A
+// DELETED derived row is free for any source.
+//
 // Access: a derived entity has none of its own. The core sets its
 // Entity.access to the access of each depth-0 ancestor (EntityAccess
 // .all_of; a reader must pass every one). When the access of an ancestor
@@ -169,7 +175,7 @@ message Relation {
 
 // Binary content of an entity (attachment, file). No size cap is part of this
 // contract: a server may refuse large inline bytes by its own configuration,
-// and large content always streams (Fetch, EntityService.ReadContent).
+// and content is read as a stream (Fetch, EntityService.ReadContent).
 message Content {
   // MIME type of the bytes.
   string media_type = 1;
@@ -179,8 +185,11 @@ message Content {
   string sha256 = 3;
   // Where the bytes are. Unset means metadata only.
   oneof location {
-    // Bytes inlined on this message. Producers should prefer `reference`
-    // and streaming for anything that is not trivially small.
+    // Bytes inlined on this message, as a hook sends the content of its
+    // output; a connector streams bytes on Fetch instead. The core keeps
+    // them in its payload store with the entity's current revision and
+    // never passes them on: what it records and hands out carries a claim
+    // check in `reference` and the byte count in size_bytes.
     bytes inline = 4;
     // The bytes are read on request. On a recorded entity, and so on every
     // ledger row, hook subject, run frame and delivery, this is the core's

@@ -32,6 +32,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -44,12 +45,18 @@ import java.util.function.Supplier;
  * Content.reference), writes or deletes the row, and answers each change as
  * recorded, with self_write, access_only and row_version set. The envelope
  * of every row written is kept in the payload store, and a write or delete
- * of an access control refreshes the access of the rows it guards.
+ * of an access control refreshes the access of the rows it guards. Inline
+ * content bytes are kept in the payload store alone: the row and the change
+ * answered carry the claim check of the entity's revision in their place.
  */
 final class EntityRecorder {
 
-    /** Reason the ledger gives for a revision recorded with another fingerprint. */
-    private static final String REVISION_CONFLICT = "REVISION_CONFLICT";
+    /**
+     * The reasons the ledger refuses one entity with: a revision recorded
+     * with another fingerprint, and a derived entity whose row is live and
+     * derived from another source.
+     */
+    private static final Set<String> REFUSALS = Set.of("REVISION_CONFLICT", "LINEAGE_CONFLICT");
 
     /**
      * What changes are recorded under.
@@ -269,38 +276,47 @@ final class EntityRecorder {
      *     fingerprints, revision)
      * @param guard the source as it was when the producer started
      * @return the change as recorded
-     * @throws RefusedEntity when the revision was recorded with another fingerprint
+     * @throws RefusedEntity when the revision was recorded with another fingerprint, or the row is
+     *     live and derived from another source
      * @throws StatusRuntimeException when the ledger fails
      */
     Recorded derived(String runId, Change change, SourceGuard guard) {
-        return write(change, RecordAssetRequest.newBuilder().setAsset(asset(change.getEntity(), runId,
-                change.getCursor())).setSourceGuard(guard).build());
+        return write(runId, change, change.getEntity(), guard);
     }
 
     private Recorded upsert(Source source, EntityKind kind, Change change) {
-        Entity entity = completed(source, kind, change.getEntity());
-        return write(change.toBuilder().setEntity(entity).build(), RecordAssetRequest.newBuilder()
-                .setAsset(asset(entity, source.runId(), change.getCursor())).build());
+        return write(source.runId(), change, completed(source, kind, change.getEntity()), null);
     }
 
-    private Recorded write(Change change, RecordAssetRequest request) {
+    /**
+     * Writes the row of a completed envelope and keeps the envelope. The row
+     * and the change answered carry content by claim check; inline content
+     * bytes stay in the envelope kept.
+     */
+    private Recorded write(String runId, Change change, Entity entity, SourceGuard guard) {
+        Entity byReference = ClaimChecks.byReference(entity);
+        RecordAssetRequest.Builder request = RecordAssetRequest.newBuilder()
+                .setAsset(asset(byReference, runId, change.getCursor()));
+        if (guard != null) {
+            request.setSourceGuard(guard);
+        }
         RecordAssetResponse recorded;
         boolean accessOnly;
-        ReentrantLock lock = stripe(change.getEntity().getRef());
+        ReentrantLock lock = stripe(entity.getRef());
         lock.lock();
         try {
             try {
-                recorded = ledger.recordAsset(request);
+                recorded = ledger.recordAsset(request.build());
             } catch (StatusRuntimeException e) {
-                throw conflict(change.getEntity().getRef(), e).orElseThrow(() -> e);
+                throw conflict(entity.getRef(), e).orElseThrow(() -> e);
             }
             accessOnly = recorded.getAccessWritten() && !recorded.getWritten();
-            keep(change.getEntity(), recorded, accessOnly);
+            keep(entity, recorded, accessOnly);
         } finally {
             lock.unlock();
         }
         boolean written = recorded.getWritten();
-        return new Recorded(change.toBuilder()
+        return new Recorded(change.toBuilder().setEntity(byReference)
                 .setSelfWrite(written && recorded.getAsset().getSelfWrite())
                 .setAccessOnly(accessOnly)
                 .setRowVersion(written || accessOnly ? recorded.getAsset().getRowVersion() : 0)
@@ -513,7 +529,7 @@ final class EntityRecorder {
                 .build());
     }
 
-    /** The ledger's REVISION_CONFLICT as a refused entity; empty for any other failure. */
+    /** The ledger's refusal of one entity as a refused entity; empty for any other failure. */
     private static Optional<RefusedEntity> conflict(EntityRef ref, StatusRuntimeException failure) {
         if (failure.getStatus().getCode() != Status.Code.FAILED_PRECONDITION) {
             return Optional.empty();
@@ -523,7 +539,7 @@ final class EntityRecorder {
             return Optional.empty();
         }
         for (Any detail : status.getDetailsList()) {
-            if (detail.is(ErrorInfo.class) && reason(detail).equals(REVISION_CONFLICT)) {
+            if (detail.is(ErrorInfo.class) && REFUSALS.contains(reason(detail))) {
                 return Optional.of(new RefusedEntity(EntityError.newBuilder().setRef(ref).setStatus(status).build()));
             }
         }

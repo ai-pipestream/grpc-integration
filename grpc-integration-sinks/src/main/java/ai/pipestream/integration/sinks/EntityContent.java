@@ -40,9 +40,8 @@ interface EntityContent extends AutoCloseable {
     }
 
     /**
-     * Reads inline bytes from the entity and referenced bytes through
-     * {@code EntityService.ReadContent} by the entity's claim check, one
-     * response at a time. A refused read fails with the core's status; a
+     * Reads the bytes through {@code EntityService.ReadContent} by the
+     * entity's claim check, one response at a time. A refused read fails with the core's status; a
      * frame larger than the sink accepts fails with FAILED_PRECONDITION, so
      * the core does not send the delivery again, and a core that does not
      * accept the sink's call token with UNAVAILABLE, so it does.
@@ -55,10 +54,6 @@ interface EntityContent extends AutoCloseable {
         return new EntityContent() {
             @Override
             public boolean read(Entity entity, OutputStream out) throws SinkFailure, IOException {
-                if (entity.getContent().hasInline()) {
-                    entity.getContent().getInline().writeTo(out);
-                    return true;
-                }
                 if (!entity.getContent().hasReference()) {
                     return false;
                 }

@@ -29,7 +29,8 @@ import java.util.Set;
  * secrets, the accession the binding last acknowledged (base), the
  * accessions of the lineage sources and, for a binding with resolve_access,
  * the guarding access-control entities. The envelope comes from the payload
- * store.
+ * store; content bytes it holds inline are left there, and the delivery
+ * carries their claim check.
  */
 final class DeliveryRequests {
 
@@ -116,7 +117,7 @@ final class DeliveryRequests {
             if (stored.isEmpty()) {
                 return Optional.empty();
             }
-            entity = stored.get();
+            entity = ClaimChecks.byReference(stored.get());
             change.setOperation(ChangeOperation.CHANGE_OPERATION_UPSERT)
                     .setAccessOnly(last.getDeliveredRowVersion() > 0
                             && last.getRevisionId().equals(row.getRevisionId()));
@@ -186,7 +187,7 @@ final class DeliveryRequests {
             }
             Optional<Entity> envelope = payloads.get(row.get().getAssetId());
             if (envelope.isPresent()) {
-                request.addAccessControls(envelope.get());
+                request.addAccessControls(ClaimChecks.byReference(envelope.get()));
             } else {
                 complete = false;
             }

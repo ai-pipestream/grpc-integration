@@ -187,9 +187,10 @@ class LineageAndReconcileTest {
         return EntityServiceGrpc.newBlockingStub(channel);
     }
 
+    /** An entity of the connector, or for kind {@code summary} of the hook, which owns that kind. */
     private static EntityRef ref(String kind, String nativeId) {
-        return EntityRef.newBuilder().setConnectorId("fake").setConnectionId("conn-1").setKind(kind)
-                .setNativeId(nativeId).build();
+        return EntityRef.newBuilder().setConnectorId(kind.equals("summary") ? "summarize" : "fake")
+                .setConnectionId("conn-1").setKind(kind).setNativeId(nativeId).build();
     }
 
     private static ExtractEvent change(EntityRef ref, String space) {

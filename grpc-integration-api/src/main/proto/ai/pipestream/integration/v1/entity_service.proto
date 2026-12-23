@@ -98,6 +98,9 @@ option java_package = "ai.pipestream.integration.v1";
 //                                           (ReadContent, GetLineage, ledger
 //                                           reads) are allowed
 //   REVISION_CONFLICT  FAILED_PRECONDITION  same revision, other fingerprint
+//   LINEAGE_CONFLICT   FAILED_PRECONDITION  a derived entity whose live row
+//                                           another source entity derived;
+//                                           metadata: asset_id, derived_from
 //   CONTENT_UNAVAILABLE FAILED_PRECONDITION past revision not stored and the
 //                                           kind lacks supports_revision_fetch
 //   SCHEMA_INCOMPATIBLE FAILED_PRECONDITION descriptor refresh refused
@@ -334,12 +337,15 @@ service EntityService {
   // Read the content bytes of a recorded revision, named by itself or by
   // the claim check in its Content.reference, streamed. This is how hooks
   // and sinks get bytes without credentials. Content recorded inline comes
-  // from the core's payload store. For any other content the core calls the
-  // connector's Fetch through the saved connection and streams what it
-  // answers, storing nothing: the current revision always, a past revision
-  // only when the kind has supports_revision_fetch. CONTENT_UNAVAILABLE
-  // when the source no longer serves the revision's bytes. A derived entity
-  // that carries the claim check of its source is read as that source.
+  // from the core's payload store, which holds it for the entity's current
+  // revision. For any other content the core calls the connector's Fetch
+  // through the saved connection and streams what it answers, storing
+  // nothing: the current revision always, a past revision when the kind has
+  // supports_revision_fetch, and otherwise as the current one when both
+  // were recorded with the same content_revision_id or SHA-256.
+  // CONTENT_UNAVAILABLE when the source no longer serves the revision's
+  // bytes. A derived entity that carries the claim check of its source is
+  // read as that source.
   rpc ReadContent(ReadContentRequest) returns (stream ReadContentResponse);
 
   // Mark the depth-0 rows of a connection that have no scope, of kinds a

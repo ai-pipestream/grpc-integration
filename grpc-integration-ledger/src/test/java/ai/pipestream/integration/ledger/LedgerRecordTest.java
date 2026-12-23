@@ -7,6 +7,7 @@ import ai.pipestream.integration.v1.EntityAccess;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.EntityRevision;
 import ai.pipestream.integration.v1.HookRun;
+import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.SinkDelivery;
 import ai.pipestream.integration.v1.SourceGuard;
 import ai.pipestream.integration.v1.SourceOfRecord;
@@ -298,6 +299,100 @@ class LedgerRecordTest {
 
     // ---- rule 2 --------------------------------------------------------------
 
+    private static final EntityRef OTHER_PAGE = ref("page", "2");
+    private static final EntityRef TEXT = ref("text", "shared");
+
+    private StatusRuntimeException lineageConflict(Asset.Builder asset) throws Exception {
+        StatusRuntimeException conflict = catchThrowableOfType(StatusRuntimeException.class, () -> record(asset));
+        assertThat(conflict.getStatus().getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+        assertThat(StatusProto.fromThrowable(conflict).getDetails(0).unpack(ErrorInfo.class).getReason())
+                .isEqualTo("LINEAGE_CONFLICT");
+        return conflict;
+    }
+
+    @Test
+    void aLiveDerivedRowIsNotWrittenFromAnotherSourceEntity() throws Exception {
+        record(asset(PAGE, "1"));
+        record(asset(OTHER_PAGE, "1"));
+        Asset owned = record(derived(TEXT, "d1", PAGE, "1")).asset();
+
+        StatusRuntimeException conflict = lineageConflict(derived(TEXT, "d2", OTHER_PAGE, "1").setTitle("Other"));
+
+        ErrorInfo info = StatusProto.fromThrowable(conflict).getDetails(0).unpack(ErrorInfo.class);
+        assertThat(info.getDomain()).isEqualTo("integration.pipestream.ai");
+        assertThat(info.getMetadataMap()).containsEntry("asset_id", "confluence:c1:text:shared")
+                .containsEntry("derived_from", "confluence:c1:page:1");
+        Asset kept = row(TEXT);
+        assertThat(kept.getRevisionId()).isEqualTo("d1");
+        assertThat(kept.getLineage()).isEqualTo(owned.getLineage());
+        assertThat(kept.getTitle()).isEmpty();
+        assertThat(kept.getRowVersion()).isEqualTo(owned.getRowVersion());
+        assertThat(history(TEXT)).hasSize(1);
+        assertThat(ledger.list(ListAssetsRequest.newBuilder().setDerivedFrom(PAGE)
+                .build()).assets()).extracting(Asset::getRef).containsExactly(TEXT);
+    }
+
+    @Test
+    void aLiveDerivedRowIsWrittenAgainFromAnyRevisionOfItsSourceEntity() {
+        record(asset(PAGE, "1"));
+        record(derived(TEXT, "d1", PAGE, "1"));
+        record(asset(PAGE, "2"));
+
+        Ledger.Recorded next = record(derived(TEXT, "d2", PAGE, "2"));
+
+        assertThat(next.written()).isTrue();
+        assertThat(row(TEXT).getLineage().getDerivedFrom(0).getRevisionId()).isEqualTo("2");
+    }
+
+    @Test
+    void aRowDerivedFromSeveralEntitiesIsWrittenFromAnyOfThem() {
+        Asset.Builder both = derived(TEXT, "d1", PAGE, "1");
+        both.getLineageBuilder().addDerivedFrom(EntityRevision.newBuilder().setRef(OTHER_PAGE).setRevisionId("1"));
+        record(both);
+
+        assertThat(record(derived(TEXT, "d2", OTHER_PAGE, "2")).written()).isTrue();
+    }
+
+    @Test
+    void aLiveRowIsNotTurnedIntoADerivedOneNorBack() throws Exception {
+        record(asset(PAGE, "1"));
+        record(derived(TEXT, "d1", PAGE, "1"));
+
+        assertThat(lineageConflict(asset(TEXT, "2")).getStatus().getDescription())
+                .contains("derived from confluence:c1:page:1");
+        assertThat(lineageConflict(derived(PAGE, "2", OTHER_PAGE, "1")).getStatus().getDescription())
+                .contains("not derived");
+        assertThat(row(TEXT).getRevisionId()).isEqualTo("d1");
+        assertThat(row(PAGE).getRevisionId()).isEqualTo("1");
+    }
+
+    @Test
+    void aDeletedDerivedRowLivesAgainFromAnotherSourceEntity() {
+        record(asset(PAGE, "1"));
+        record(asset(OTHER_PAGE, "1"));
+        record(derived(TEXT, "d1", PAGE, "1"));
+        ledger.delete(TEXT, "run-2", "", Optional.empty());
+
+        Ledger.Recorded revived = record(derived(TEXT, "d2", OTHER_PAGE, "1"));
+
+        assertThat(revived.written()).isTrue();
+        assertThat(row(TEXT).getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_PENDING);
+        assertThat(row(TEXT).getLineage().getDerivedFrom(0).getRef()).isEqualTo(OTHER_PAGE);
+    }
+
+    @Test
+    void aLineageConflictComesBeforeLateness() throws Exception {
+        record(asset(PAGE, "1"));
+        record(asset(OTHER_PAGE, "1"));
+        record(derived(TEXT, "d1", PAGE, "1").setObservedAt(time(200)));
+
+        lineageConflict(derived(TEXT, "d2", OTHER_PAGE, "1").setObservedAt(time(100)));
+
+        assertThat(history(TEXT)).hasSize(1);
+    }
+
+    // ---- rule 3 --------------------------------------------------------------
+
     @Test
     void anObservationOlderThanTheRowIsLateAndChangesNeitherRevisionNorAccess() {
         EntityAccess stored = access(ref("space-acl", "S1"));
@@ -340,7 +435,7 @@ class LedgerRecordTest {
         assertThat(row(PAGE).getRevisionId()).isEqualTo("1");
     }
 
-    // ---- rule 3 --------------------------------------------------------------
+    // ---- rule 4 --------------------------------------------------------------
 
     @Test
     void aDeletedRowLivesAgainOnTheRevisionAndFingerprintItWasDeletedWith() {
@@ -360,7 +455,7 @@ class LedgerRecordTest {
         assertThat(revived.asset().getHookRunsList()).isEmpty();
     }
 
-    // ---- rules 4 and 5 -------------------------------------------------------
+    // ---- rules 5 and 6 -------------------------------------------------------
 
     @Test
     void aPartialEnvelopeOfTheCurrentRevisionIsHistoryOnlyAndNeverAConflict() {
@@ -407,7 +502,7 @@ class LedgerRecordTest {
         assertThat(history(PAGE)).hasSize(1);
     }
 
-    // ---- rule 6 --------------------------------------------------------------
+    // ---- rule 7 --------------------------------------------------------------
 
     @Test
     void aReplayWritesNoRevisionAndMovesObservedAtForward() {
@@ -424,7 +519,7 @@ class LedgerRecordTest {
         assertThat(history(PAGE)).hasSize(1);
     }
 
-    // ---- rule 7 --------------------------------------------------------------
+    // ---- rule 8 --------------------------------------------------------------
 
     @Test
     void theCurrentRevisionWithAnotherFingerprintIsARevisionConflict() throws Exception {
@@ -447,7 +542,7 @@ class LedgerRecordTest {
         assertThat(history(PAGE)).hasSize(1);
     }
 
-    // ---- rule 8 --------------------------------------------------------------
+    // ---- rule 9 --------------------------------------------------------------
 
     @Test
     void anyOtherRevisionIsWrittenAlsoOneTheRowHeldBefore() {

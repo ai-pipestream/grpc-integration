@@ -53,7 +53,8 @@ import java.util.function.Function;
  * self_write or access_only, or the hook's last completed run on the row
  * (Asset.hook_runs) was on the same revision under the same version (the
  * same content revision for a content_keyed hook). Each derived change is
- * checked against the hook's emitted kinds, given its lineage, access,
+ * checked against the hook's emitted kinds, given its ref (the hook's id as
+ * connector_id, the connection of the source), lineage, access,
  * fingerprints and revision, and recorded under a guard on the source as it
  * was when the hook started; its content is inline, or by the claim check
  * of the source. The completed run is then recorded on the
@@ -309,7 +310,7 @@ final class PostHooks {
             Function<String, Descriptor> types = name -> catalog.messageType(schema, name)
                     .or(() -> catalog.messageType(source.registration().getSchemaFingerprint(), name)).orElse(null);
             Entity.Builder completed = entity.toBuilder()
-                    .setRef(ref.toBuilder().setConnectorId(subject.getRef().getConnectorId())
+                    .setRef(ref.toBuilder().setConnectorId(hook.getHookId())
                             .setConnectionId(subject.getRef().getConnectionId()))
                     .setLineage(produced().toBuilder().setProducedAt(now()).setDepth(1))
                     .setSchemaFingerprint(schema).clearFingerprint().clearOptionsFingerprint().clearAccess();

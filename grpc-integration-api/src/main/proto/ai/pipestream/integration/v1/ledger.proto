@@ -134,7 +134,8 @@ message Asset {
   string title = 8;
   // Upstream location.
   string source_uri = 9;
-  // Content summary for binary kinds (reference, not bytes); unset otherwise.
+  // Content summary for binary kinds: media type, size, digest and the
+  // claim check in `reference`, never bytes; unset otherwise.
   Content content = 10;
   // Lineage when the entity is derived.
   Lineage lineage = 11;
@@ -299,23 +300,27 @@ service LedgerWriteService {
   // 1. Stale source (derived rows, source_guard set): the source row is
   //    DELETED, was deleted since the producer started, or holds another
   //    revision. History only.
-  // 2. Late: an observation whose observed_at is earlier than the row's.
+  // 2. Other sources: the row is live and the observation is derived from
+  //    other entities than the row is: their Lineage.derived_from name no
+  //    entity in common, and at least one of the two is set. It is
+  //    FAILED_PRECONDITION / LINEAGE_CONFLICT; nothing else is stored.
+  // 3. Late: an observation whose observed_at is earlier than the row's.
   //    History only: it writes no revision, changes no access and never
   //    brings a DELETED row back. An unset observed_at is never late.
-  // 3. On a DELETED row any other observation is a write: the row lives
+  // 4. On a DELETED row any other observation is a write: the row lives
   //    again (phase UPDATE) with a new row_version and empty hook_runs,
-  //    whatever revision and fingerprint it was deleted with.
-  // 4. A partial envelope of the row's current revision: history only. It
+  //    whatever revision, fingerprint and lineage it was deleted with.
+  // 5. A partial envelope of the row's current revision: history only. It
   //    is never compared by fingerprint and never overwrites a full row;
   //    it moves the row's observed_at forward as a replay does.
-  // 5. A full envelope of the current revision of a row held only as
+  // 6. A full envelope of the current revision of a row held only as
   //    partial is a write.
-  // 6. A replay: the row's current revision with the same fingerprint. It
+  // 7. A replay: the row's current revision with the same fingerprint. It
   //    writes no revision and moves the row's observed_at forward.
-  // 7. The current revision with a different fingerprint (both envelopes
+  // 8. The current revision with a different fingerprint (both envelopes
   //    full) is FAILED_PRECONDITION / REVISION_CONFLICT; nothing else is
   //    stored.
-  // 8. Any other revision is written, also one the row held before.
+  // 9. Any other revision is written, also one the row held before.
   // Every write sets self_write: true when the revision_id equals the
   // stored last_write.revision_id (the platform's own write echoed back).
   // Access: when the call succeeded and was neither late nor stale, and

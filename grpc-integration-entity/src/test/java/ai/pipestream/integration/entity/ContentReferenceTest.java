@@ -178,6 +178,11 @@ class ContentReferenceTest {
                 .map(frame -> frame.getConnector().getChange()).toList();
     }
 
+    /** The text the hook {@code read-text} derives from a file. */
+    private static EntityRef text(String file) {
+        return ref("text", file + "/text").toBuilder().setConnectorId("read-text").build();
+    }
+
     private Asset row(EntityRef ref) {
         return core.ledger.getAsset(GetAssetRequest.newBuilder().setRef(ref).build()).getAsset();
     }
@@ -284,7 +289,7 @@ class ContentReferenceTest {
 
         assertThat(hook.read).containsExactly(bytes);
         Asset source = row(file.getRef());
-        Asset text = row(ref("text", "F1/text"));
+        Asset text = row(text("F1"));
         assertThat(text.getContent().getReference()).isEqualTo(source.getContent().getReference());
         assertThat(content(core.stub, ReadContentRequest.newBuilder()
                 .setReference(text.getContent().getReference()))).isEqualTo(bytes);
@@ -311,7 +316,7 @@ class ContentReferenceTest {
         for (Entity subject : List.of(file, withoutContent)) {
             for (String reference : List.of("", "https://parser.example/out/1?key=" + TOKEN,
                     ClaimChecks.mint(other.getRef(), "v1"),
-                    ClaimChecks.mint(ref("text", subject.getRef().getNativeId() + "/text"), "r1"))) {
+                    ClaimChecks.mint(text(subject.getRef().getNativeId()), "r1"))) {
                 hook.emitted = Content.newBuilder().setMediaType("text/plain").setReference(reference).build();
 
                 List<WatchRunResponse> log = extract(subject);
@@ -322,16 +327,84 @@ class ContentReferenceTest {
                 assertThat(outcome.getResult()).isEqualTo(HookResult.HOOK_RESULT_FAILED);
                 assertThat(outcome.getErrorMessage()).contains("content.reference");
                 log.forEach(ContentReferenceTest::holdsNoLocator);
-                assertThatThrownBy(() -> row(ref("text", subject.getRef().getNativeId() + "/text")))
+                assertThatThrownBy(() -> row(text(subject.getRef().getNativeId())))
                         .hasMessageContaining("NOT_FOUND");
             }
         }
 
         hook.emitted = Content.newBuilder().setMediaType("text/plain").setInline(bytes).build();
         assertThat(extract(file).getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
-        Asset text = row(ref("text", "F1/text"));
+        Asset text = row(text("F1"));
         assertThat(content(core.stub, ReadContentRequest.newBuilder().setRevision(EntityRevision.newBuilder()
                 .setRef(text.getRef()).setRevisionId(text.getRevisionId())))).isEqualTo(bytes);
+    }
+
+    private static void holdsNoBytes(Message message, ByteString bytes) {
+        assertThat(message.toByteString().toStringUtf8()).doesNotContain(bytes.toStringUtf8());
+    }
+
+    @Test
+    void contentRecordedInlineIsKeptInThePayloadStoreAndHandedOutByClaimCheck() {
+        ByteString pdf = bytes(100, 8);
+        Entity file = held(observed("file", "F1", "", pdf), pdf);
+        ByteString words = ByteString.copyFromUtf8("the words of the file, ".repeat(200));
+        hook.emitted = Content.newBuilder().setMediaType("text/plain").setInline(words).build();
+
+        List<WatchRunResponse> log = extract(file);
+        core.service.deliveries().deliverDue();
+        core.service.deliveries().deliverDue();
+
+        assertThat(log.getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+        Asset text = row(text("F1"));
+        Content claimed = Content.newBuilder().setMediaType("text/plain").setSizeBytes(words.size())
+                .setReference(ClaimChecks.mint(text.getRef(), text.getRevisionId())).build();
+        assertThat(text.getContent()).isEqualTo(claimed);
+        assertThat(core.payloads.get(text.getAssetId()).orElseThrow().getContent().getInline()).isEqualTo(words);
+        assertThat(log.stream().filter(WatchRunResponse::hasDerived).map(WatchRunResponse::getDerived))
+                .singleElement().satisfies(derived -> assertThat(derived.getEntity().getContent())
+                        .isEqualTo(claimed));
+        assertThat(sink.received).filteredOn(delivery -> delivery.getChange().getEntity().getRef()
+                .equals(text.getRef())).singleElement().satisfies(delivery ->
+                        assertThat(delivery.getChange().getEntity().getContent()).isEqualTo(claimed));
+        log.forEach(frame -> holdsNoBytes(frame, words));
+        sink.received.forEach(delivery -> holdsNoBytes(delivery, words));
+        core.ledger.listAssets(ListAssetsRequest.newBuilder().setConnectionId(CoreFixture.CONNECTION).build())
+                .getAssetsList().forEach(row -> holdsNoBytes(row, words));
+        assertThat(content(core.stub, ReadContentRequest.newBuilder().setReference(claimed.getReference())))
+                .isEqualTo(words);
+        assertThat(content(core.stub, ReadContentRequest.newBuilder().setReference(claimed.getReference())
+                .setOffset(10).setLength(5))).isEqualTo(words.substring(10, 15));
+    }
+
+    @Test
+    void aSubjectWhoseContentWasRecordedInlineReachesItsHookByClaimCheck() {
+        ByteString words = ByteString.copyFromUtf8("a note kept whole, ".repeat(100));
+        Entity note = Entity.newBuilder().setRef(ref("file", "N1")).setRevisionId("n1").setObservedAt(READ_AT)
+                .setPayload(Any.pack(Timestamp.newBuilder().setSeconds(1).build()))
+                .setContent(Content.newBuilder().setMediaType("text/plain").setInline(words)).build();
+
+        List<WatchRunResponse> log = extract(note);
+        core.service.deliveries().deliverDue();
+        core.service.deliveries().deliverDue();
+
+        assertThat(log.getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+        Content claimed = Content.newBuilder().setMediaType("text/plain").setSizeBytes(words.size())
+                .setReference(ClaimChecks.mint(note.getRef(), "n1")).build();
+        assertThat(row(note.getRef()).getContent()).isEqualTo(claimed);
+        assertThat(changes(log)).singleElement()
+                .satisfies(change -> assertThat(change.getEntity().getContent()).isEqualTo(claimed));
+        assertThat(hook.calls).singleElement().satisfies(call -> {
+            assertThat(call.getSubject().getContent()).isEqualTo(claimed);
+            holdsNoBytes(call, words);
+        });
+        assertThat(hook.read).containsExactly(words);
+        assertThat(connector.fetches).isEmpty();
+        assertThat(sink.received).hasSize(2).allSatisfy(delivery -> {
+            assertThat(delivery.getChange().getEntity().getContent()).isEqualTo(claimed);
+            holdsNoBytes(delivery, words);
+        });
+        assertThat(content(core.stub, ReadContentRequest.newBuilder().setReference(row(text("N1")).getContent()
+                .getReference()))).as("the output that copied its subject's claim check").isEqualTo(words);
     }
 
     @Test

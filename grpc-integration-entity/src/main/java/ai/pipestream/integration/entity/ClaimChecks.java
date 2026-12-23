@@ -1,5 +1,7 @@
 package ai.pipestream.integration.entity;
 
+import ai.pipestream.integration.v1.Content;
+import ai.pipestream.integration.v1.Entity;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.EntityRevision;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -10,7 +12,9 @@ import java.util.Optional;
  * The core's claim checks: the {@code Content.reference} of a recorded
  * envelope. One is {@value #PREFIX} followed by the unpadded base64url form
  * of the {@code EntityRevision} it stands for. It holds no secret, and
- * reading by it is reading by that revision.
+ * reading by it is reading by that revision. An envelope the core hands on
+ * (a ledger row, a run frame, a hook subject, a delivery) carries one in
+ * place of inline content bytes as well.
  */
 final class ClaimChecks {
 
@@ -32,6 +36,26 @@ final class ClaimChecks {
                 .setConnectorId(ref.getConnectorId()).setConnectionId(ref.getConnectionId())
                 .setKind(ref.getKind()).setNativeId(ref.getNativeId())).setRevisionId(revisionId).build();
         return PREFIX + Base64.getUrlEncoder().withoutPadding().encodeToString(revision.toByteArray());
+    }
+
+    /**
+     * An envelope as the core hands it on: inline content bytes are replaced
+     * by the claim check of the envelope's own revision, and their count is
+     * declared when the producer declared none.
+     *
+     * @param entity a recorded envelope, with its ref and revision
+     * @return the envelope without content bytes; the same envelope when it holds none
+     */
+    static Entity byReference(Entity entity) {
+        Content content = entity.getContent();
+        if (!content.hasInline()) {
+            return entity;
+        }
+        Content.Builder summary = content.toBuilder().setReference(mint(entity.getRef(), entity.getRevisionId()));
+        if (summary.getSizeBytes() == 0) {
+            summary.setSizeBytes(content.getInline().size());
+        }
+        return entity.toBuilder().setContent(summary).build();
     }
 
     /**

@@ -106,13 +106,11 @@ class EntityContentTest {
     }
 
     @Test
-    void inlineBytesAndNoBytesNeedNoRead() throws Exception {
+    void anEntityWithNoClaimCheckHasNoContentAndNeedsNoRead() throws Exception {
         assertThat(content.read(entity("f1", Content.newBuilder().setMediaType("text/plain").build()), bytes))
                 .isFalse();
+        assertThat(content.read(Entity.getDefaultInstance(), bytes)).isFalse();
         assertThat(bytes.toString(StandardCharsets.UTF_8)).isEmpty();
-        assertThat(content.read(entity("f1", Content.newBuilder().setInline(ByteString.copyFromUtf8("x")).build()),
-                bytes)).isTrue();
-        assertThat(bytes.toString(StandardCharsets.UTF_8)).isEqualTo("x");
         assertThat(requests).isEmpty();
     }
 

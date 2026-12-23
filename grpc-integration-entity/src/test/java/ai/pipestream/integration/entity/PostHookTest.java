@@ -30,6 +30,7 @@ import ai.pipestream.integration.v1.InvokeEntityActionRequest;
 import ai.pipestream.integration.v1.InvokeEntityActionResponse;
 import ai.pipestream.integration.v1.InvokeRequest;
 import ai.pipestream.integration.v1.InvokeResponse;
+import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.PassCompleted;
 import ai.pipestream.integration.v1.ProducerKind;
 import ai.pipestream.integration.v1.RegisterHookRequest;
@@ -142,8 +143,14 @@ class PostHookTest {
         return log;
     }
 
+    /** A row of the connector, or for kind {@code summary} of the hook, which owns that kind. */
     private Asset row(String kind, String nativeId) {
-        return core.ledger.getAsset(GetAssetRequest.newBuilder().setRef(ref(kind, nativeId)).build()).getAsset();
+        return core.ledger.getAsset(GetAssetRequest.newBuilder().setRef(kind.equals("summary")
+                ? summary(nativeId) : ref(kind, nativeId)).build()).getAsset();
+    }
+
+    private static EntityRef summary(String nativeId) {
+        return ref("summary", nativeId).toBuilder().setConnectorId("summarize").build();
     }
 
     @Test
@@ -184,6 +191,28 @@ class PostHookTest {
     }
 
     @Test
+    void aHookOutputIsRecordedUnderTheHooksIdAndTheSubjectsConnection() {
+        register(HookFailurePolicy.HOOK_FAILURE_POLICY_FAIL_ACTION);
+
+        List<WatchRunResponse> log = extract(change(page("P1", "v1", 5)), passCompleted());
+
+        EntityRef summary = summary("P1/summary");
+        assertThat(summary.getConnectionId()).isEqualTo(CoreFixture.CONNECTION);
+        assertThat(log.stream().filter(WatchRunResponse::hasDerived).map(WatchRunResponse::getDerived)
+                .map(derived -> derived.getEntity().getRef())).containsExactly(summary);
+        assertThat(core.ledger.getAsset(GetAssetRequest.newBuilder().setRef(summary).build()).getAsset()
+                .getAssetId()).isEqualTo("summarize:conn-1:summary:P1/summary");
+        assertThat(summaries.calls.getFirst().getConnectorId()).isEqualTo("fake");
+        assertThat(core.ledger.listAssets(ListAssetsRequest.newBuilder().setConnectorId("summarize").build())
+                .getAssetsList()).extracting(Asset::getRef).containsExactly(summary);
+        assertThat(core.ledger.listAssets(ListAssetsRequest.newBuilder().setConnectorId("fake").build())
+                .getAssetsList()).extracting(Asset::getRef).containsExactly(ref("page", "P1"));
+        assertThat(core.ledger.listAssets(ListAssetsRequest.newBuilder().setProducerId("summarize")
+                .setDerivedFrom(ref("page", "P1")).build()).getAssetsList()).extracting(Asset::getRef)
+                .containsExactly(summary);
+    }
+
+    @Test
     void aHookRunsOnceARevisionAndAgainOnTheNextWithTheSameDerivedRevisionForTheSameInput() {
         register(HookFailurePolicy.HOOK_FAILURE_POLICY_FAIL_ACTION);
         extract(change(page("P1", "v1", 5)), passCompleted());
@@ -213,7 +242,7 @@ class PostHookTest {
         assertThat(row("summary", "P2/summary").hasDeletedAt()).isFalse();
         Change tombstone = log.stream().filter(WatchRunResponse::hasDerived).map(WatchRunResponse::getDerived)
                 .filter(c -> c.getOperation() == ChangeOperation.CHANGE_OPERATION_DELETE).findFirst().orElseThrow();
-        assertThat(tombstone.getEntity().getRef()).isEqualTo(ref("summary", "P1/summary"));
+        assertThat(tombstone.getEntity().getRef()).isEqualTo(summary("P1/summary"));
         assertThat(tombstone.getSource()).isEqualTo(ChangeSource.CHANGE_SOURCE_DERIVED);
         assertThat(tombstone.getEntity().getLineage().getProducerId()).isEqualTo("summarize");
         assertThat(tombstone.getEntity().getLineage().getDerivedFromList()).containsExactly(EntityRevision

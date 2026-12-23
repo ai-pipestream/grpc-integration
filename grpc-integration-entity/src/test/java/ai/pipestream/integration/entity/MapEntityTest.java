@@ -475,6 +475,27 @@ class MapEntityTest extends TransformTestBase {
     }
 
     @Test
+    void anOutputIdThatALiveOutputOfAnotherInputHoldsIsALineageConflict() {
+        extract(page("P1", "r1", home(section("intro", "Intro", "Hello"))),
+                page("P2", "r1", home(section("intro", "Intro", "Other"))));
+        put("anchors", chunks().setId("item.anchor"));
+        Entity first = map(stored("anchors", "P1", "r1")).change("intro").getEntity();
+
+        StatusRuntimeException conflict = refused(Status.Code.FAILED_PRECONDITION,
+                () -> map(stored("anchors", "P2", "r1")));
+
+        assertThat(reason(conflict)).isEqualTo("LINEAGE_CONFLICT");
+        assertThat(conflict.getStatus().getDescription()).contains("fake:conn-1:page:P1");
+        Asset kept = row(first.getRef());
+        assertThat(kept.getRevisionId()).isEqualTo(first.getRevisionId());
+        assertThat(kept.getLineage().getDerivedFromList()).containsExactly(revision(ref("page", "P1"), "r1"));
+        assertThat(lineage(revision(ref("page", "P1"), "r1"), LineageDirection.LINEAGE_DIRECTION_DOWNSTREAM))
+                .extracting(edge -> edge.getDerived().getRef()).containsExactly(first.getRef());
+        assertThat(lineage(revision(ref("page", "P2"), "r1"), LineageDirection.LINEAGE_DIRECTION_DOWNSTREAM))
+                .isEmpty();
+    }
+
+    @Test
     void aRevisionThatMapsToAnotherPayloadThanItsRecordedOutputIsARevisionConflict() {
         extract(page("P1", "r1", home(section("intro", "Intro", "Hello"))));
         put("page-chunks", chunks());

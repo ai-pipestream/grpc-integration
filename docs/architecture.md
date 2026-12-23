@@ -119,9 +119,16 @@ the fingerprint, so a source whose locator differs on every read keeps its
 revision.
 
 An entity the core passes on without recording it (`DiscoverEntities`,
-`FetchEntity`) carries no reference. A derived entity holds its content
-inline or carries the claim check of its source, which is all the core can
+`FetchEntity`) carries no reference. A hook emits the content of its output
+inline or copies the claim check of its subject, which is all the core can
 read for it; a hook that sends any other reference fails.
+
+Inline content bytes go no further than the payload store, which keeps
+them with the envelope of the row's current revision. The row, the run log,
+the hook subject and the deliveries carry the claim check of the entity's
+own revision instead, and `ReadContent` serves the bytes from the payload
+store. No size decides this: content is never inline in what the core hands
+on.
 
 ## OKF sink
 

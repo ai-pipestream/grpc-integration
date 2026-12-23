@@ -167,7 +167,16 @@ class ReconcileTest {
     }
 
     private Asset row(String kind, String nativeId) {
-        return core.ledger.getAsset(GetAssetRequest.newBuilder().setRef(ref(kind, nativeId)).build()).getAsset();
+        return row(ref(kind, nativeId));
+    }
+
+    private Asset row(EntityRef ref) {
+        return core.ledger.getAsset(GetAssetRequest.newBuilder().setRef(ref).build()).getAsset();
+    }
+
+    /** The summary a hook {@code summarize} derives from a page. */
+    private static EntityRef summary(String page) {
+        return ref("summary", page + "/summary").toBuilder().setConnectorId("summarize").build();
     }
 
     private boolean deleted(String kind, String nativeId) {
@@ -204,7 +213,7 @@ class ReconcileTest {
     /** Records a summary derived from a page, as a hook's output. */
     private void recordSummary(String page) {
         core.ledgerWrite.recordAsset(RecordAssetRequest.newBuilder().setAsset(Asset.newBuilder()
-                .setRef(ref("summary", page + "/summary")).setRevisionId("d1").setRunId("run-seed")
+                .setRef(summary(page)).setRevisionId("d1").setRunId("run-seed")
                 .setLineage(Lineage.newBuilder().setProducerId("summarize").setDepth(1).addDerivedFrom(EntityRevision
                         .newBuilder().setRef(ref("page", page)).setRevisionId("v1")))).build());
     }
@@ -222,8 +231,8 @@ class ReconcileTest {
         assertThat(deleted("page", "P2")).isTrue();
         assertThat(row("page", "P2").getRunId()).isEqualTo(run);
         assertThat(row("page", "P2").getObservedAt()).isEqualTo(READ_AT);
-        assertThat(deleted("summary", "P2/summary")).isTrue();
-        assertThat(row("summary", "P2/summary").getRunId()).isEqualTo(run);
+        assertThat(row(summary("P2")).hasDeletedAt()).isTrue();
+        assertThat(row(summary("P2")).getRunId()).isEqualTo(run);
         assertThat(deleted("page", "P1")).isFalse();
         assertThat(deleted("page", "P9")).isFalse();
         assertThat(deleted("space", "S2")).isFalse();

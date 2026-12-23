@@ -317,9 +317,15 @@ message ScopeCompleted {
   // marker when the pass is one that reconciles, then merges the cursor
   // into the stored checkpoint, so a pass that fails or is cancelled later
   // keeps it. When the reconcile fails, the pass fails and the cursor is
-  // not merged. On a watch run that reconciles only its full passes, a
-  // marker with enumerated_kinds waits for PassCompleted.full, and its
-  // cursor with it. Empty = the scope's cursor comes with
+  // not merged. On a WatchChanges stream with full_pass_interval, a marker
+  // with enumerated_kinds and without `reswept` is reconciled only when its
+  // pass ends with PassCompleted.full, unless the run reconciles every pass
+  // (StartWatchRequest.reconcile). The core holds such a marker and its
+  // cursor until the pass_completed, and merges the cursor after the
+  // reconcile or once the pass has ended without `full`. A stream that
+  // ends before then is opened again from the cursor stored before, and
+  // the scope is read from there again. A marker with no enumerated_kinds
+  // or with `reswept` does not wait. Empty = the scope's cursor comes with
   // PassCompleted.cursors.
   string cursor = 9;
   // Extensible key-value metadata (extension-metadata map - see convention).
@@ -379,7 +385,9 @@ message PassCompleted {
   google.protobuf.Any detail = 7;
   // True when the pass swept every scope it covered in full, using no
   // cursor: a pass started without cursors, or a full pass of a
-  // WatchChanges stream (full_pass_interval).
+  // WatchChanges stream (full_pass_interval). On such a stream it tells
+  // the core to reconcile the markers of the pass it held back
+  // (ScopeCompleted.cursor).
   bool full = 8;
   // Extensible key-value metadata (extension-metadata map - see convention).
   map<string, string> attributes = 99;
@@ -491,7 +499,9 @@ message WatchOpen {
   // stream again after a failure.
   bool skip_initial_pass = 11;
   // How often a pass enumerates every scope in full, so deletes no
-  // incremental pass reports are found; unset = never.
+  // incremental pass reports are found; unset = never. When set, the core
+  // merges the cursor of a marker that lists kinds in full at the end of
+  // its pass, not at the marker (ScopeCompleted.cursor).
   google.protobuf.Duration full_pass_interval = 12;
   // When the run's last full pass completed (PassCompleted.completed_at
   // of the last recorded pass with `full`), filled by the core, so the

@@ -7,6 +7,7 @@ import ai.pipestream.integration.v1.Checkpoint;
 import ai.pipestream.integration.v1.DeliveryAck;
 import ai.pipestream.integration.v1.EntityAccess;
 import ai.pipestream.integration.v1.EntityRef;
+import ai.pipestream.integration.v1.EntityRevision;
 import ai.pipestream.integration.v1.HookRun;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.ScopeCursor;
@@ -204,12 +205,17 @@ public final class Ledger implements AutoCloseable {
                 Asset created = withAccess(fresh(null, incoming, id, at, now), incoming, at).asset();
                 return stored(created);
             }
+            boolean deleted = row.getStatus() == AssetStatus.ASSET_STATUS_DELETED;
+            if (!deleted && !row.getRevisionId().isEmpty() && otherSources(row, incoming)) {
+                publish(row);
+                refusal = LedgerErrors.lineageConflict(id, row.getLineage().getDerivedFromList());
+                return null;
+            }
             if (isLate(incoming, row)) {
                 store.remember(incoming);
                 publish(row);
                 return new Recorded(row, false, false, true, false);
             }
-            boolean deleted = row.getStatus() == AssetStatus.ASSET_STATUS_DELETED;
             boolean sameRevision = !deleted && row.getRevisionId().equals(incoming.getRevisionId());
             if (deleted || !sameRevision || (row.getPartial() && !incoming.getPartial())) {
                 Asset written = withAccess(fresh(row, incoming, id, at, now), incoming, at).asset();
@@ -699,6 +705,21 @@ public final class Ledger implements AutoCloseable {
                 || source.getStatus() == AssetStatus.ASSET_STATUS_DELETED
                 || source.getDeletedPosition() != guard.getDeletedPosition()
                 || !source.getRevisionId().equals(guard.getRevisionId());
+    }
+
+    /**
+     * True when an observation is derived from other entities than the row:
+     * neither is derived from an entity the other is derived from, and at
+     * least one is derived.
+     */
+    private static boolean otherSources(Asset row, Asset incoming) {
+        List<EntityRevision> held = row.getLineage().getDerivedFromList();
+        List<EntityRevision> offered = incoming.getLineage().getDerivedFromList();
+        if (held.isEmpty() && offered.isEmpty()) {
+            return false;
+        }
+        return held.stream().noneMatch(source -> offered.stream()
+                .anyMatch(other -> sameEntity(source.getRef(), other.getRef())));
     }
 
     private static boolean isLate(Asset incoming, Asset row) {

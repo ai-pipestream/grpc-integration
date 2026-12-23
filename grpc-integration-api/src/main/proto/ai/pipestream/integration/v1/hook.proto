@@ -149,8 +149,10 @@ message HookRegistration {
   // instead of revision_id and skips it when a new revision carries the
   // same content_revision_id (metadata-only edit, a person changing a
   // column, an echoed write). Its earlier outputs stay valid; their lineage
-  // names the older revision of identical content. False (default): the
-  // hook runs on every non-self_write revision.
+  // names the older revision of identical content, and a claim check they
+  // copied from it is read as the current revision while the content stays
+  // the same. False (default): the hook runs on every non-self_write
+  // revision.
   bool content_keyed = 15;
   // With action CUSTOM: the CustomAction this hook wraps; empty = every
   // custom action of the connector.
@@ -213,11 +215,13 @@ message InvokeResponse {
   // Exactly one of a derived change, a veto, or the terminal marker.
   oneof output {
     // POST only: a derived change. Its entity must set ref.kind to one of
-    // the hook's `emits` kinds and a deterministic native_id. The core fills
-    // Lineage (derived_from = subject revision, producer, depth) and the
-    // derived revision_id when left empty. Content is inline, or copies the
-    // subject's Content.reference; any other reference fails the
-    // invocation.
+    // the hook's `emits` kinds and a deterministic native_id. The core sets
+    // ref.connector_id to the hook_id and ref.connection_id to the
+    // subject's, and fills Lineage (derived_from = subject revision,
+    // producer, depth) and the derived revision_id when left empty. Content
+    // is inline, or copies the subject's Content.reference; any other
+    // reference fails the invocation. Inline bytes are kept by the core and
+    // recorded as a claim check of the derived entity.
     Change change = 1;
     // PRE only: abort the action.
     HookVeto veto = 2;

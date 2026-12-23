@@ -22,8 +22,10 @@ import ai.pipestream.integration.v1.GetAssetRequest;
 import ai.pipestream.integration.v1.GetLineageRequest;
 import ai.pipestream.integration.v1.GetLineageResponse;
 import ai.pipestream.integration.v1.HookCompleted;
+import ai.pipestream.integration.v1.HookOutcome;
 import ai.pipestream.integration.v1.HookPhase;
 import ai.pipestream.integration.v1.HookRegistration;
+import ai.pipestream.integration.v1.HookResult;
 import ai.pipestream.integration.v1.HookServiceGrpc;
 import ai.pipestream.integration.v1.InvokeRequest;
 import ai.pipestream.integration.v1.InvokeResponse;
@@ -58,15 +60,19 @@ import org.junit.jupiter.api.Test;
 /** GetLineage over a real ledger: hook outputs of Extract passes, and derived rows recorded several hops deep. */
 class LineageTest {
 
-    /** A POST hook that emits one {@code summary} per page. */
+    /** A POST hook that emits one {@code summary} per page, under the page's id or under one id for all. */
     private static final class SummaryHook extends HookServiceGrpc.HookServiceImplBase {
+
+        /** The native id of every output; empty = {@code <page>/summary}. */
+        private volatile String sharedId = "";
 
         @Override
         public void invoke(InvokeRequest request, StreamObserver<InvokeResponse> observer) {
             observer.onNext(InvokeResponse.newBuilder().setChange(Change.newBuilder().setChangeId("s1")
                     .setOperation(ChangeOperation.CHANGE_OPERATION_UPSERT).setEntity(Entity.newBuilder()
                             .setRef(EntityRef.newBuilder().setKind("summary")
-                                    .setNativeId(request.getSubject().getRef().getNativeId() + "/summary"))
+                                    .setNativeId(sharedId.isEmpty()
+                                            ? request.getSubject().getRef().getNativeId() + "/summary" : sharedId))
                             .setPayload(Any.pack(Duration.getDefaultInstance())))).build());
             observer.onNext(InvokeResponse.newBuilder().setCompleted(HookCompleted.newBuilder().setEmitted(1))
                     .build());
@@ -75,6 +81,7 @@ class LineageTest {
     }
 
     private final WritingConnector connector = new WritingConnector();
+    private final SummaryHook summaries = new SummaryHook();
     private final String hookName = InProcessServerBuilder.generateName();
     private CoreFixture core;
     private Server hookServer;
@@ -82,7 +89,7 @@ class LineageTest {
     @BeforeEach
     void start() throws Exception {
         core = new CoreFixture(connector, Timestamp.getDefaultInstance(), java.time.Duration.ofSeconds(5));
-        hookServer = InProcessServerBuilder.forName(hookName).directExecutor().addService(new SummaryHook()).build()
+        hookServer = InProcessServerBuilder.forName(hookName).directExecutor().addService(summaries).build()
                 .start();
     }
 
@@ -92,8 +99,14 @@ class LineageTest {
         core.close();
     }
 
+    /** A revision of an entity of the connector, or for kind {@code summary} of the hook, which owns that kind. */
     private static EntityRevision revision(String kind, String nativeId, String revisionId) {
-        return EntityRevision.newBuilder().setRef(ref(kind, nativeId)).setRevisionId(revisionId).build();
+        return EntityRevision.newBuilder().setRef(entity(kind, nativeId)).setRevisionId(revisionId).build();
+    }
+
+    private static EntityRef entity(String kind, String nativeId) {
+        EntityRef ref = ref(kind, nativeId);
+        return kind.equals("summary") ? ref.toBuilder().setConnectorId("summarize").build() : ref;
     }
 
     private static GetLineageRequest.Builder upstream(EntityRevision start) {
@@ -121,10 +134,15 @@ class LineageTest {
     }
 
     private Asset row(String kind, String nativeId) {
-        return core.ledger.getAsset(GetAssetRequest.newBuilder().setRef(ref(kind, nativeId)).build()).getAsset();
+        return core.ledger.getAsset(GetAssetRequest.newBuilder().setRef(entity(kind, nativeId)).build()).getAsset();
     }
 
     private void extract(Entity... entities) {
+        assertThat(run(entities).getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+    }
+
+    /** Runs one Extract pass over the entities and returns its log. */
+    private List<WatchRunResponse> run(Entity... entities) {
         List<ExtractEvent> frames = new ArrayList<>();
         for (Entity entity : entities) {
             frames.add(ExtractEvent.newBuilder().setChange(upsert(entity.getRef().getNativeId(), entity)).build());
@@ -136,7 +154,7 @@ class LineageTest {
         List<WatchRunResponse> log = new ArrayList<>();
         core.stub.withDeadlineAfter(10, TimeUnit.SECONDS).watchRun(WatchRunRequest.newBuilder().setRunId(run)
                 .build()).forEachRemaining(log::add);
-        assertThat(log.getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+        return log;
     }
 
     private static StatusRuntimeException refused(Status.Code code, Runnable call) {
@@ -165,11 +183,7 @@ class LineageTest {
 
     @Test
     void theOutputsOfAHookAreWalkedInBothDirectionsAtTheirExactRevisions() {
-        core.catalog.registerHook(RegisterHookRequest.newBuilder().setHook(HookRegistration.newBuilder()
-                .setHookId("summarize").setVersion("1").setAction(Action.ACTION_EXTRACT)
-                .setPhase(HookPhase.HOOK_PHASE_POST).setConnectorId("fake").setEndpoint(hookName).addKinds("page")
-                .addEmits(EntityKind.newBuilder().setKind("summary")
-                        .setPayloadType("google.protobuf.Duration"))).build());
+        registerSummaries();
         extract(page("P1", "v1", 1), page("P2", "v1", 1));
         Asset first = row("summary", "P1/summary");
         extract(page("P1", "v2", 2));
@@ -191,6 +205,61 @@ class LineageTest {
                 .setRevision(revision("summary", "P1/summary", first.getRevisionId()))))
                 .as("no direction walks upstream")
                 .isEqualTo(lineage(upstream(revision("summary", "P1/summary", first.getRevisionId()))));
+    }
+
+    private void registerSummaries() {
+        core.catalog.registerHook(RegisterHookRequest.newBuilder().setHook(HookRegistration.newBuilder()
+                .setHookId("summarize").setVersion("1").setAction(Action.ACTION_EXTRACT)
+                .setPhase(HookPhase.HOOK_PHASE_POST).setConnectorId("fake").setEndpoint(hookName).addKinds("page")
+                .addEmits(EntityKind.newBuilder().setKind("summary")
+                        .setPayloadType("google.protobuf.Duration"))).build());
+    }
+
+    @Test
+    void aSecondSourceThatDerivesALiveRowOfAnotherIsRefusedAndTheRowKeepsItsLineage() {
+        registerSummaries();
+        summaries.sharedId = "shared";
+        extract(page("P1", "v1", 1));
+        Asset owned = row("summary", "shared");
+
+        List<WatchRunResponse> log = run(page("P2", "v1", 1));
+
+        assertThat(log.getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_FAILED);
+        HookOutcome outcome = log.stream().filter(WatchRunResponse::hasHook).map(WatchRunResponse::getHook)
+                .findFirst().orElseThrow();
+        assertThat(outcome.getResult()).isEqualTo(HookResult.HOOK_RESULT_FAILED);
+        assertThat(outcome.getErrorMessage()).contains("summary shared").contains("fake:conn-1:page:P1");
+        assertThat(log.stream().filter(WatchRunResponse::hasDerived)).isEmpty();
+        Asset kept = row("summary", "shared");
+        assertThat(kept.getRevisionId()).isEqualTo(owned.getRevisionId());
+        assertThat(kept.getLineage()).isEqualTo(owned.getLineage());
+        assertThat(kept.getRowVersion()).isEqualTo(owned.getRowVersion());
+        assertThat(row("page", "P2").getHookRunsList()).isEmpty();
+        assertThat(edges(lineage(downstream(revision("page", "P1", "v1")))))
+                .containsExactly("shared@" + owned.getRevisionId() + " <- P1@v1");
+        assertThat(lineage(downstream(revision("page", "P2", "v1"))).getEdgesList()).isEmpty();
+    }
+
+    @Test
+    void aSourceTakesOverTheRowAnotherNoLongerDerives() {
+        registerSummaries();
+        summaries.sharedId = "shared";
+        extract(page("P1", "v1", 1));
+        Asset first = row("summary", "shared");
+        summaries.sharedId = "";
+        extract(page("P1", "v2", 2));
+        assertThat(row("summary", "shared").hasDeletedAt()).isTrue();
+
+        summaries.sharedId = "shared";
+        extract(page("P2", "v1", 1));
+
+        Asset second = row("summary", "shared");
+        assertThat(second.hasDeletedAt()).isFalse();
+        assertThat(second.getLineage().getDerivedFromList()).containsExactly(revision("page", "P2", "v1"));
+        assertThat(edges(lineage(downstream(revision("page", "P2", "v1")))))
+                .containsExactly("shared@" + second.getRevisionId() + " <- P2@v1");
+        assertThat(edges(lineage(upstream(revision("summary", "shared", first.getRevisionId())))))
+                .containsExactly("shared@" + first.getRevisionId() + " <- P1@v1");
     }
 
     @Test
