@@ -393,11 +393,9 @@ final class SinkDeliveries implements AutoCloseable {
             Duration backoff = last == null ? Retries.FIRST_BACKOFF : last.next();
             Duration wait = failure instanceof StatusRuntimeException status ? Retries.delay(status).orElse(backoff)
                     : backoff;
-            if (!(failure instanceof StatusRuntimeException status
-                    && Retries.retryable(status.getStatus()))) {
-                LOG.log(System.Logger.Level.WARNING, "delivering to binding {0} failed: {1}", bindingId,
-                        failure.toString());
-            }
+            LOG.log(System.Logger.Level.WARNING, "binding {0} is paused for {1} after {2}", bindingId, wait,
+                    failure instanceof StatusRuntimeException ? failure.getMessage()
+                            : failure.getClass().getSimpleName() + ": " + failure.getMessage());
             pause = new Pause(Instant.now().plus(wait), Retries.next(backoff));
         }
     }

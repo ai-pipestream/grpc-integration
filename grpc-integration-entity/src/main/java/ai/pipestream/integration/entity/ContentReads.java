@@ -47,8 +47,8 @@ final class ContentReads {
     /** The revision's bytes cannot be read: it is not stored and the connector cannot fetch it. */
     static final String CONTENT_UNAVAILABLE = "CONTENT_UNAVAILABLE";
 
-    /** Size of the chunks inline content is served in. */
-    private static final int INLINE_CHUNK_BYTES = 64 * 1024;
+    /** The most bytes a chunk of a read carries, whatever size the bytes were stored or fetched in. */
+    private static final int CHUNK_BYTES = 64 * 1024;
 
     private final Connectors connectors;
     private final EntityRecorder recorder;
@@ -200,7 +200,7 @@ final class ContentReads {
         int from = (int) offset;
         int end = from + (int) Math.min(bytes.size() - offset, length == 0 ? Long.MAX_VALUE : length);
         while (from < end) {
-            int to = Math.min(end, from + INLINE_CHUNK_BYTES);
+            int to = Math.min(end, from + CHUNK_BYTES);
             observer.onNext(ReadContentResponse.newBuilder().setChunk(bytes.substring(from, to)).build());
             from = to;
         }
@@ -323,7 +323,10 @@ final class ContentReads {
                 + size + " bytes)").asRuntimeException();
     }
 
-    /** Passes on the asked range of the connector's chunks and checks the whole against what the connector declared. */
+    /**
+     * Passes on the asked range of the connector's chunks, cut to {@link #CHUNK_BYTES}, and checks the whole
+     * against what the connector declared.
+     */
     private static final class Relay {
 
         private final StreamObserver<ReadContentResponse> observer;
@@ -363,7 +366,10 @@ final class ContentReads {
             int to = from + (int) Math.min(bytes.size() - skip, remaining);
             skip = 0;
             remaining -= to - from;
-            observer.onNext(ReadContentResponse.newBuilder().setChunk(bytes.substring(from, to)).build());
+            for (int at = from; at < to; at += CHUNK_BYTES) {
+                observer.onNext(ReadContentResponse.newBuilder()
+                        .setChunk(bytes.substring(at, Math.min(to, at + CHUNK_BYTES))).build());
+            }
         }
 
         /** Checks the count and the digests once the connector streamed the whole object. */

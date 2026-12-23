@@ -113,6 +113,8 @@ class ReadContentTest {
     static final class ContentConnector extends ConnectorServiceGrpc.ConnectorServiceImplBase {
 
         final List<FetchRequest> fetches = new CopyOnWriteArrayList<>();
+        /** The size of the chunks a Fetch sends. */
+        volatile int chunk = CHUNK;
         final Map<String, Upstream> upstream = new ConcurrentHashMap<>();
         volatile List<ExtractEvent> extractFrames = List.of();
 
@@ -158,13 +160,13 @@ class ReadContentTest {
             }
             observer.onNext(frame(FetchFrame.newBuilder().setEntity(held.entity())));
             int chunks = 0;
-            for (int from = 0; from < held.bytes().size(); from += CHUNK) {
+            for (int from = 0; from < held.bytes().size(); from += chunk) {
                 if (held.failAfterChunks() > 0 && chunks == held.failAfterChunks()) {
                     observer.onError(Status.UNAVAILABLE.withDescription("upstream went away").asRuntimeException());
                     return;
                 }
                 observer.onNext(frame(FetchFrame.newBuilder().setContentChunk(held.bytes()
-                        .substring(from, Math.min(held.bytes().size(), from + CHUNK)))));
+                        .substring(from, Math.min(held.bytes().size(), from + chunk)))));
                 chunks++;
             }
             if (held.completed()) {
@@ -345,6 +347,29 @@ class ReadContentTest {
             assertThat(fetch.getConnection().getConnectionId()).isEqualTo(CoreFixture.CONNECTION);
             assertThat(fetch.getConnection().getSecrets()).isEqualTo(Any.pack(SECRET));
         });
+    }
+
+    @Test
+    void aLargeChunkOfTheConnectorIsPassedOnInChunksOfAtMost64KiB() {
+        connector.chunk = 300_000;
+        ByteString bytes = bytes(700_000, 5);
+        Asset row = recorded(file("F1", 1, bytes), bytes);
+        ReadContentRequest.Builder request = revision(row.getRef(), row.getRevisionId());
+        List<Integer> sizes = new ArrayList<>();
+        ByteString read = ByteString.EMPTY;
+
+        Iterator<ReadContentResponse> frames = core.stub.readContent(request.clone().setOffset(10).build());
+        while (frames.hasNext()) {
+            ReadContentResponse frame = frames.next();
+            if (frame.hasChunk()) {
+                sizes.add(frame.getChunk().size());
+                read = read.concat(frame.getChunk());
+            }
+        }
+
+        assertThat(read).isEqualTo(bytes.substring(10));
+        assertThat(sizes).allMatch(size -> size > 0 && size <= 64 * 1024);
+        assertThat(sizes).hasSize(12);
     }
 
     @Test
