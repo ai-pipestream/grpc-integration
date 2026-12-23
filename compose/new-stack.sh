@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Makes the directory one stack of compose.yml runs from: tls/ and bundles/,
-# and stack.env with a random token for the core, the sinks and an operator
-# and the two keys that seal secrets. The certificates are made when the stack
+# Makes the directory one stack of compose.yml runs from: tls/, bundles/ and
+# stuck/, and stack.env with a random token for the core, the sinks and an
+# operator and the two keys that seal secrets. The certificates are made when the stack
 # starts. Refuses a directory that already has a stack.env.
 # Usage: compose/new-stack.sh DIRECTORY
 set -euo pipefail
@@ -9,7 +9,7 @@ set -euo pipefail
 mkdir -p "$1"
 directory=$(cd "$1" && pwd)
 [[ ! -e "$directory/stack.env" ]] || { echo "$directory/stack.env is there already" >&2; exit 1; }
-mkdir -p "$directory"/tls/{core,sinks,connector} "$directory/bundles"
+mkdir -p "$directory"/tls/{core,sinks,stuck-sink,connector} "$directory/bundles" "$directory/stuck"
 token() { od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; }
 key() { head -c 32 /dev/urandom | base64 | tr -d '\n'; }
 (

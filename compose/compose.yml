@@ -10,6 +10,14 @@
 # filesystem store has the root /bundles writes to DIRECTORY/bundles. A
 # connector repository sets what its connector needs beyond the transport in
 # an override file of its own.
+#
+# CORE_MAX_MESSAGE_BYTES and SINKS_MAX_MESSAGE_BYTES set GRPC_MAX_MESSAGE_BYTES
+# of the core and of the sinks; unset, neither has a limit of its own.
+#
+# With --profile stuck-sink a second sink, stuck-sink:9099 (SINK_ID=filesystem,
+# its store root /bundles is DIRECTORY/stuck), runs beside the others.
+# `docker compose pause stuck-sink` freezes it: it still accepts connections
+# and answers nothing, until `docker compose unpause stuck-sink`.
 services:
   certificates:
     image: ${CORE_IMAGE:?CORE_IMAGE is not set}
@@ -31,6 +39,7 @@ services:
       - ./certificates.sh:/certificates.sh:ro
       - ${STACK_DIR:?STACK_DIR is not set}/tls:/tls
       - ${STACK_DIR}/bundles:/bundles
+      - ${STACK_DIR}/stuck:/stuck
       - core-data:/data/core
       - sinks-data:/data/sinks
 
@@ -57,6 +66,7 @@ services:
       GRPC_TLS_TRUST_FILE: /tls/ca.pem
       GRPC_AUTH_TOKENS: ${SINKS_TOKEN:?SINKS_TOKEN is not set},${OPERATOR_TOKEN:?OPERATOR_TOKEN is not set}
       GRPC_CALL_TOKEN: ${CORE_TOKEN:?CORE_TOKEN is not set}
+      GRPC_MAX_MESSAGE_BYTES: ${CORE_MAX_MESSAGE_BYTES:-}
     volumes:
       - ${STACK_DIR}/tls/core:/tls:ro
       - core-data:/data
@@ -91,11 +101,41 @@ services:
       GRPC_TLS_TRUST_FILE: /tls/ca.pem
       GRPC_AUTH_TOKENS: ${CORE_TOKEN}
       GRPC_CALL_TOKEN: ${SINKS_TOKEN}
+      GRPC_MAX_MESSAGE_BYTES: ${SINKS_MAX_MESSAGE_BYTES:-}
     volumes:
       - ${STACK_DIR}/tls/sinks:/tls:ro
       - ${OKF_RULES_DIR:?OKF_RULES_DIR is not set}:/plugins:ro
       - ${STACK_DIR}/bundles:/bundles
       - sinks-data:/data
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9099"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  stuck-sink:
+    profiles:
+      - stuck-sink
+    image: ${SINKS_IMAGE}
+    depends_on:
+      certificates:
+        condition: service_completed_successfully
+    read_only: true
+    tmpfs:
+      - /tmp:exec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges
+    environment:
+      SINK_ID: filesystem
+      GRPC_TLS_CERT_FILE: /tls/cert.pem
+      GRPC_TLS_KEY_FILE: /tls/key.pem
+      GRPC_TLS_TRUST_FILE: /tls/ca.pem
+      GRPC_AUTH_TOKENS: ${CORE_TOKEN}
+    volumes:
+      - ${STACK_DIR}/tls/stuck-sink:/tls:ro
+      - ${STACK_DIR}/stuck:/bundles
     healthcheck:
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9099"]
       interval: 2s

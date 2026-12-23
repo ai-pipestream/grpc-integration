@@ -554,6 +554,14 @@ from a second `-f` file of its own repository. The core and the sink keep
 their databases in volumes of the stack, which `docker compose down -v`
 removes. The keys and the bundles belong to user 65532.
 
+`CORE_MAX_MESSAGE_BYTES` and `SINKS_MAX_MESSAGE_BYTES` set
+`GRPC_MAX_MESSAGE_BYTES` of the core and of the sinks. With
+`--profile stuck-sink` a second sink runs as `stuck-sink:9099`
+(`SINK_ID=filesystem`; the root `/bundles` of its store is
+`/tmp/stack/stuck`). `docker compose pause stuck-sink` freezes it, so that it
+accepts connections and answers nothing, and `unpause` lets it go on: a
+binding on it shows what the core does with a sink that hangs.
+
 The MCP image puts `/opt/mcp/lib/*` and `/opt/mcp/ext/*` on the
 classpath. Add connector tool jars to `/opt/mcp/ext` in a derived image
 or a mount.
