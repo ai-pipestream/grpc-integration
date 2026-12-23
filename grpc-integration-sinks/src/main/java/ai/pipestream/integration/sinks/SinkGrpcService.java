@@ -99,6 +99,6 @@ final class SinkGrpcService extends SinkServiceGrpc.SinkServiceImplBase {
         if (cause instanceof SinkFailure sinkFailure) {
             return sinkFailure.status();
         }
-        return Status.INTERNAL.withDescription(cause.toString());
+        return Status.INTERNAL.withDescription(SinkFailure.describe(cause));
     }
 }

@@ -24,6 +24,7 @@ import com.google.protobuf.Descriptors.Descriptor;
 import io.grpc.BindableService;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
+import io.grpc.Status;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.StreamObserver;
@@ -64,10 +65,16 @@ abstract class CatalogTestBase {
 
         volatile ConnectorDescriptor descriptor;
         volatile int calls;
+        /** When set, Describe fails with it. */
+        volatile Status failure;
 
         @Override
         public void describe(DescribeRequest request, StreamObserver<DescribeResponse> observer) {
             calls++;
+            if (failure != null) {
+                observer.onError(failure.asRuntimeException());
+                return;
+            }
             observer.onNext(DescribeResponse.newBuilder().setConnector(descriptor).build());
             observer.onCompleted();
         }
@@ -77,9 +84,15 @@ abstract class CatalogTestBase {
     static final class FakeSink extends SinkServiceGrpc.SinkServiceImplBase {
 
         volatile SinkDescriptor descriptor;
+        /** When set, DescribeSink fails with it. */
+        volatile Status failure;
 
         @Override
         public void describeSink(DescribeSinkRequest request, StreamObserver<DescribeSinkResponse> observer) {
+            if (failure != null) {
+                observer.onError(failure.asRuntimeException());
+                return;
+            }
             observer.onNext(DescribeSinkResponse.newBuilder().setSink(descriptor).build());
             observer.onCompleted();
         }
@@ -136,7 +149,9 @@ abstract class CatalogTestBase {
                         real.refreshAccess(connectionId);
                     }
                 })
-                .endpoints(target -> InProcessChannelBuilder.forName(prefix + target).directExecutor().build())
+                // A status has its cause on a channel to a port as well, when the channel itself fails.
+                .endpoints(target -> InProcessChannelBuilder.forName(prefix + target).directExecutor()
+                        .propagateCauseWithStatus(true).build())
                 .transformCompiler(compiler)
                 .clock(clock)
                 .build();

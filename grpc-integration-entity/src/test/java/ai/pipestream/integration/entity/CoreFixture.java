@@ -108,7 +108,8 @@ final class CoreFixture implements AutoCloseable {
         connector = connectorBuilder.executor(executor).addService(connectorService).build().start();
         String endpoint = transport == null ? connectorName : "localhost:" + connector.getPort();
         Function<String, ManagedChannel> endpoints = transport == null
-                ? target -> InProcessChannelBuilder.forName(target).build()
+                // A status has its cause on a channel to a port as well, when the channel itself fails.
+                ? target -> InProcessChannelBuilder.forName(target).propagateCauseWithStatus(true).build()
                 : target -> transport.channel(target).build();
         byte[] key = new byte[32];
         new SecureRandom().nextBytes(key);

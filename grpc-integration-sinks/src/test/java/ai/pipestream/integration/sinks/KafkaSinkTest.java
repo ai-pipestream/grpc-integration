@@ -101,7 +101,7 @@ class KafkaSinkTest {
         KafkaSinkSettings own = settings.toBuilder().putProperties("acks", "1").build();
 
         assertThat(status(kafka.deliver(request("d1", own,
-                change(ChangeOperation.CHANGE_OPERATION_UPSERT, ref("page", "P1"), 1)))))
+                change(ChangeOperation.CHANGE_OPERATION_UPSERT, ref("page", "P1"), 1)))).getCode())
                 .isEqualTo(Status.Code.INVALID_ARGUMENT);
         assertThat(producers).isEmpty();
     }
@@ -113,13 +113,15 @@ class KafkaSinkTest {
                 change(ChangeOperation.CHANGE_OPERATION_UPSERT, ref("page", "P1"), 1)));
         awaitSent(1);
         producers.getFirst().errorNext(new TimeoutException("no broker"));
-        assertThat(status(timedOut)).isEqualTo(Status.Code.UNAVAILABLE);
+        assertThat(status(timedOut).getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+        assertThat(status(timedOut).getDescription()).isEqualTo("TimeoutException: no broker");
 
         CompletableFuture<DeliveryAck> tooLarge = kafka.deliver(request("d2", settings,
                 change(ChangeOperation.CHANGE_OPERATION_UPSERT, ref("page", "P1"), 2)));
         awaitSent(2);
         producers.getFirst().errorNext(new RecordTooLargeException("too large"));
-        assertThat(status(tooLarge)).isEqualTo(Status.Code.FAILED_PRECONDITION);
+        assertThat(status(tooLarge).getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+        assertThat(status(tooLarge).getDescription()).isEqualTo("RecordTooLargeException: too large");
     }
 
     private void awaitSent(int count) throws InterruptedException {
@@ -130,14 +132,14 @@ class KafkaSinkTest {
         assertThat(producers.getFirst().history()).hasSize(count);
     }
 
-    private static Status.Code status(CompletableFuture<DeliveryAck> ack) {
+    private static Status status(CompletableFuture<DeliveryAck> ack) {
         assertThatThrownBy(() -> ack.get(10, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
                 .cause().isInstanceOf(SinkFailure.class);
         try {
             ack.get(10, TimeUnit.SECONDS);
             throw new AssertionError("the delivery succeeded");
         } catch (ExecutionException e) {
-            return ((SinkFailure) e.getCause()).status().getCode();
+            return ((SinkFailure) e.getCause()).status();
         } catch (InterruptedException | java.util.concurrent.TimeoutException e) {
             throw new AssertionError(e);
         }

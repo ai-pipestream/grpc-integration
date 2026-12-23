@@ -108,7 +108,7 @@ class GrpcTransportTest {
         assertThat(GrpcTransport.MAX_MESSAGE_BYTES.name()).isEqualTo("pipestream-max-message-bytes");
     }
 
-    /** Pins the text grpc-java gives the failure, the only mark it has. */
+    /** Pins the text the grpc-java in use gives the failure, the only mark it has. */
     @Test
     void aMessageOverTheReceiversLimitFailsWithTheStatusMessageTooLargeRecognises() throws Exception {
         GrpcTransport small = limit("1000");
@@ -122,12 +122,56 @@ class GrpcTransportTest {
         assertThat(GrpcTransport.messageTooLarge(overServer)).isTrue();
     }
 
+    /** The texts as each library's source writes them. */
+    @ParameterizedTest
+    @ValueSource(strings = {
+            // grpc-java 1.86.0
+            "gRPC message exceeds maximum size 4194304: 5000000",
+            "Decompressed gRPC message exceeds maximum size 4194304",
+            "message too large 5000000 > 4194304",
+            // gRPC C core 1.86.1
+            "SERVER: Received message larger than max (5000000 vs. 4194304)",
+            "CLIENT: Received message larger than max (5000000 vs. 4194304)",
+            "CLIENT: Sent message larger than max (5000000 vs. 4194304)",
+            "Decompressed message larger than max",
+            // grpc-go 1.86.0
+            "grpc: received message larger than max (5000000 vs. 4194304)",
+            "grpc: received message larger than max length allowed on current machine (4294967295 vs. 2147483647)",
+            "grpc: message after decompression larger than max (5000000 vs. 4194304)",
+            "grpc: received message after decompression larger than max 4194304",
+            "trying to send message larger than max (5000000 vs. 4194304)",
+            // grpc-js 1.14.7
+            "Received message larger than max (5000000 vs 4194304)",
+            "Received message that decompresses to a size larger than 4194304",
+            "Sent message larger than max (5000000 vs. 4194304)",
+            "Attempted to send message with a size larger than 4194304",
+            // grpc-dotnet 2.85.0
+            "Received message exceeds the maximum configured message size.",
+            "Sending message exceeds the maximum configured message size.",
+            // grpc-swift-nio-transport 2.13.3
+            "Message has exceeded the configured maximum payload size (max: 4194304, actual: 5000000)",
+            "Message is too large to decompress.",
+            // connect-go 2.2.0
+            "message size 5000000 is larger than configured max 4194304",
+            "message is larger than configured max 4194304",
+            "message size 5000000 exceeds sendMaxBytes 4194304",
+            "compressed message size 5000000 exceeds sendMaxBytes 4194304"})
+    void theTextsOfEveryLibraryAreRecognisedUnderResourceExhaustedAlone(String text) {
+        assertThat(GrpcTransport.messageTooLarge(Status.RESOURCE_EXHAUSTED.withDescription(text))).isTrue();
+        assertThat(GrpcTransport.messageTooLarge(Status.INTERNAL.withDescription(text))).isFalse();
+        assertThat(GrpcTransport.messageTooLarge(Status.UNAVAILABLE.withDescription(text))).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "rate limited", "Bandwidth exhausted or memory limit exceeded",
+            "too many requests: 120 is over the limit of 100 per second", "the watcher fell 1000 mutations behind"})
+    void whatElseIsExhaustedIsNotAMessageThatIsTooLarge(String text) {
+        assertThat(GrpcTransport.messageTooLarge(Status.RESOURCE_EXHAUSTED.withDescription(text))).isFalse();
+    }
+
     @Test
-    void otherStatusesAreNotMessagesThatAreTooLarge() {
+    void aStatusWithNoTextIsNotAMessageThatIsTooLarge() {
         assertThat(GrpcTransport.messageTooLarge(Status.RESOURCE_EXHAUSTED)).isFalse();
-        assertThat(GrpcTransport.messageTooLarge(Status.RESOURCE_EXHAUSTED.withDescription("rate limited"))).isFalse();
-        assertThat(GrpcTransport.messageTooLarge(Status.INTERNAL
-                .withDescription("gRPC message exceeds maximum size 1: 2"))).isFalse();
     }
 
     private static Status failure(ConnectorServiceGrpc.ConnectorServiceBlockingStub connector, int requestSize) {

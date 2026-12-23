@@ -68,7 +68,9 @@ import java.util.stream.Collectors;
  * delivery larger than the sink accepts, fails the delivery for good.
  * When the payload store holds no envelope of a row's revision, the entity
  * is fetched again through its connector and recorded (a NOT_FOUND as a
- * delete), and that is delivered; a derived row without its envelope fails. The bindings are read again and their
+ * delete), and that is delivered; a Fetch that does not end within the
+ * binding's delivery_timeout pauses the binding too, and a derived row
+ * without its envelope fails. The bindings are read again and their
  * workers woken on every ledger mutation, and at least once per poll
  * interval.
  */
@@ -77,7 +79,7 @@ final class SinkDeliveries implements AutoCloseable {
     /** Longest time between two rounds over the bindings. */
     static final Duration DEFAULT_POLL = Duration.ofSeconds(30);
 
-    /** Deadline of a delivery's answer for a binding that names no delivery_timeout. */
+    /** Deadline of a delivery's answer, and of a Fetch for one, for a binding that names no delivery_timeout. */
     static final Duration DEFAULT_DELIVERY_TIMEOUT = Duration.ofMinutes(10);
 
     private static final System.Logger LOG = System.getLogger(SinkDeliveries.class.getName());
@@ -90,13 +92,13 @@ final class SinkDeliveries implements AutoCloseable {
     private record Assignment(SinkBinding binding, SinkRegistration sink, List<String> connections) {
     }
 
-    /** A sink that did not answer a delivery within its deadline. */
+    /** A sink or connector that did not answer within a binding's delivery timeout. */
     private static final class Overdue extends RuntimeException {
 
         private static final long serialVersionUID = 1L;
 
-        Overdue(String message) {
-            super(message);
+        Overdue(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 
@@ -445,7 +447,7 @@ final class SinkDeliveries implements AutoCloseable {
                 .setPageToken(token).build();
     }
 
-    /** The deadline of a delivery's answer: the binding's delivery_timeout, or the default. */
+    /** The deadline of a delivery's answer and of a Fetch for one: the binding's delivery_timeout, or the default. */
     private static Duration timeout(SinkBinding binding) {
         return binding.hasDeliveryTimeout() ? Duration.ofSeconds(binding.getDeliveryTimeout().getSeconds(),
                 binding.getDeliveryTimeout().getNanos()) : DEFAULT_DELIVERY_TIMEOUT;
@@ -549,6 +551,7 @@ final class SinkDeliveries implements AutoCloseable {
      * read, under a run id of its own; a NOT_FOUND is recorded as a delete.
      *
      * @return the row after recording, or empty when the row failed for the binding
+     * @throws Overdue when the Fetch does not end within the binding's timeout
      */
     private Optional<Asset> refetch(Asset row, SinkBinding binding) {
         Connectors.Resolved connection = connectors.saved(row.getRef().getConnectionId());
@@ -558,7 +561,7 @@ final class SinkDeliveries implements AutoCloseable {
         Change.Builder change = Change.newBuilder().setChangeId(source.runId())
                 .setOccurredAt(Timestamp.newBuilder().setSeconds(now.getEpochSecond()).setNanos(now.getNano()));
         try {
-            Entity entity = fetched(connection, row);
+            Entity entity = fetched(connection, row, binding);
             List<EntityRecorder.Recorded> recorded = recorder.record(source,
                     change.setOperation(ChangeOperation.CHANGE_OPERATION_UPSERT).setEntity(entity).build());
             runPostHooks(source, row, recorded);
@@ -567,7 +570,7 @@ final class SinkDeliveries implements AutoCloseable {
             return Optional.empty();
         } catch (StatusRuntimeException e) {
             if (e.getStatus().getCode() != Status.Code.NOT_FOUND) {
-                if (waits(e)) {
+                if (closed || waits(e)) {
                     throw e;
                 }
                 fail(row, binding, (GrpcTransport.messageTooLarge(e.getStatus())
@@ -582,17 +585,31 @@ final class SinkDeliveries implements AutoCloseable {
         return Optional.of(ledger.getAsset(GetAssetRequest.newBuilder().setRef(row.getRef()).build()).getAsset());
     }
 
-    /** Reads the entity through the connector's Fetch, with security when the row holds it. */
-    private static Entity fetched(Connectors.Resolved connection, Asset row) {
-        Iterator<FetchResponse> frames = connection.connector().fetch(FetchRequest.newBuilder()
-                .setConnection(connection.context()).setRef(row.getRef()).setIncludeSecurity(row.hasAccess())
-                .build());
+    /**
+     * Reads the entity through the connector's Fetch, with security when the row holds it.
+     *
+     * @throws Overdue when the Fetch does not end within the binding's timeout
+     */
+    private static Entity fetched(Connectors.Resolved connection, Asset row, SinkBinding binding) {
+        Duration timeout = timeout(binding);
         Entity entity = null;
-        while (frames.hasNext()) {
-            FetchFrame frame = frames.next().getFrame();
-            if (frame.hasEntity()) {
-                entity = frame.getEntity();
+        try {
+            Iterator<FetchResponse> frames = connection.connector()
+                    .withDeadlineAfter(timeout.toNanos(), TimeUnit.NANOSECONDS)
+                    .fetch(FetchRequest.newBuilder().setConnection(connection.context()).setRef(row.getRef())
+                            .setIncludeSecurity(row.hasAccess()).build());
+            while (frames.hasNext()) {
+                FetchFrame frame = frames.next().getFrame();
+                if (frame.hasEntity()) {
+                    entity = frame.getEntity();
+                }
             }
+        } catch (StatusRuntimeException e) {
+            if (e.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED) {
+                throw new Overdue("connector " + connection.connectorId() + " did not answer the Fetch of "
+                        + row.getAssetId() + " for binding " + binding.getBindingId() + " within " + timeout, e);
+            }
+            throw e;
         }
         if (entity == null) {
             throw Status.INTERNAL.withDescription("connector " + connection.connectorId()
@@ -687,7 +704,7 @@ final class SinkDeliveries implements AutoCloseable {
                         broken = true;
                         call.cancel(null);
                         throw new Overdue("the sink did not answer delivery " + request.getDeliveryId()
-                                + " of binding " + request.getBindingId() + " within " + timeout);
+                                + " of binding " + request.getBindingId() + " within " + timeout, null);
                     }
                     answer = answers.poll(Math.min(left, TimeUnit.SECONDS.toNanos(1)), TimeUnit.NANOSECONDS);
                     if (closed) {

@@ -37,6 +37,7 @@ import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterEach;
@@ -177,6 +178,73 @@ class SinkDeliveryWorkersTest {
         await("every row delivered once the sink answers", () -> delivered(SILENT) == count);
         await("the pause lifted", () -> deliveries.backoff(SILENT).isEmpty());
         assertThat(undelivered(silent)).isEmpty();
+    }
+
+    @Test
+    void aConnectorThatNeverAnswersTheFetchOfAMissingEnvelopePausesTheBindingAndTheRowStaysDue() throws Exception {
+        SinkBinding binding = bind("b1", "fake-sink",
+                more -> more.setDeliveryTimeout(Duration.newBuilder().setNanos(300_000_000)));
+        recorder.record(source, upsert("c1", page("P1", "r1", 5)));
+        core.payloads.remove(rows().getFirst().getAssetId());
+        connector.fetched = page("P1", "r1", 5);
+        connector.fetchSilent = true;
+
+        core.service.startDeliveries();
+
+        await("the binding paused", () -> deliveries.backoff("b1").isPresent());
+        await("the entity fetched once more after the pause", () -> connector.fetchDeadlines.size() >= 2);
+        await("a longer pause after the second unanswered Fetch",
+                () -> deliveries.backoff("b1").equals(Optional.of(java.time.Duration.ofSeconds(4))));
+        assertThat(rows().getFirst().getDeliveriesList()).isEmpty();
+        assertThat(undelivered(binding)).hasSize(1);
+        assertThat(sink.received).isEmpty();
+
+        connector.fetchSilent = false;
+
+        await("the row delivered once the connector answers", () -> delivered("b1") == 1);
+        await("the pause lifted", () -> deliveries.backoff("b1").isEmpty());
+        assertThat(nativeIds(sink.received)).containsExactly("P1");
+    }
+
+    @Test
+    void anEntityIsFetchedAgainWithinTheBindingsDeliveryTimeoutOrTheDefault() {
+        bind("b1", "fake-sink", more -> more.setDeliveryTimeout(Duration.newBuilder().setSeconds(90)));
+        bind("b2", "other-sink");
+        recorder.record(source, upsert("c1", page("P1", "r1", 5)));
+        String assetId = rows().getFirst().getAssetId();
+        connector.fetched = page("P1", "r1", 5);
+
+        core.payloads.remove(assetId);
+        deliveries.deliverDue();
+
+        assertThat(delivered("b1")).isEqualTo(1);
+        assertThat(delivered("b2")).isEqualTo(1);
+        recorder.record(source, upsert("c2", page("P1", "r2", 6)));
+        bind("b1", "fake-sink", more -> more.addKinds("group"));
+        connector.fetched = page("P1", "r2", 6);
+        core.payloads.remove(assetId);
+        deliveries.deliverDue();
+
+        assertThat(delivered("b2")).isEqualTo(1);
+        assertThat(connector.fetchDeadlines).hasSize(2);
+        assertThat(connector.fetchDeadlines.get(0).orElseThrow().timeRemaining(TimeUnit.SECONDS)).isBetween(30L, 90L);
+        assertThat(connector.fetchDeadlines.get(1).orElseThrow().timeRemaining(TimeUnit.SECONDS))
+                .isBetween(540L, 600L);
+    }
+
+    @Test
+    void closingWhileAnEntityIsFetchedAgainLeavesItsRowDue() throws Exception {
+        SinkBinding binding = bind("b1", "fake-sink", more -> { });
+        recorder.record(source, upsert("c1", page("P1", "r1", 5)));
+        core.payloads.remove(rows().getFirst().getAssetId());
+        connector.fetchSilent = true;
+        core.service.startDeliveries();
+        await("the Fetch in flight", () -> connector.fetchDeadlines.size() == 1);
+
+        deliveries.close();
+
+        assertThat(core.ledgerWrites).doesNotContain("RecordDelivery");
+        assertThat(undelivered(binding)).hasSize(1);
     }
 
     @Test

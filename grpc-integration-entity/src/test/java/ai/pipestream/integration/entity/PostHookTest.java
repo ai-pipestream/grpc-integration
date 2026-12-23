@@ -18,6 +18,7 @@ import ai.pipestream.integration.v1.EntityRevision;
 import ai.pipestream.integration.v1.ExtractEvent;
 import ai.pipestream.integration.v1.GetAssetRequest;
 import ai.pipestream.integration.v1.GetCheckpointRequest;
+import ai.pipestream.integration.v1.GetRunRequest;
 import ai.pipestream.integration.v1.HookCompleted;
 import ai.pipestream.integration.v1.HookFailurePolicy;
 import ai.pipestream.integration.v1.HookOutcome;
@@ -233,13 +234,18 @@ class PostHookTest {
     @Test
     void aFailedHookThatFailsTheActionFailsTheRunAndStoresNoCheckpoint() {
         register(HookFailurePolicy.HOOK_FAILURE_POLICY_FAIL_ACTION);
-        summaries.failure = Status.INTERNAL.withDescription("parser crashed");
+        summaries.failure = Status.INTERNAL.withDescription("parser crashed")
+                .withCause(new IllegalStateException("at the parser"));
 
         List<WatchRunResponse> log = extract(change(page("P1", "v1", 5)), passCompleted());
 
         assertThat(log.getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_FAILED);
+        assertThat(core.stub.getRun(GetRunRequest.newBuilder().setRunId(log.getLast().getCompleted().getRunId())
+                .build()).getRun().getError().getMessage())
+                .isEqualTo("hook summarize failed on page P1: INTERNAL: parser crashed");
         assertThat(log.stream().filter(WatchRunResponse::hasHook).map(WatchRunResponse::getHook)
-                .map(HookOutcome::getResult)).containsExactly(HookResult.HOOK_RESULT_FAILED);
+                .map(outcome -> tuple(outcome.getResult(), outcome.getErrorMessage())))
+                .containsExactly(tuple(HookResult.HOOK_RESULT_FAILED, "INTERNAL: parser crashed"));
         assertThat(core.ledger.getCheckpoint(GetCheckpointRequest.newBuilder()
                 .setConnectionId(CoreFixture.CONNECTION).build()).getCheckpoint().getCursorsList()).isEmpty();
         assertThat(row("page", "P1").getHookRunsList()).isEmpty();

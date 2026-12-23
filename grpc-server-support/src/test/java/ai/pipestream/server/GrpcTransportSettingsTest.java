@@ -165,6 +165,20 @@ class GrpcTransportSettingsTest {
                 "plaintext"))).isEqualTo("GRPC_TLS_CLIENT_AUTH=require needs GRPC_SECURITY=tls");
     }
 
+    @Test
+    void aCallTokenUnderTlsNeedsATrustFile() {
+        String message = "GRPC_CALL_TOKEN needs GRPC_TLS_TRUST_FILE, the authorities that sign the servers the"
+                + " token is sent to";
+        assertThat(refusal(Map.of(GrpcTransport.ENV_CALL_TOKEN, TOKEN))).isEqualTo(message);
+        assertThat(refusal(tls(GrpcTransport.ENV_CALL_TOKEN, TOKEN, GrpcTransport.ENV_SECURITY, "tls",
+                GrpcTransport.ENV_TLS_TRUST_FILE, " "))).isEqualTo(message);
+
+        assertThat(GrpcTransport.from(Map.of(GrpcTransport.ENV_CALL_TOKEN, TOKEN, GrpcTransport.ENV_TLS_TRUST_FILE,
+                authority.certificate().toString())).toString()).contains("callToken=true");
+        assertThat(GrpcTransport.from(Map.of(GrpcTransport.ENV_CALL_TOKEN, TOKEN, GrpcTransport.ENV_SECURITY,
+                "plaintext")).toString()).contains("callToken=true");
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {TOKEN + ",", "," + TOKEN, TOKEN + ", ,other"})
     void anEmptyTokenIsRefused(String value) {

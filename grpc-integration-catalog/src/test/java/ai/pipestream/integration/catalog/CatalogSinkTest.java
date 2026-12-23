@@ -21,8 +21,10 @@ import ai.pipestream.integration.v1.TakePositionRequest;
 import ai.pipestream.integration.v1.UnregisterSinkRequest;
 import com.google.protobuf.Any;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -30,6 +32,7 @@ import java.util.Map;
 import static ai.pipestream.integration.catalog.CatalogFixtures.SINK_SECRETS;
 import static ai.pipestream.integration.catalog.CatalogFixtures.code;
 import static ai.pipestream.integration.catalog.CatalogFixtures.confluence;
+import static ai.pipestream.integration.catalog.CatalogFixtures.failure;
 import static ai.pipestream.integration.catalog.CatalogFixtures.read;
 import static ai.pipestream.integration.catalog.CatalogFixtures.s3;
 import static ai.pipestream.integration.catalog.CatalogFixtures.settings;
@@ -120,6 +123,25 @@ class CatalogSinkTest extends CatalogTestBase {
         assertThat(code(() -> registerSink("s3", s3().setSecretsType("fixtures.s3.Missing"))))
                 .isEqualTo(Status.Code.FAILED_PRECONDITION);
         assertThat(catalog.listSinks().getSinksList()).isEmpty();
+    }
+
+    @Test
+    void theRefusalOfASinkThatCannotBeDescribedHoldsTheCodeAndDescriptionOfItsStatusAlone() throws Exception {
+        FakeSink sink = sink("s3:9200", s3());
+        sink.failure = Status.UNAVAILABLE.withDescription("io exception")
+                .withCause(new IOException("handshake timed out after 10000ms"));
+
+        StatusRuntimeException refused = failure(() -> catalog.registerSink(RegisterSinkRequest.newBuilder()
+                .setEndpoint("s3:9200").build()));
+
+        assertThat(refused.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+        assertThat(refused.getStatus().getDescription())
+                .isEqualTo("SinkService at s3:9200 did not describe itself: UNAVAILABLE: io exception");
+
+        sink.failure = Status.DEADLINE_EXCEEDED;
+        assertThat(failure(() -> catalog.registerSink(RegisterSinkRequest.newBuilder().setEndpoint("s3:9200")
+                .build())).getStatus().getDescription())
+                .isEqualTo("SinkService at s3:9200 did not describe itself: DEADLINE_EXCEEDED");
     }
 
     @Test

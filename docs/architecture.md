@@ -99,7 +99,8 @@ rows a sink binding has still to receive are read by row version
 (`ListUndelivered`), a bounded number per call, from the position up to
 which the ledger last found none due for the binding. The core delivers
 each binding on a worker of its own and cancels a delivery its sink does
-not answer within the binding's `delivery_timeout`. The
+not answer within the binding's `delivery_timeout`; the `Fetch` of an entity
+whose envelope is lost has the same deadline. The
 catalog holds connectors, hooks, sinks, sink bindings and connections.
 Secrets of connections and bindings are sealed and write-only: the
 catalog never returns them.

@@ -54,6 +54,7 @@ import ai.pipestream.integration.v1.TakePositionRequest;
 import ai.pipestream.integration.v1.WatchRunRequest;
 import ai.pipestream.server.EntitySizeGuard;
 import ai.pipestream.server.GrpcTransport;
+import ai.pipestream.server.TestAuthority;
 import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.BytesValue;
@@ -432,9 +433,10 @@ class IntegrationHostTest {
     }
 
     @Test
-    void settingsComeFromTheEnvironment() {
+    void settingsComeFromTheEnvironment() throws Exception {
         HostSettings settings = HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
                 GrpcTransport.ENV_AUTH_TOKENS, "accepted-token", GrpcTransport.ENV_CALL_TOKEN, "sent-token",
+                GrpcTransport.ENV_TLS_TRUST_FILE, TestAuthority.in(dir).certificate().toString(),
                 HostSettings.ENV_LEDGER_JDBC_URL, " jdbc:sqlite:/data/ledger.db ",
                 HostSettings.ENV_RUN_JDBC_URL, "jdbc:sqlite:/data/runs.db",
                 HostSettings.ENV_PAYLOAD_JDBC_URL, "jdbc:sqlite:/data/payloads.db"));

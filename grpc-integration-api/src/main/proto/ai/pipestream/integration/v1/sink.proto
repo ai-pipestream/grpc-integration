@@ -77,7 +77,8 @@ option java_package = "ai.pipestream.integration.v1";
 // - Each binding is delivered on its own, so a sink that is slow or down
 //   delays only its bindings. A delivery the sink does not answer within
 //   SinkBinding.delivery_timeout is cancelled and sent again after a
-//   backoff; the row stays due.
+//   backoff; the row stays due. So it is when the core holds no envelope
+//   of the row and the connector does not answer its Fetch in that time.
 // - Content bytes are never inlined on delivery; a sink that needs them calls
 //   EntityService.ReadContent with the claim check.
 //
@@ -248,7 +249,8 @@ message SinkBinding {
   // .TakePosition, after the access refresh of a resolve_access binding),
   // or 0 with backfill.
   int64 start_position = 10;
-  // Deadline for the sink's answer to one delivery; unset = the core
+  // Deadline for the sink's answer to one delivery, and for the connector's
+  // answer when the core fetches the entity again for it; unset = the core
   // default.
   google.protobuf.Duration delivery_timeout = 11;
 }

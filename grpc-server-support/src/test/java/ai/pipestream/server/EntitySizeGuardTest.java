@@ -124,6 +124,29 @@ class EntitySizeGuardTest {
                 .setEntity(entity(kind, nativeId, titleSize))).build();
     }
 
+    /** A change of an entity in a space. */
+    private static ExtractEvent changeIn(String space, String kind, String nativeId, int titleSize,
+            ChangeSource source) {
+        return ExtractEvent.newBuilder().setChange(Change.newBuilder().setSource(source)
+                .setEntity(entity(kind, nativeId, titleSize).toBuilder().setScope(ref("space", space)))).build();
+    }
+
+    private static ExtractEvent pageIn(String space, String nativeId, int titleSize) {
+        return changeIn(space, "page", nativeId, titleSize, ChangeSource.CHANGE_SOURCE_CRAWL);
+    }
+
+    /** The marker of a space. */
+    private static ExtractEvent scopeCompleted(String space, Map<String, Long> counts) {
+        return ExtractEvent.newBuilder().setScopeCompleted(ScopeCompleted.newBuilder().setScope(ref("space", space))
+                .addEnumeratedKinds("page").setCursor("after " + space).putAllEntityCounts(counts)).build();
+    }
+
+    /** The marker of what belongs to no space. */
+    private static ExtractEvent connectionCompleted(Map<String, Long> counts) {
+        return ExtractEvent.newBuilder().setScopeCompleted(ScopeCompleted.newBuilder().addEnumeratedKinds("space")
+                .putAllEntityCounts(counts)).build();
+    }
+
     private static ExtractEvent passCompleted(int errors, Map<String, Long> counts) {
         return ExtractEvent.newBuilder().setPassCompleted(PassCompleted.newBuilder().setErrors(errors)
                 .putAllEntityCounts(counts).setFull(true)).build();
@@ -197,6 +220,62 @@ class EntitySizeGuardTest {
         assertThat(received.get(3).getEntityError().getRef()).isEqualTo(ref("page", "P3"));
         assertThat(received.subList(4, 6)).isEqualTo(events.subList(4, 6));
         assertThat(received.get(6)).isEqualTo(passCompleted(3, Map.of("space", 1L, "page", 1L)));
+    }
+
+    @Test
+    void theMarkerOfEachScopeAndOfThePassCountWhatWasSentOfTheirs() {
+        events = List.of(change("space", "S1", 10), change("space", "S2", 20_000),
+                connectionCompleted(Map.of("space", 2L)),
+                // The pages of the two spaces are interleaved, as of a connector that sweeps them side by side.
+                pageIn("S1", "P1", 10), pageIn("S2", "P2", 20_000), pageIn("S1", "P3", 20_000),
+                pageIn("S2", "P4", 20_000), pageIn("S2", "P5", 10),
+                changeIn("S2", "attachment", "A1", 10, ChangeSource.CHANGE_SOURCE_CRAWL),
+                scopeCompleted("S1", Map.of("page", 2L)),
+                scopeCompleted("S2", Map.of("page", 3L, "attachment", 1L)),
+                pageIn("S3", "P6", 10), scopeCompleted("S3", Map.of("page", 1L)),
+                passCompleted(0, Map.of("space", 2L, "page", 6L, "attachment", 1L)));
+
+        List<ExtractEvent> received = extract(channel);
+
+        assertThat(received).hasSameSizeAs(events);
+        assertThat(received.stream().filter(ExtractEvent::hasEntityError)
+                .map(event -> event.getEntityError().getRef().getNativeId())).containsExactly("S2", "P2", "P3", "P4");
+        assertThat(received.get(2)).isEqualTo(connectionCompleted(Map.of("space", 1L)));
+        assertThat(received.get(9)).isEqualTo(scopeCompleted("S1", Map.of("page", 1L)));
+        assertThat(received.get(10)).isEqualTo(scopeCompleted("S2", Map.of("page", 1L, "attachment", 1L)));
+        assertThat(received.get(12)).isEqualTo(events.get(12));
+        assertThat(received.get(13)).isEqualTo(passCompleted(4, Map.of("space", 1L, "page", 3L, "attachment", 1L)));
+    }
+
+    @Test
+    void aMarkerThatNamesNoCountOfTheKindGetsNone() {
+        events = List.of(pageIn("S1", "P1", 20_000), scopeCompleted("S1", Map.of("attachment", 4L)),
+                passCompleted(0, Map.of("attachment", 4L)));
+
+        List<ExtractEvent> received = extract(channel);
+
+        assertThat(received.get(1)).isEqualTo(events.get(1));
+        assertThat(received.get(2)).isEqualTo(passCompleted(1, Map.of("attachment", 4L)));
+    }
+
+    @Test
+    void aWatchCorrectsTheMarkersOfAScopeForTheirOwnPassAndNotForEvents() throws Exception {
+        events = List.of(pageIn("S1", "P1", 20_000), pageIn("S1", "P2", 10),
+                scopeCompleted("S1", Map.of("page", 2L)), passCompleted(0, Map.of("page", 2L)),
+                changeIn("S1", "page", "P3", 20_000, ChangeSource.CHANGE_SOURCE_EVENT),
+                scopeCompleted("S1", Map.of("page", 5L)), passCompleted(0, Map.of("page", 5L)),
+                // A sweep that was cut short sends no marker.
+                pageIn("S1", "P4", 20_000), passCompleted(0, Map.of("page", 1L)),
+                scopeCompleted("S1", Map.of("page", 7L)), passCompleted(0, Map.of("page", 7L)));
+
+        List<ExtractEvent> received = watch(channel).stream().map(WatchChangesResponse::getEvent).toList();
+
+        assertThat(received.get(2)).isEqualTo(scopeCompleted("S1", Map.of("page", 1L)));
+        assertThat(received.get(3)).isEqualTo(passCompleted(1, Map.of("page", 1L)));
+        assertThat(received.get(4).hasEntityError()).isTrue();
+        assertThat(received.subList(5, 7)).isEqualTo(events.subList(5, 7));
+        assertThat(received.get(8)).isEqualTo(passCompleted(1, Map.of("page", 0L)));
+        assertThat(received.subList(9, 11)).isEqualTo(events.subList(9, 11));
     }
 
     @Test

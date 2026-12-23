@@ -8,6 +8,7 @@ import ai.pipestream.integration.sinks.v1.S3SinkSettings;
 import ai.pipestream.output.s3.S3OutputStore;
 import com.google.protobuf.Any;
 import io.grpc.Status;
+import java.io.IOException;
 import org.junit.jupiter.api.Test;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.services.s3.model.S3Exception;
@@ -67,6 +68,12 @@ class S3TargetsTest {
                 .isEqualTo(Status.Code.PERMISSION_DENIED);
         assertThat(code(S3Exception.builder().statusCode(404).message("NoSuchBucket").build()))
                 .isEqualTo(Status.Code.FAILED_PRECONDITION);
+    }
+
+    @Test
+    void aFailureOfTheClientIsDescribedWithoutItsPackageOrCause() {
+        assertThat(targets.status(SdkClientException.create("connection refused", new IOException("reset")))
+                .getDescription()).isEqualTo("SdkClientException: connection refused");
     }
 
     private Status.Code code(Exception failure) {

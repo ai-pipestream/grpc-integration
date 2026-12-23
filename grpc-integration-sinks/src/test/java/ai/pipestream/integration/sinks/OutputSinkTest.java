@@ -17,6 +17,7 @@ import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.SinkDescriptor;
 import com.google.protobuf.Descriptors.FileDescriptor;
 import io.grpc.Status;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -114,6 +115,21 @@ class OutputSinkTest {
 
         assertThat(answers).extracting(answer -> answer.getError().getCode())
                 .containsOnly(Status.Code.INVALID_ARGUMENT.value());
+    }
+
+    @Test
+    void aStoreThatFailsIsUnavailableAndTheAnswerNamesTheFailureWithoutItsPackage() throws Exception {
+        Path file = Files.createFile(root.resolve("a-file"));
+
+        List<DeliverResponse> answers = sink.deliver(request("d1", settings.toBuilder().setDirectory(file.toString())
+                .build(), change(ChangeOperation.CHANGE_OPERATION_UPSERT, ref("page", "P1"), 1)));
+
+        assertThat(answers).singleElement().satisfies(answer -> {
+            assertThat(answer.getError().getCode()).isEqualTo(Status.Code.UNAVAILABLE.value());
+            assertThat(answer.getError().getMessage()).isEqualTo("FileAlreadyExistsException: " + file);
+        });
+        assertThat(new FilesystemTargets().status(new AccessDeniedException("/out")).getDescription())
+                .isEqualTo("AccessDeniedException: /out");
     }
 
     @Test

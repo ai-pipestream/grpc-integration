@@ -177,7 +177,7 @@ final class PostHooks {
             boolean late = e.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED;
             return outcome.setEmitted(invocation.emitted)
                     .setResult(late ? HookResult.HOOK_RESULT_TIMED_OUT : HookResult.HOOK_RESULT_FAILED)
-                    .setErrorMessage(late ? "no answer within " + timeout : e.getStatus().toString()).build();
+                    .setErrorMessage(late ? "no answer within " + timeout : e.getMessage()).build();
         } catch (InvalidOutput e) {
             return outcome.setEmitted(invocation.emitted).setResult(HookResult.HOOK_RESULT_FAILED)
                     .setErrorMessage(e.getMessage()).build();

@@ -1065,7 +1065,7 @@ public final class Catalog implements AutoCloseable {
                 throw CatalogErrors.precondition(endpoint + " does not serve " + service);
             }
             throw Status.UNAVAILABLE
-                    .withDescription(service + " at " + endpoint + " did not describe itself: " + e.getStatus())
+                    .withDescription(service + " at " + endpoint + " did not describe itself: " + e.getMessage())
                     .withCause(e).asRuntimeException();
         } finally {
             channel.shutdownNow();
