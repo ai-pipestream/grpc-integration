@@ -55,7 +55,7 @@ abstract class CatalogTestBase {
     private final Map<String, Server> servers = new HashMap<>();
     private final Map<String, FakeConnector> connectors = new HashMap<>();
     private final Map<String, FakeSink> sinks = new HashMap<>();
-    private final Ledger ledgerRows = new Ledger();
+    private final Ledger ledgerRows = new Ledger(1);
     ManagedChannel ledgerChannel;
     CatalogStore store;
     Catalog catalog;

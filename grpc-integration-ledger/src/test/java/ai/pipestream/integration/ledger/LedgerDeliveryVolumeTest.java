@@ -54,7 +54,7 @@ class LedgerDeliveryVolumeTest {
     @BeforeEach
     void open() throws Exception {
         store = new LedgerUndeliveredTest.CountingStore(openStore());
-        ledger = new Ledger(store, clock);
+        ledger = new Ledger(store, clock, Ledger.DEFAULT_BATCH_SIZE);
     }
 
     @AfterEach

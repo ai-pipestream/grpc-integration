@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static ai.pipestream.integration.ledger.LedgerFixtures.asset;
+import static ai.pipestream.integration.ledger.LedgerFixtures.delete;
 import static ai.pipestream.integration.ledger.LedgerFixtures.ref;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -53,7 +54,7 @@ class LedgerAtomicTest {
     @BeforeEach
     void open() throws Exception {
         store = new FailingStore(openStore());
-        ledger = new Ledger(store, new LedgerFixtures.TestClock());
+        ledger = new Ledger(store, new LedgerFixtures.TestClock(), Ledger.DEFAULT_BATCH_SIZE);
     }
 
     @AfterEach
@@ -75,7 +76,7 @@ class LedgerAtomicTest {
         ledger.watch(streamed::add);
 
         store.putsUntilFailure = 1;
-        assertThatThrownBy(() -> ledger.delete(SPACE, "run-2", "", Optional.empty()))
+        assertThatThrownBy(() -> delete(ledger, SPACE, "run-2", "", Optional.empty()))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("the disk is full");
         store.putsUntilFailure = Integer.MAX_VALUE;
@@ -95,11 +96,11 @@ class LedgerAtomicTest {
         ledger.record(asset(SPACE, "1").build(), Optional.empty());
         ledger.record(asset(PAGE, "1").setScope(SPACE).build(), Optional.empty());
         store.putsUntilFailure = 1;
-        assertThatThrownBy(() -> ledger.delete(SPACE, "run-2", "", Optional.empty()))
+        assertThatThrownBy(() -> delete(ledger, SPACE, "run-2", "", Optional.empty()))
                 .isInstanceOf(IllegalStateException.class);
         store.putsUntilFailure = Integer.MAX_VALUE;
 
-        List<Ledger.Deleted> marked = ledger.delete(SPACE, "run-2", "", Optional.empty());
+        List<Ledger.Deleted> marked = delete(ledger, SPACE, "run-2", "", Optional.empty());
 
         assertThat(marked).extracting(deleted -> deleted.asset().getRef())
                 .containsExactly(SPACE, PAGE);

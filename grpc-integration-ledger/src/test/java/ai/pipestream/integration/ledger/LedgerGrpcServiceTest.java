@@ -50,6 +50,7 @@ import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.ClientCallStreamObserver;
 import io.grpc.stub.ClientResponseObserver;
+import io.grpc.stub.ServerCallStreamObserver;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -57,6 +58,7 @@ import org.junit.jupiter.api.Test;
 import java.time.InstantSource;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 import static ai.pipestream.integration.ledger.LedgerFixtures.access;
 import static ai.pipestream.integration.ledger.LedgerFixtures.asset;
@@ -148,6 +150,75 @@ class LedgerGrpcServiceTest {
 
         void take(int count) {
             call.request(count);
+        }
+    }
+
+    /** The server side of a stream whose client is ready when the test says so. */
+    private static final class Taken<T> extends ServerCallStreamObserver<T> {
+
+        private final List<T> sent = new ArrayList<>();
+        private boolean ready;
+        private Runnable onReady = () -> { };
+        private Throwable error;
+        private boolean completed;
+
+        Taken(boolean ready) {
+            this.ready = ready;
+        }
+
+        void becomeReady() {
+            ready = true;
+            onReady.run();
+        }
+
+        @Override
+        public boolean isReady() {
+            return ready;
+        }
+
+        @Override
+        public void setOnReadyHandler(Runnable handler) {
+            onReady = handler;
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return false;
+        }
+
+        @Override
+        public void setOnCancelHandler(Runnable handler) {
+        }
+
+        @Override
+        public void setCompression(String compression) {
+        }
+
+        @Override
+        public void setMessageCompression(boolean enable) {
+        }
+
+        @Override
+        public void disableAutoInboundFlowControl() {
+        }
+
+        @Override
+        public void request(int count) {
+        }
+
+        @Override
+        public void onNext(T value) {
+            sent.add(value);
+        }
+
+        @Override
+        public void onError(Throwable t) {
+            error = t;
+        }
+
+        @Override
+        public void onCompleted() {
+            completed = true;
         }
     }
 
@@ -277,10 +348,10 @@ class LedgerGrpcServiceTest {
                 .setConnectionId("c1").build());
 
         assertThat(first.getAssetsList()).extracting(Asset::getRef).containsExactly(PAGE);
-        assertThat(first.getMore()).isTrue();
+        assertThat(first.getNextPageToken()).isNotEmpty();
         assertThat(second.getAssetsList()).extracting(Asset::getRef)
                 .containsExactly(ref("page", "2"));
-        assertThat(second.getMore()).isFalse();
+        assertThat(second.getNextPageToken()).isEmpty();
         assertThat(code(() -> writes.refreshAccess(RefreshAccessRequest.getDefaultInstance())))
                 .isEqualTo(Status.Code.INVALID_ARGUMENT);
     }
@@ -326,6 +397,39 @@ class LedgerGrpcServiceTest {
         assertThat(pull.received).hasSize(3);
         assertThat(pull.completed).isTrue();
         assertThat(pull.error).isNull();
+    }
+
+    @Test
+    void aDeleteOrAReconcileThatFailsPartWayStreamsWhatItMarkedBeforeTheError() {
+        HoldingStore store = new HoldingStore(new MemoryLedgerStore());
+        try (Ledger batched = new Ledger(store, new LedgerFixtures.TestClock(), 1)) {
+            LedgerWriteGrpcService service = new LedgerWriteGrpcService(batched);
+            batched.record(asset(SPACE, "1").build(), Optional.empty());
+            for (int i = 0; i < 4; i++) {
+                batched.record(asset(ref("page", "p" + i), "1").setScope(SPACE).build(), Optional.empty());
+            }
+            long begin = batched.takePosition();
+
+            store.failAfter(2);
+            Taken<ReconcileScopeResponse> reconciled = new Taken<>(true);
+            service.reconcileScope(ReconcileScopeRequest.newBuilder().setConnectionId("c1").setScope(SPACE)
+                    .addKinds("page").setBeginPosition(begin).build(), reconciled);
+            store.failAfter(2);
+            Taken<DeleteAssetResponse> deleted = new Taken<>(false);
+            service.deleteAsset(DeleteAssetRequest.newBuilder().setRef(SPACE).build(), deleted);
+            store.repair();
+
+            assertThat(reconciled.sent).extracting(row -> row.getAsset().getRef())
+                    .containsExactly(ref("page", "p0"), ref("page", "p1"));
+            assertThat(Status.fromThrowable(reconciled.error).getCode()).isEqualTo(Status.Code.INTERNAL);
+            assertThat(deleted.sent).isEmpty();
+            assertThat(deleted.error).isNull();
+            deleted.becomeReady();
+            assertThat(deleted.sent).extracting(row -> row.getAsset().getRef())
+                    .containsExactly(SPACE, ref("page", "p2"));
+            assertThat(Status.fromThrowable(deleted.error).getCode()).isEqualTo(Status.Code.INTERNAL);
+            assertThat(deleted.completed).isFalse();
+        }
     }
 
     @Test
@@ -541,6 +645,30 @@ class LedgerGrpcServiceTest {
         assertThat(pull.received).extracting(WatchResponse::getAsset)
                 .contains(passed, ahead, added, later);
         assertThat(pull.error).isNull();
+    }
+
+    @Test
+    void aWriteReadsNoSnapshotForAWatcher() {
+        HoldingStore store = new HoldingStore(new MemoryLedgerStore());
+        try (Ledger watched = new Ledger(store, new LedgerFixtures.TestClock(), 2)) {
+            for (int i = 0; i < 6; i++) {
+                watched.record(asset(ref("page", "p" + i), "1").build(), Optional.empty());
+            }
+            Taken<WatchResponse> watcher = new Taken<>(false);
+            new LedgerGrpcService(watched).watch(WatchRequest.newBuilder().setConnectionId("c1")
+                    .setIncludeSnapshot(true).build(), watcher);
+            watcher.ready = true;
+            store.reset();
+
+            watched.record(asset(ref("page", "p3"), "2").build(), Optional.empty());
+
+            assertThat(store.holds()).hasSize(1);
+            assertThat(store.holds().get(0).rows()).isEqualTo(2);
+            watcher.becomeReady();
+            assertThat(watcher.sent).extracting(row -> row.getAsset().getRef().getNativeId())
+                    .containsExactly("p0", "p1", "p2", "p3", "p4", "p5");
+            assertThat(watcher.sent.get(3).getAsset().getRevisionId()).isEqualTo("2");
+        }
     }
 
     @Test

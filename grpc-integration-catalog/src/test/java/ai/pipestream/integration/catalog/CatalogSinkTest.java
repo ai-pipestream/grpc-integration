@@ -79,8 +79,12 @@ class CatalogSinkTest extends CatalogTestBase {
 
     /** Records a page guarded by an access control that then changed, so the page's access is stale. */
     private EntityRef stalePage(String connectionId) {
-        EntityRef acl = ref(connectionId, "space-acl", "S1");
-        EntityRef page = ref(connectionId, "page", "1");
+        return stalePage(connectionId, "S1", "1");
+    }
+
+    private EntityRef stalePage(String connectionId, String space, String nativeId) {
+        EntityRef acl = ref(connectionId, "space-acl", space);
+        EntityRef page = ref(connectionId, "page", nativeId);
         record(Asset.newBuilder().setRef(acl).setRevisionId("1").setFingerprint("a1"));
         record(Asset.newBuilder().setRef(page).setRevisionId("1").setFingerprint("p1")
                 .setAccess(EntityAccess.newBuilder().addControls(acl)
@@ -332,6 +336,22 @@ class CatalogSinkTest extends CatalogTestBase {
         assertThat(LedgerWriteServiceGrpc.newBlockingStub(ledgerChannel)
                 .refreshAccess(RefreshAccessRequest.newBuilder().setConnectionId("c1").build()).getAssetsList())
                 .isEmpty();
+    }
+
+    @Test
+    void aResolveAccessBindingRefreshesTheRowsOfEveryAccessControlOfAConnection() throws Exception {
+        registerSink("s3", s3());
+        register("confluence", confluence());
+        connect("c1");
+        List<EntityRef> pages = List.of(stalePage("c1", "S1", "1"), stalePage("c1", "S2", "2"),
+                stalePage("c1", "S3", "3"));
+        List<Long> stale = pages.stream().map(this::rowVersion).toList();
+
+        SinkBinding stored = put(binding("b").setConnectionId("c1").setResolveAccess(true));
+
+        for (int i = 0; i < pages.size(); i++) {
+            assertThat(rowVersion(pages.get(i))).isGreaterThan(stale.get(i)).isLessThan(stored.getStartPosition());
+        }
     }
 
     @Test

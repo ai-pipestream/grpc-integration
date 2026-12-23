@@ -45,6 +45,18 @@ final class AssetIds {
                 + ref.getNativeId();
     }
 
+    /**
+     * Builds what every row key of a connector, or of one of its
+     * connections, starts with.
+     *
+     * @param connectorId the connector
+     * @param connectionId the connection; empty for any
+     * @return the start of the keys, with its last ':'
+     */
+    static String prefix(String connectorId, String connectionId) {
+        return connectionId.isEmpty() ? connectorId + ':' : connectorId + ':' + connectionId + ':';
+    }
+
     private static void require(String part, String name) {
         if (part.isEmpty()) {
             throw LedgerErrors.invalid(name + " is required");

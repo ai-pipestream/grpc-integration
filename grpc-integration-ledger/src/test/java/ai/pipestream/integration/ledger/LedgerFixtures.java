@@ -11,6 +11,9 @@ import com.google.protobuf.Timestamp;
 
 import java.time.Instant;
 import java.time.InstantSource;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
 
 /** Rows and a clock the ledger tests share. */
 final class LedgerFixtures {
@@ -72,6 +75,22 @@ final class LedgerFixtures {
             access.addControls(control);
         }
         return access.build();
+    }
+
+    /** Deletes one row and answers every row marked. */
+    static List<Ledger.Deleted> delete(Ledger ledger, EntityRef ref, String runId, String cursor,
+            Optional<Timestamp> observedAt) {
+        List<Ledger.Deleted> marked = new ArrayList<>();
+        ledger.delete(ref, runId, cursor, observedAt, marked::add);
+        return marked;
+    }
+
+    /** Reconciles some kinds and answers every row marked. */
+    static List<Ledger.Deleted> reconcile(Ledger ledger, String connectionId, String runId, List<String> kinds,
+            Optional<EntityRef> scope, long beginPosition, Optional<Timestamp> observedAt) {
+        List<Ledger.Deleted> marked = new ArrayList<>();
+        ledger.reconcile(connectionId, runId, kinds, scope, beginPosition, observedAt, marked::add);
+        return marked;
     }
 
     static Timestamp time(long seconds) {

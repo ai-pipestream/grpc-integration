@@ -29,9 +29,6 @@ public final class LedgerGrpcService extends LedgerServiceGrpc.LedgerServiceImpl
     /** Mutations held for one watcher when the constructor names no bound. */
     public static final int DEFAULT_WATCH_BACKLOG = 65_536;
 
-    /** Rows a watch reads from the ledger at a time for its snapshot. */
-    private static final int SNAPSHOT_PAGE_SIZE = 500;
-
     private final Ledger ledger;
     private final int watchBacklog;
     private final int snapshotPageSize;
@@ -53,7 +50,7 @@ public final class LedgerGrpcService extends LedgerServiceGrpc.LedgerServiceImpl
      *        the ledger changes; one more ends its stream with RESOURCE_EXHAUSTED
      */
     public LedgerGrpcService(Ledger ledger, int watchBacklog) {
-        this(ledger, watchBacklog, SNAPSHOT_PAGE_SIZE);
+        this(ledger, watchBacklog, ledger.batchSize());
     }
 
     LedgerGrpcService(Ledger ledger, int watchBacklog, int snapshotPageSize) {
@@ -210,10 +207,10 @@ public final class LedgerGrpcService extends LedgerServiceGrpc.LedgerServiceImpl
                     return;
                 }
                 pending.add(row);
+                sendHeld();
             } finally {
                 lock.unlock();
             }
-            drain();
         }
 
         private boolean wanted(Asset row) {
@@ -223,19 +220,24 @@ public final class LedgerGrpcService extends LedgerServiceGrpc.LedgerServiceImpl
                     || filter.getConnectionId().equals(row.getRef().getConnectionId()));
         }
 
+        /** Sends what is held while the client is ready. */
+        private void sendHeld() {
+            while (!closed && call.isReady()) {
+                Asset next = page.isEmpty() ? pending.poll() : page.poll();
+                if (next == null) {
+                    return;
+                }
+                call.onNext(WatchResponse.newBuilder().setAsset(next).build());
+            }
+        }
+
         /** Sends what is held while the client is ready, reading the next snapshot page as needed. */
         private void drain() {
             while (true) {
                 String after;
                 lock.lock();
                 try {
-                    while (!closed && call.isReady()) {
-                        Asset next = page.isEmpty() ? pending.poll() : page.poll();
-                        if (next == null) {
-                            break;
-                        }
-                        call.onNext(WatchResponse.newBuilder().setAsset(next).build());
-                    }
+                    sendHeld();
                     if (closed || snapshotDone || fetching || !page.isEmpty() || !call.isReady()) {
                         return;
                     }

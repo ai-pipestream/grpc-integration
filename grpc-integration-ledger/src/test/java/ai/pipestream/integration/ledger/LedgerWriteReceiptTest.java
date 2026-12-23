@@ -1,6 +1,7 @@
 package ai.pipestream.integration.ledger;
 
 import static ai.pipestream.integration.ledger.LedgerFixtures.asset;
+import static ai.pipestream.integration.ledger.LedgerFixtures.reconcile;
 import static ai.pipestream.integration.ledger.LedgerFixtures.ref;
 import static ai.pipestream.integration.ledger.LedgerFixtures.time;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -91,7 +92,7 @@ class LedgerWriteReceiptTest {
         assertThat(held.getRowVersion()).isZero();
         assertThat(ledger.list(ListAssetsRequest.newBuilder().setConnectionId("c1").build()).assets()).isEmpty();
         long begin = ledger.takePosition();
-        assertThat(ledger.reconcile("c1", "run-2", List.of("page"), Optional.empty(), begin,
+        assertThat(reconcile(ledger, "c1", "run-2", List.of("page"), Optional.empty(), begin,
                 Optional.of(time(900)))).isEmpty();
 
         Asset first = record(asset(PAGE, "1"));

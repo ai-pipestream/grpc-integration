@@ -21,7 +21,9 @@ import java.util.List;
 import java.util.Optional;
 
 import static ai.pipestream.integration.ledger.LedgerFixtures.asset;
+import static ai.pipestream.integration.ledger.LedgerFixtures.delete;
 import static ai.pipestream.integration.ledger.LedgerFixtures.derived;
+import static ai.pipestream.integration.ledger.LedgerFixtures.reconcile;
 import static ai.pipestream.integration.ledger.LedgerFixtures.ref;
 import static ai.pipestream.integration.ledger.LedgerFixtures.time;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -114,7 +116,7 @@ class LedgerDeleteTest {
         Asset live = record(asset(SITE, "1").setCursor("old"));
         ledger.recordHookRun(SITE, HookRun.newBuilder().setHookId("h").setRevisionId("1").build(), 0);
 
-        List<Ledger.Deleted> marked = ledger.delete(SITE, "run-2", "new", Optional.empty());
+        List<Ledger.Deleted> marked = delete(ledger, SITE, "run-2", "new", Optional.empty());
 
         assertThat(marked).hasSize(1);
         Asset deleted = marked.get(0).asset();
@@ -137,7 +139,7 @@ class LedgerDeleteTest {
     void aDeleteCascadesByScopeAndByLineageAllTheWayDown() {
         recordTree();
 
-        List<Ledger.Deleted> marked = ledger.delete(SITE, "run-2", "", Optional.of(time(500)));
+        List<Ledger.Deleted> marked = delete(ledger, SITE, "run-2", "", Optional.of(time(500)));
 
         assertThat(marked).extracting(deleted -> deleted.asset().getRef())
                 .containsExactly(SITE, DRIVE, ITEM, TEXT);
@@ -161,7 +163,7 @@ class LedgerDeleteTest {
     void aDeleteMovesObservedAtOfEveryRowItMarksSoAnOlderFrameOfAChildIsLate() {
         recordTree();
 
-        ledger.delete(SITE, "run-2", "", Optional.of(time(500)));
+        delete(ledger, SITE, "run-2", "", Optional.of(time(500)));
         Ledger.Recorded older = ledger.record(
                 asset(ITEM, "2").setScope(DRIVE).setObservedAt(time(400)).build(), Optional.empty());
 
@@ -176,7 +178,7 @@ class LedgerDeleteTest {
     void aDeleteWithNoObservedAtLeavesObservedAtAsItIs() {
         recordTree();
 
-        ledger.delete(SITE, "run-2", "", Optional.empty());
+        delete(ledger, SITE, "run-2", "", Optional.empty());
 
         assertThat(row(SITE).getObservedAt()).isEqualTo(time(100));
         assertThat(row(TEXT).hasObservedAt()).isFalse();
@@ -188,7 +190,7 @@ class LedgerDeleteTest {
         ledger.putCheckpoint(checkpoint("run-1", cursor(null, "all"), cursor(SITE, "s"),
                 cursor(DRIVE, "d"), cursor(OTHER_DRIVE, "d2")), ledger.takePosition());
 
-        ledger.delete(SITE, "run-2", "", Optional.empty());
+        delete(ledger, SITE, "run-2", "", Optional.empty());
 
         assertThat(ledger.checkpoint("c1").getCursorsList())
                 .containsExactly(cursor(null, "all"), cursor(OTHER_DRIVE, "d2"));
@@ -198,7 +200,7 @@ class LedgerDeleteTest {
     void aDeleteOlderThanTheRowIsLateAndMarksNothing() {
         Asset live = record(asset(SITE, "1").setObservedAt(time(100)));
 
-        List<Ledger.Deleted> marked = ledger.delete(SITE, "run-2", "", Optional.of(time(50)));
+        List<Ledger.Deleted> marked = delete(ledger, SITE, "run-2", "", Optional.of(time(50)));
 
         assertThat(marked).isEmpty();
         assertThat(row(SITE)).isEqualTo(live);
@@ -207,9 +209,9 @@ class LedgerDeleteTest {
     @Test
     void aDeleteOfADeletedRowMarksNothingAndKeepsTheLaterObservedAt() {
         record(asset(SITE, "1").setObservedAt(time(100)));
-        Asset deleted = ledger.delete(SITE, "run-2", "", Optional.of(time(200))).get(0).asset();
+        Asset deleted = delete(ledger, SITE, "run-2", "", Optional.of(time(200))).get(0).asset();
 
-        List<Ledger.Deleted> again = ledger.delete(SITE, "run-3", "", Optional.of(time(300)));
+        List<Ledger.Deleted> again = delete(ledger, SITE, "run-3", "", Optional.of(time(300)));
 
         assertThat(again).isEmpty();
         assertThat(row(SITE)).isEqualTo(deleted.toBuilder().setObservedAt(time(300)).build());
@@ -220,7 +222,7 @@ class LedgerDeleteTest {
         List<Asset> streamed = new ArrayList<>();
         ledger.watch(streamed::add);
 
-        List<Ledger.Deleted> marked = ledger.delete(SITE, "run-2", "", Optional.of(time(200)));
+        List<Ledger.Deleted> marked = delete(ledger, SITE, "run-2", "", Optional.of(time(200)));
         Ledger.Recorded older = ledger.record(asset(SITE, "1").setObservedAt(time(100)).build(),
                 Optional.empty());
 
@@ -242,7 +244,7 @@ class LedgerDeleteTest {
 
     @Test
     void anObservationNewerThanADatedDeleteOfAnUnknownEntityCreatesTheRow() {
-        ledger.delete(SITE, "run-2", "", Optional.of(time(200)));
+        delete(ledger, SITE, "run-2", "", Optional.of(time(200)));
 
         Ledger.Recorded newer = ledger.record(asset(SITE, "1").setObservedAt(time(300)).build(),
                 Optional.empty());
@@ -255,7 +257,7 @@ class LedgerDeleteTest {
 
     @Test
     void anUndatedDeleteOfAnUnknownEntityStoresNothing() {
-        assertThat(ledger.delete(SITE, "run-2", "", Optional.empty())).isEmpty();
+        assertThat(delete(ledger, SITE, "run-2", "", Optional.empty())).isEmpty();
         assertThat(ledger.get(SITE)).isEmpty();
     }
 
@@ -269,7 +271,7 @@ class LedgerDeleteTest {
         long begin = ledger.takePosition();
         record(asset(OTHER_SITE, "1").setRunId("run-2"));
 
-        List<Ledger.Deleted> marked = ledger.reconcile("c1", "run-2", List.of("site"),
+        List<Ledger.Deleted> marked = reconcile(ledger, "c1", "run-2", List.of("site"),
                 Optional.empty(), begin, Optional.of(time(900)));
 
         assertThat(marked).extracting(deleted -> deleted.asset().getRef())
@@ -293,7 +295,7 @@ class LedgerDeleteTest {
         ledger.markSeen(SITE, "run-2");
         record(asset(ref("site", "s3"), "1"));
 
-        List<Ledger.Deleted> marked = ledger.reconcile("c1", "run-2", List.of("site"),
+        List<Ledger.Deleted> marked = reconcile(ledger, "c1", "run-2", List.of("site"),
                 Optional.empty(), begin, Optional.empty());
 
         assertThat(marked).extracting(deleted -> deleted.asset().getRef()).containsExactly(OTHER_SITE);
@@ -306,7 +308,7 @@ class LedgerDeleteTest {
         record(asset(SITE, "1"));
         record(asset(OTHER_SITE, "1"));
 
-        List<Ledger.Deleted> marked = ledger.reconcile("c1", "run-2",
+        List<Ledger.Deleted> marked = reconcile(ledger, "c1", "run-2",
                 List.of("site", "drive", "item", "text"), Optional.empty(), begin, Optional.empty());
 
         assertThat(marked).isEmpty();
@@ -323,7 +325,7 @@ class LedgerDeleteTest {
 
     private Status.Code reconcileStatus(String connectionId, List<String> kinds, long begin) {
         return catchThrowableOfType(StatusRuntimeException.class,
-                () -> ledger.reconcile(connectionId, "run-2", kinds, Optional.empty(), begin,
+                () -> reconcile(ledger, connectionId, "run-2", kinds, Optional.empty(), begin,
                         Optional.empty())).getStatus().getCode();
     }
 
@@ -342,7 +344,7 @@ class LedgerDeleteTest {
         record(asset(seen, "1").setScope(DRIVE));
         Timestamp sweepStart = time(900);
 
-        List<Ledger.Deleted> marked = ledger.reconcile("c1", "run-2", List.of("item"),
+        List<Ledger.Deleted> marked = reconcile(ledger, "c1", "run-2", List.of("item"),
                 Optional.of(DRIVE), begin, Optional.of(sweepStart));
 
         assertThat(marked).extracting(deleted -> deleted.asset().getRef())
@@ -384,7 +386,7 @@ class LedgerDeleteTest {
     void theCursorOfAScopeDeletedAfterThePassBeganIsLeftOutThoughTheRowLivesAgain() {
         recordTree();
         long begin = ledger.takePosition();
-        ledger.delete(DRIVE, "run-9", "", Optional.empty());
+        delete(ledger, DRIVE, "run-9", "", Optional.empty());
         record(asset(DRIVE, "1").setScope(SITE));
 
         Ledger.Merged merged = ledger.putCheckpoint(
@@ -397,7 +399,7 @@ class LedgerDeleteTest {
     @Test
     void theCursorOfAScopeDeletedBeforeThePassBeganIsStored() {
         recordTree();
-        ledger.delete(DRIVE, "run-9", "", Optional.empty());
+        delete(ledger, DRIVE, "run-9", "", Optional.empty());
         record(asset(DRIVE, "1").setScope(SITE));
         long begin = ledger.takePosition();
 

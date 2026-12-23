@@ -3,7 +3,6 @@ package ai.pipestream.integration.ledger;
 import ai.pipestream.integration.v1.Asset;
 import ai.pipestream.integration.v1.AssetStatus;
 import ai.pipestream.integration.v1.Checkpoint;
-import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.EntityRevision;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -18,8 +17,9 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
+import java.util.SortedMap;
+import java.util.TreeMap;
 import java.util.function.Supplier;
 
 /**
@@ -29,7 +29,8 @@ import java.util.function.Supplier;
  */
 final class SqliteLedgerStore implements LedgerStore {
 
-    private static final int DELETED = AssetStatus.ASSET_STATUS_DELETED_VALUE;
+    /** The condition of the index of the rows a reconcile looks through. */
+    private static final String UNDERIVED = "derived = 0 AND status <> " + AssetStatus.ASSET_STATUS_DELETED_VALUE;
 
     private static final List<String> SCHEMA = List.of(
             """
@@ -56,8 +57,11 @@ final class SqliteLedgerStore implements LedgerStore {
               payload BLOB NOT NULL
             )
             """,
-            "CREATE INDEX IF NOT EXISTS ledger_rows_scope ON ledger_rows (scope_id)",
-            "CREATE INDEX IF NOT EXISTS ledger_rows_kind ON ledger_rows (connection_id, kind)",
+            "CREATE INDEX IF NOT EXISTS ledger_rows_scope ON ledger_rows (scope_id, asset_id)",
+            "CREATE INDEX IF NOT EXISTS ledger_rows_kind ON ledger_rows (connection_id, kind, asset_id)",
+            "CREATE INDEX IF NOT EXISTS ledger_rows_connection ON ledger_rows (connection_id, asset_id)",
+            "CREATE INDEX IF NOT EXISTS ledger_rows_unseen ON ledger_rows"
+                    + " (connection_id, scope_id, kind, seen_position) WHERE " + UNDERIVED,
             "CREATE INDEX IF NOT EXISTS ledger_rows_version ON ledger_rows (connection_id, row_version, kind)",
             """
             CREATE TABLE IF NOT EXISTS ledger_delivery_marks (
@@ -80,10 +84,29 @@ final class SqliteLedgerStore implements LedgerStore {
             CREATE TABLE IF NOT EXISTS ledger_controls (
               control_id TEXT NOT NULL,
               asset_id TEXT NOT NULL,
+              connection_id TEXT NOT NULL,
+              live INTEGER NOT NULL,
+              access_position INTEGER NOT NULL,
               PRIMARY KEY (control_id, asset_id)
             )
             """,
             "CREATE INDEX IF NOT EXISTS ledger_controls_asset ON ledger_controls (asset_id)",
+            "CREATE INDEX IF NOT EXISTS ledger_controls_guarded ON ledger_controls"
+                    + " (control_id, access_position) WHERE live = 1",
+            "CREATE INDEX IF NOT EXISTS ledger_controls_connection ON ledger_controls"
+                    + " (connection_id, control_id, access_position) WHERE live = 1",
+            """
+            CREATE TABLE IF NOT EXISTS ledger_cascades (
+              seq INTEGER PRIMARY KEY AUTOINCREMENT,
+              position INTEGER NOT NULL,
+              parent_id TEXT NOT NULL,
+              connection_id TEXT NOT NULL,
+              reached TEXT NOT NULL,
+              marks BLOB NOT NULL,
+              UNIQUE (parent_id, position)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS ledger_cascades_position ON ledger_cascades (position, seq)",
             """
             CREATE TABLE IF NOT EXISTS ledger_history (
               seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -115,8 +138,17 @@ final class SqliteLedgerStore implements LedgerStore {
      * @throws SQLException when the database cannot be opened
      */
     static SqliteLedgerStore open(String jdbcUrl) throws SQLException {
-        Objects.requireNonNull(jdbcUrl, "jdbcUrl");
-        Connection db = DriverManager.getConnection(jdbcUrl);
+        return over(DriverManager.getConnection(Objects.requireNonNull(jdbcUrl, "jdbcUrl")));
+    }
+
+    /**
+     * Creates the tables a database lacks and keeps the ledger in it.
+     *
+     * @param db the connection, which the store closes
+     * @return the open store
+     * @throws SQLException when the tables cannot be created
+     */
+    static SqliteLedgerStore over(Connection db) throws SQLException {
         try {
             try (Statement statement = db.createStatement()) {
                 statement.execute("PRAGMA journal_mode=WAL");
@@ -215,8 +247,12 @@ final class SqliteLedgerStore implements LedgerStore {
         }
         update("DELETE FROM ledger_controls WHERE asset_id = ?", List.of(id));
         for (String control : LedgerStore.controls(row.getAccess())) {
-            update("INSERT INTO ledger_controls (control_id, asset_id) VALUES (?, ?)",
-                    List.of(control, id));
+            update("""
+                    INSERT INTO ledger_controls (control_id, asset_id, connection_id, live, access_position)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    List.of(control, id, row.getRef().getConnectionId(),
+                            row.getStatus() == AssetStatus.ASSET_STATUS_DELETED ? 0 : 1, row.getAccessPosition()));
         }
     }
 
@@ -279,88 +315,129 @@ final class SqliteLedgerStore implements LedgerStore {
     }
 
     @Override
-    public List<Asset> after(String assetId, ListAssetsRequest filter, int limit) {
-        StringBuilder sql = new StringBuilder("SELECT payload FROM ledger_rows WHERE asset_id > ?");
+    public List<Listed> after(String assetId, ListAssetsRequest filter, int limit) {
+        Selection selection = Selection.of(filter, assetId);
         List<Object> parameters = new ArrayList<>();
-        parameters.add(assetId);
-        if (!filter.getConnectorId().isEmpty()) {
-            sql.append(" AND connector_id = ?");
-            parameters.add(filter.getConnectorId());
-        }
+        StringBuilder admitted = new StringBuilder("1 = 1");
         if (!filter.getConnectionId().isEmpty()) {
-            sql.append(" AND connection_id = ?");
+            admitted.append(" AND r.connection_id = ?");
             parameters.add(filter.getConnectionId());
         }
         if (filter.getKindsCount() > 0) {
-            sql.append(" AND kind IN (").append(marks(filter.getKindsCount())).append(')');
+            admitted.append(" AND r.kind IN (").append(marks(filter.getKindsCount())).append(')');
             parameters.addAll(filter.getKindsList());
         }
         if (filter.getStatus() != AssetStatus.ASSET_STATUS_UNSPECIFIED) {
-            sql.append(" AND status = ?");
+            admitted.append(" AND r.status = ?");
             parameters.add(filter.getStatusValue());
         }
         if (filter.hasScope()) {
-            sql.append(" AND scope_id = ?");
+            admitted.append(" AND r.scope_id = ?");
             parameters.add(AssetIds.of(filter.getScope()));
         }
-        if (filter.hasDerivedFrom()) {
-            sql.append(" AND asset_id IN (SELECT asset_id FROM ledger_sources WHERE source_id = ?)");
-            parameters.add(AssetIds.of(filter.getDerivedFrom()));
+        List<String> reads = new ArrayList<>();
+        for (List<String> key : selection.keys()) {
+            reads.add("SELECT asset_id FROM " + switch (selection.by()) {
+                case SOURCE -> "ledger_sources WHERE source_id = ?";
+                case CONTROL -> "ledger_controls WHERE control_id = ?";
+                case SCOPE -> "ledger_rows WHERE scope_id = ?";
+                case KIND -> "ledger_rows WHERE connection_id = ? AND kind = ?";
+                case CONNECTION -> "ledger_rows WHERE connection_id = ?";
+                case ALL -> "ledger_rows WHERE 1 = 1";
+            } + " AND asset_id > ?" + (selection.to().isEmpty() ? "" : " AND asset_id < ?"));
+            parameters.addAll(key);
+            parameters.add(selection.from());
+            if (!selection.to().isEmpty()) {
+                parameters.add(selection.to());
+            }
         }
-        sql.append(" ORDER BY asset_id LIMIT ?");
         parameters.add(limit);
-        return rows(sql.toString(), parameters);
+        return read("SELECT r.asset_id, CASE WHEN " + admitted + " THEN r.payload END FROM ("
+                + String.join(" UNION ", reads) + " ORDER BY asset_id LIMIT ?) k"
+                + " CROSS JOIN ledger_rows r ON r.asset_id = k.asset_id ORDER BY k.asset_id", parameters,
+                result -> new Listed(result.getString(1), asset(result.getBytes(2))));
     }
 
     @Override
-    public List<Asset> dependents(EntityRef parent) {
-        String id = AssetIds.of(parent);
-        return rows("""
-                SELECT payload FROM ledger_rows
-                WHERE status <> ? AND (scope_id = ?
-                  OR asset_id IN (SELECT asset_id FROM ledger_sources WHERE source_id = ?))
-                ORDER BY asset_id
-                """, List.of(DELETED, id, id));
+    public List<String> dependents(String parentId, String assetId, int limit) {
+        return read("""
+                SELECT asset_id FROM ledger_rows WHERE scope_id = ? AND asset_id > ?
+                UNION SELECT asset_id FROM ledger_sources WHERE source_id = ? AND asset_id > ?
+                ORDER BY asset_id LIMIT ?
+                """, List.of(parentId, assetId, parentId, assetId, limit), result -> result.getString(1));
     }
 
     @Override
-    public List<Asset> unseen(String connectionId, Set<String> kinds, Optional<EntityRef> scope,
-            long beginPosition) {
-        List<Object> parameters = new ArrayList<>();
-        parameters.add(DELETED);
-        parameters.add(connectionId);
-        parameters.add(scope.map(AssetIds::of).orElse(""));
-        parameters.add(beginPosition);
-        parameters.addAll(kinds);
-        return rows("SELECT payload FROM ledger_rows WHERE status <> ? AND derived = 0"
-                + " AND connection_id = ? AND scope_id = ? AND seen_position < ?"
-                + " AND kind IN (" + marks(kinds.size()) + ") ORDER BY asset_id", parameters);
+    public List<Seen> unseen(String connectionId, String scopeId, String kind, long seenPosition,
+            long beginPosition, int limit) {
+        return read("SELECT asset_id, seen_position FROM ledger_rows WHERE connection_id = ? AND scope_id = ?"
+                + " AND kind = ? AND seen_position > ? AND seen_position < ? AND " + UNDERIVED
+                + " ORDER BY seen_position LIMIT ?",
+                List.of(connectionId, scopeId, kind, seenPosition, beginPosition, limit),
+                result -> new Seen(result.getString(1), result.getLong(2)));
     }
 
     @Override
-    public List<Asset> stale(String controlId, String connectionId, int limit) {
-        StringBuilder sql = new StringBuilder("""
-                SELECT r.payload FROM ledger_rows r
-                WHERE r.status <> ? AND r.has_access = 1
-                """);
-        List<Object> parameters = new ArrayList<>();
-        parameters.add(DELETED);
+    public List<Asset> guarded(String controlId, String connectionId, long position, int limit) {
+        List<Object> parameters = new ArrayList<>(List.of(controlId));
         if (!connectionId.isEmpty()) {
-            sql.append(" AND r.connection_id = ?");
             parameters.add(connectionId);
         }
-        sql.append("""
-                 AND EXISTS (SELECT 1 FROM ledger_controls c
-                   JOIN ledger_rows g ON g.asset_id = c.control_id
-                   WHERE c.asset_id = r.asset_id AND g.change_position > r.access_position
-                """);
-        if (!controlId.isEmpty()) {
-            sql.append(" AND c.control_id = ?");
-            parameters.add(controlId);
-        }
-        sql.append(") ORDER BY r.asset_id LIMIT ?");
+        parameters.add(position);
         parameters.add(limit);
-        return rows(sql.toString(), parameters);
+        return rows("SELECT r.payload FROM (SELECT asset_id, access_position FROM ledger_controls"
+                + " WHERE control_id = ?" + (connectionId.isEmpty() ? "" : " AND connection_id = ?")
+                + " AND live = 1 AND access_position < ? ORDER BY access_position LIMIT ?) c"
+                + " CROSS JOIN ledger_rows r ON r.asset_id = c.asset_id ORDER BY c.access_position", parameters);
+    }
+
+    @Override
+    public String nextControl(String connectionId, String controlId) {
+        List<String> next = read("SELECT control_id FROM ledger_controls WHERE connection_id = ? AND live = 1"
+                + " AND control_id > ? ORDER BY control_id LIMIT 1",
+                List.of(connectionId, controlId), result -> result.getString(1));
+        return next.isEmpty() ? null : next.get(0);
+    }
+
+    @Override
+    public void putCascade(Cascade cascade) {
+        update("""
+                INSERT INTO ledger_cascades (position, parent_id, connection_id, reached, marks)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (parent_id, position) DO UPDATE SET reached = excluded.reached
+                """, List.of(cascade.position(), cascade.parentId(), cascade.connectionId(), cascade.reached(),
+                        cascade.marks().toByteArray()));
+    }
+
+    @Override
+    public void removeCascade(Cascade cascade) {
+        update("DELETE FROM ledger_cascades WHERE parent_id = ? AND position = ?",
+                List.of(cascade.parentId(), cascade.position()));
+    }
+
+    @Override
+    public Cascade cascade(long position) {
+        List<Cascade> last = cascades("position = ? ORDER BY seq DESC LIMIT 1", position);
+        return last.isEmpty() ? null : last.get(0);
+    }
+
+    @Override
+    public List<Cascade> cascades(String parentId) {
+        return cascades("parent_id = ? ORDER BY position", parentId);
+    }
+
+    private List<Cascade> cascades(String selected, Object parameter) {
+        return read("SELECT parent_id, position, connection_id, reached, marks FROM ledger_cascades WHERE " + selected,
+                List.of(parameter), result -> new Cascade(result.getString(1), result.getLong(2),
+                        result.getString(3), result.getString(4), Asset.parseFrom(result.getBytes(5))));
+    }
+
+    @Override
+    public SortedMap<Long, String> cascades() {
+        SortedMap<Long, String> found = new TreeMap<>();
+        read("SELECT DISTINCT position, connection_id FROM ledger_cascades", List.of(),
+                result -> found.put(result.getLong(1), result.getString(2)));
+        return found;
     }
 
     @Override
@@ -374,18 +451,9 @@ final class SqliteLedgerStore implements LedgerStore {
         parameters.add(connectionId);
         parameters.add(rowVersion);
         parameters.add(limit);
-        try (PreparedStatement statement = prepare("SELECT row_version, " + payload + " FROM ledger_rows"
-                + " WHERE connection_id = ? AND row_version > ? ORDER BY row_version LIMIT ?", parameters);
-                ResultSet result = statement.executeQuery()) {
-            List<Versioned> page = new ArrayList<>();
-            while (result.next()) {
-                byte[] row = result.getBytes(2);
-                page.add(new Versioned(result.getLong(1), row == null ? null : Asset.parseFrom(row)));
-            }
-            return page;
-        } catch (SQLException | InvalidProtocolBufferException e) {
-            throw failed("read", e);
-        }
+        return read("SELECT row_version, " + payload + " FROM ledger_rows"
+                + " WHERE connection_id = ? AND row_version > ? ORDER BY row_version LIMIT ?", parameters,
+                result -> new Versioned(result.getLong(1), asset(result.getBytes(2))));
     }
 
     @Override
@@ -417,6 +485,10 @@ final class SqliteLedgerStore implements LedgerStore {
         } catch (SQLException e) {
             throw failed("close", e);
         }
+    }
+
+    private static Asset asset(byte[] payload) throws InvalidProtocolBufferException {
+        return payload == null ? null : Asset.parseFrom(payload);
     }
 
     private static String scopeId(Asset row) {
@@ -457,13 +529,22 @@ final class SqliteLedgerStore implements LedgerStore {
     }
 
     private List<Asset> rows(String sql, List<?> parameters) {
+        return read(sql, parameters, result -> Asset.parseFrom(result.getBytes(1)));
+    }
+
+    /** Reads one entry from the current row of a result. */
+    private interface Entry<T> {
+        T of(ResultSet result) throws SQLException, InvalidProtocolBufferException;
+    }
+
+    private <T> List<T> read(String sql, List<?> parameters, Entry<T> entry) {
         try (PreparedStatement statement = prepare(sql, parameters);
                 ResultSet result = statement.executeQuery()) {
-            List<Asset> rows = new ArrayList<>();
+            List<T> found = new ArrayList<>();
             while (result.next()) {
-                rows.add(Asset.parseFrom(result.getBytes(1)));
+                found.add(entry.of(result));
             }
-            return rows;
+            return found;
         } catch (SQLException | InvalidProtocolBufferException e) {
             throw failed("read", e);
         }

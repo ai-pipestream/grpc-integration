@@ -51,6 +51,7 @@ import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.ScopeCursor;
 import ai.pipestream.integration.v1.SinkBinding;
 import ai.pipestream.integration.v1.StartExtractRequest;
+import ai.pipestream.integration.v1.TakePositionRequest;
 import ai.pipestream.integration.v1.StartWatchRequest;
 import ai.pipestream.integration.v1.WatchRunRequest;
 import ai.pipestream.integration.v1.WatchRunResponse;
@@ -503,6 +504,43 @@ class ReconcileTest {
         assertThat(core.stub.reconcileEntities(whole(run)).getDeleted()).isEqualTo(1);
 
         theGuardedPageIsDeliveredWithoutItsGroup();
+    }
+
+    @Test
+    void aReconcileThatFailsPartWayRefreshesTheRowsTheControlsMarkedByThenGuarded() {
+        bind(true);
+        String run = guardedPageWhoseGroupIsGone(false);
+        core.failingLedgerWrite = "Reconcile";
+        core.answersBeforeFailure = 1;
+
+        refused(Status.Code.INTERNAL, () -> core.stub.reconcileEntities(whole(run)));
+
+        theGuardedPageIsDeliveredWithoutItsGroup();
+    }
+
+    @Test
+    void anAccessRefreshCutShortIsFinishedForTheRowsOfEveryAccessControl() throws Exception {
+        core.close();
+        core = new CoreFixture(connector, 1);
+        List<EntityRef> pages = List.of(ref("page", "P1"), ref("page", "P2"), ref("page", "P3"));
+        for (EntityRef page : pages) {
+            EntityRef group = ref("group", "G" + page.getNativeId());
+            extract(false, change(connectionLevel("group", group.getNativeId())),
+                    change(pageIn("S1", page.getNativeId()).toBuilder().setAccess(EntityAccess.newBuilder()
+                            .addControls(group).setCompleteness(AclCompleteness.ACL_COMPLETENESS_COMPLETE)).build()),
+                    passCompleted());
+        }
+        bind(true);
+        long changed = core.ledgerWrite.takePosition(TakePositionRequest.getDefaultInstance()).getPosition();
+        for (EntityRef page : pages) {
+            EntityRef group = ref("group", "G" + page.getNativeId());
+            core.ledgerWrite.recordAsset(RecordAssetRequest.newBuilder().setAsset(
+                    row(group).toBuilder().setRevisionId("r2").setFingerprint("r2")).build());
+        }
+
+        new AccessRefresh(core.catalog, core.ledgerWrite).connection(CoreFixture.CONNECTION);
+
+        assertThat(pages).allSatisfy(page -> assertThat(row(page).getAccessPosition()).isGreaterThan(changed));
     }
 
     @Test

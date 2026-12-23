@@ -29,6 +29,7 @@ import java.util.concurrent.Executors;
 
 import static ai.pipestream.integration.ledger.LedgerFixtures.access;
 import static ai.pipestream.integration.ledger.LedgerFixtures.asset;
+import static ai.pipestream.integration.ledger.LedgerFixtures.delete;
 import static ai.pipestream.integration.ledger.LedgerFixtures.derived;
 import static ai.pipestream.integration.ledger.LedgerFixtures.ref;
 import static ai.pipestream.integration.ledger.LedgerFixtures.time;
@@ -259,7 +260,7 @@ class LedgerRecordTest {
         EntityRef text = ref("text", "1#0");
         record(asset(PAGE, "1"));
         SourceGuard guard = SourceGuard.newBuilder().setSource(PAGE).setRevisionId("1").build();
-        ledger.delete(PAGE, "run-1", "", Optional.empty());
+        delete(ledger, PAGE, "run-1", "", Optional.empty());
 
         Ledger.Recorded stale = ledger.record(derived(text, "t1", PAGE, "1").build(),
                 Optional.of(guard));
@@ -275,7 +276,7 @@ class LedgerRecordTest {
         EntityRef text = ref("text", "1#0");
         record(asset(PAGE, "1"));
         SourceGuard before = SourceGuard.newBuilder().setSource(PAGE).setRevisionId("1").build();
-        ledger.delete(PAGE, "run-1", "", Optional.empty());
+        delete(ledger, PAGE, "run-1", "", Optional.empty());
         Asset revived = record(asset(PAGE, "1")).asset();
 
         Ledger.Recorded stale = ledger.record(derived(text, "t1", PAGE, "1").build(),
@@ -371,7 +372,7 @@ class LedgerRecordTest {
         record(asset(PAGE, "1"));
         record(asset(OTHER_PAGE, "1"));
         record(derived(TEXT, "d1", PAGE, "1"));
-        ledger.delete(TEXT, "run-2", "", Optional.empty());
+        delete(ledger, TEXT, "run-2", "", Optional.empty());
 
         Ledger.Recorded revived = record(derived(TEXT, "d2", OTHER_PAGE, "1"));
 
@@ -426,7 +427,7 @@ class LedgerRecordTest {
     @Test
     void aLateObservationNeverBringsADeletedRowBack() {
         record(asset(PAGE, "1").setObservedAt(time(100)));
-        ledger.delete(PAGE, "run-1", "", Optional.of(time(200)));
+        delete(ledger, PAGE, "run-1", "", Optional.of(time(200)));
 
         Ledger.Recorded late = record(asset(PAGE, "2").setObservedAt(time(150)));
 
@@ -441,7 +442,7 @@ class LedgerRecordTest {
     void aDeletedRowLivesAgainOnTheRevisionAndFingerprintItWasDeletedWith() {
         record(asset(PAGE, "1"));
         ledger.recordHookRun(PAGE, HookRun.newBuilder().setHookId("h").setRevisionId("1").build(), 0);
-        Asset deleted = ledger.delete(PAGE, "run-1", "", Optional.empty()).get(0).asset();
+        Asset deleted = delete(ledger, PAGE, "run-1", "", Optional.empty()).get(0).asset();
 
         Ledger.Recorded revived = record(asset(PAGE, "1"));
 
@@ -685,7 +686,7 @@ class LedgerRecordTest {
     @Test
     void markSeenLeavesADeletedRowAndCreatesNoRow() {
         record(asset(PAGE, "1"));
-        Asset deleted = ledger.delete(PAGE, "run-1", "", Optional.empty()).get(0).asset();
+        Asset deleted = delete(ledger, PAGE, "run-1", "", Optional.empty()).get(0).asset();
 
         assertThat(ledger.markSeen(PAGE, "run-2")).isFalse();
         assertThat(row(PAGE)).isEqualTo(deleted);

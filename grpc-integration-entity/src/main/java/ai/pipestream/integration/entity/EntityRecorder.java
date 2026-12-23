@@ -11,13 +11,14 @@ import ai.pipestream.integration.v1.Entity;
 import ai.pipestream.integration.v1.EntityError;
 import ai.pipestream.integration.v1.EntityKind;
 import ai.pipestream.integration.v1.EntityRef;
+import ai.pipestream.integration.v1.GetAssetRequest;
 import ai.pipestream.integration.v1.KindRole;
+import ai.pipestream.integration.v1.LedgerServiceGrpc;
 import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
 import ai.pipestream.integration.v1.RecordAssetRequest;
 import ai.pipestream.integration.v1.RecordAssetResponse;
 import ai.pipestream.integration.v1.RecordWriteReceiptRequest;
 import ai.pipestream.integration.v1.RefreshAccessRequest;
-import ai.pipestream.integration.v1.RefreshAccessResponse;
 import ai.pipestream.integration.v1.SourceGuard;
 import ai.pipestream.integration.v1.WriteReceipt;
 import com.google.protobuf.Any;
@@ -123,19 +124,21 @@ final class EntityRecorder {
 
     private final Catalog catalog;
     private final LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledger;
+    private final LedgerServiceGrpc.LedgerServiceBlockingStub rows;
     private final PayloadStore payloads;
 
     /**
      * Creates a recorder.
      *
      * @param catalog the catalog the connectors' descriptor sets come from
-     * @param ledger the ledger the rows are written to
+     * @param ledger the ledger the rows are written to, on a channel that serves LedgerService too
      * @param payloads keeps the current envelope of every row written
      */
     EntityRecorder(Catalog catalog, LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledger,
             PayloadStore payloads) {
         this.catalog = catalog;
         this.ledger = ledger;
+        this.rows = LedgerServiceGrpc.newBlockingStub(ledger.getChannel());
         this.payloads = payloads;
     }
 
@@ -197,14 +200,7 @@ final class EntityRecorder {
     List<Recorded> record(Source source, Change change) {
         EntityKind kind = checked(source, change);
         if (change.getOperation() == ChangeOperation.CHANGE_OPERATION_DELETE) {
-            List<Recorded> marked = delete(source, change);
-            for (Recorded row : marked) {
-                if (accessControl(source.registration(), row.change().getEntity().getRef().getKind())
-                        && row.change().getRowVersion() > 0) {
-                    refreshAccess(row.change().getEntity().getRef());
-                }
-            }
-            return marked;
+            return deleting(source.registration(), deleted -> delete(source.runId(), change, deleted));
         }
         Recorded recorded = upsert(source, kind, change);
         if (kind.getRole() == KindRole.KIND_ROLE_ACCESS_CONTROL && recorded.change().getRowVersion() > 0
@@ -216,21 +212,42 @@ final class EntityRecorder {
 
     /** Gives the rows a written or deleted access control guards a new row_version, a page at a time. */
     private void refreshAccess(EntityRef control) {
-        RefreshAccessResponse page;
+        String token = "";
         do {
-            page = ledger.refreshAccess(RefreshAccessRequest.newBuilder().setControl(control).build());
-        } while (page.getMore() && page.getAssetsCount() > 0);
+            token = ledger.refreshAccess(RefreshAccessRequest.newBuilder().setControl(control)
+                    .setPageToken(token).build()).getNextPageToken();
+        } while (!token.isEmpty());
     }
 
     /**
-     * Refreshes the access of the rows guarded by the access controls among
-     * the rows a reconcile marked deleted.
+     * Runs a ledger call that marks rows deleted, then refreshes the access of
+     * the rows guarded by the access controls among them. When the call fails
+     * part-way, the rows it had marked by then count.
      *
      * @param registration the connector of the rows
-     * @param deleted the entities whose rows were marked
+     * @param call makes the call and adds the entity of each row it answers to the list it is given
+     * @param <T> what the call returns
+     * @return what the call returned
      * @throws StatusRuntimeException when the ledger fails
      */
-    void reconciled(ConnectorRegistration registration, List<EntityRef> deleted) {
+    <T> T deleting(ConnectorRegistration registration, Function<List<EntityRef>, T> call) {
+        List<EntityRef> deleted = new ArrayList<>();
+        T answer;
+        try {
+            answer = call.apply(deleted);
+        } catch (RuntimeException e) {
+            try {
+                refreshAccess(registration, deleted);
+            } catch (RuntimeException again) {
+                e.addSuppressed(again);
+            }
+            throw e;
+        }
+        refreshAccess(registration, deleted);
+        return answer;
+    }
+
+    private void refreshAccess(ConnectorRegistration registration, List<EntityRef> deleted) {
         for (EntityRef entity : deleted) {
             if (accessControl(registration, entity.getKind())) {
                 refreshAccess(entity);
@@ -360,18 +377,20 @@ final class EntityRecorder {
      * @throws StatusRuntimeException when the ledger fails
      */
     List<Recorded> supersede(String runId, Change tombstone) {
-        List<Recorded> marked = new ArrayList<>(delete(runId, tombstone));
+        List<Recorded> marked = delete(runId, tombstone, new ArrayList<>());
         Recorded named = marked.getFirst();
         marked.set(0, new Recorded(named.change().toBuilder().setEntity(tombstone.getEntity()).build(), named.row(),
                 named.late(), named.staleSource()));
         return marked;
     }
 
-    private List<Recorded> delete(Source source, Change change) {
-        return delete(source.runId(), change);
-    }
-
-    private List<Recorded> delete(String runId, Change change) {
+    /**
+     * Deletes the change's entity on the ledger and drops the envelopes of the rows marked.
+     *
+     * @param deleted takes the entity of each row marked, as the ledger answers it
+     * @return the change as recorded, then one change per row a cascade marked
+     */
+    private List<Recorded> delete(String runId, Change change, List<EntityRef> deleted) {
         DeleteAssetRequest.Builder request = DeleteAssetRequest.newBuilder()
                 .setRef(change.getEntity().getRef()).setRunId(runId).setCursor(change.getCursor())
                 .setObservedAt(change.getOccurredAt());
@@ -382,7 +401,11 @@ final class EntityRecorder {
         while (rows.hasNext()) {
             DeleteAssetResponse row = rows.next();
             Asset asset = row.getAsset();
-            payloads.remove(asset.getAssetId());
+            deleted.add(asset.getRef());
+            drop(asset);
+            if (marked.isEmpty() && row.getCascaded()) {
+                marked.add(new Recorded(base, Asset.getDefaultInstance(), false, false));
+            }
             marked.add(new Recorded(base.toBuilder()
                     .setChangeId(row.getCascaded() ? base.getChangeId() + "/" + asset.getAssetId()
                             : base.getChangeId())
@@ -390,7 +413,21 @@ final class EntityRecorder {
                     .setRowVersion(asset.getRowVersion())
                     .build(), asset, false, false));
         }
-        return marked.isEmpty() ? List.of(new Recorded(base, Asset.getDefaultInstance(), false, false)) : marked;
+        if (marked.isEmpty()) {
+            marked.add(new Recorded(base, Asset.getDefaultInstance(), false, false));
+        }
+        return marked;
+    }
+
+    /** Removes the envelope of a row that was marked deleted, unless the row lives again. */
+    private void drop(Asset marked) {
+        settled(marked.getRef(), () -> {
+            Asset row = rows.getAsset(GetAssetRequest.newBuilder().setRef(marked.getRef()).build()).getAsset();
+            if (row.hasDeletedAt()) {
+                payloads.remove(row.getAssetId());
+            }
+            return row;
+        });
     }
 
     /** Sets the fields the core owns on a checked envelope. */
