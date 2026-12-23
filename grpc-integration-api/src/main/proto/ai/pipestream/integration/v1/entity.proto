@@ -552,10 +552,20 @@ message ConnectionContext {
   google.protobuf.Any secrets = 3;
 }
 
-// A resume cursor for one scope of a connection.
+// The resume state of one scope of a connection: its cursor and the time of
+// its last full sweep.
 message ScopeCursor {
-  // The container the cursor belongs to; unset = connection-wide cursor.
+  // The container the entry belongs to; unset = the connection-wide entry.
   EntityRef scope = 1;
-  // Opaque cursor the connector returned.
+  // Opaque cursor the connector returned. Empty beside full_sweep_at = the
+  // scope has no cursor and the entry only dates its full sweep. Empty and
+  // sent by a connector = the scope starts over (PassCompleted.cursors).
   string cursor = 2;
+  // The time the scope's last full sweep counts from: the
+  // ScopeCompleted.full_sweep_at of the last marker of the scope that the
+  // core reconciled and that carried one, or the completed_at of one with
+  // `reswept` and without it. The scopes of one full sweep hold the same
+  // time. Filled by the core and sent back with the entry; unset = never.
+  // A connector never sets it.
+  google.protobuf.Timestamp full_sweep_at = 3;
 }

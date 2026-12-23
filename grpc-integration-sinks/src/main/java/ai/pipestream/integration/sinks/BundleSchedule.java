@@ -9,9 +9,10 @@ import java.util.Map;
 
 /**
  * When the bundles with unwritten changes are written. A bundle is due once
- * its changes have been quiet, or have kept coming too long. One that failed
- * is due after a wait that doubles with every failure in a row, up to a
- * ceiling, whatever changes come meanwhile. A bundle is handed out to one
+ * its changes have been quiet, or have kept coming too long. One whose
+ * archives alone were left behind is due when they may be written. One that
+ * failed is due after a wait that doubles with every failure in a row, up to
+ * a ceiling, whatever changes come meanwhile. A bundle is handed out to one
  * writer at a time.
  */
 final class BundleSchedule {
@@ -23,17 +24,21 @@ final class BundleSchedule {
      * @param maxDelay the longest a change waits while others keep coming
      * @param firstRetry the wait after a first failure
      * @param maxRetry the longest wait after a failure
+     * @param archiveInterval the shortest time between two writes of a bundle's archives, zero when there is none
      */
-    record Timing(Duration quiet, Duration maxDelay, Duration firstRetry, Duration maxRetry) {
+    record Timing(Duration quiet, Duration maxDelay, Duration firstRetry, Duration maxRetry,
+            Duration archiveInterval) {
     }
 
-    /** A bundle that has unwritten changes or is being written. */
+    /** A bundle that has unwritten changes, waits for its archives or is being written. */
     private static final class Waiting {
         private OkfBinding binding;
         private Timing timing;
         /** The first and last change no writer has been handed; null when there is none. */
         private Instant first;
         private Instant last;
+        /** When the archives the last write left behind may be written; null when it left none. */
+        private Instant archivesAt;
         private boolean writing;
         /** The last wait after a failure, and when it ends; null unless the last try failed. */
         private Duration wait;
@@ -45,6 +50,9 @@ final class BundleSchedule {
             }
             if (retryAt != null) {
                 return !now.isBefore(retryAt);
+            }
+            if (first == null) {
+                return !now.isBefore(archivesAt);
             }
             return !now.isBefore(last.plus(timing.quiet())) || !now.isBefore(first.plus(timing.maxDelay()));
         }
@@ -101,6 +109,7 @@ final class BundleSchedule {
                 waiting.writing = true;
                 waiting.first = null;
                 waiting.last = null;
+                waiting.archivesAt = null;
                 due.add(bundle);
             }
         });
@@ -111,13 +120,15 @@ final class BundleSchedule {
      * Notes that a bundle handed out was written.
      *
      * @param bundle the bundle
+     * @param archivesAt when its archives may be written, or {@code null} when they were not left behind
      */
-    synchronized void written(OkfBundleId bundle) {
+    synchronized void written(OkfBundleId bundle, Instant archivesAt) {
         Waiting waiting = bundles.get(bundle);
         waiting.writing = false;
         waiting.wait = null;
         waiting.retryAt = null;
-        if (waiting.first == null) {
+        waiting.archivesAt = archivesAt;
+        if (waiting.first == null && archivesAt == null) {
             bundles.remove(bundle);
         }
     }

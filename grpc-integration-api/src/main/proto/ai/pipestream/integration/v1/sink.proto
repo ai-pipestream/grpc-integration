@@ -79,6 +79,8 @@ option java_package = "ai.pipestream.integration.v1";
 //   SinkBinding.delivery_timeout is cancelled and sent again after a
 //   backoff; the row stays due. So it is when the core holds no envelope
 //   of the row and the connector does not answer its Fetch in that time.
+//   EntityService.ListSinkBindingStates lists the bindings that wait to be
+//   tried again, and why.
 // - Content bytes are never inlined on delivery; a sink that needs them calls
 //   EntityService.ReadContent with the claim check.
 //

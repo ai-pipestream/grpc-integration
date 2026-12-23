@@ -5,6 +5,7 @@ import static ai.pipestream.integration.entity.WritingConnector.page;
 import static ai.pipestream.integration.entity.WritingConnector.ref;
 import static ai.pipestream.integration.entity.WritingConnector.upsert;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 import ai.pipestream.integration.entity.SinkDeliveryTest.FakeSink;
 import ai.pipestream.integration.v1.Action;
@@ -14,23 +15,36 @@ import ai.pipestream.integration.v1.ConnectorRegistration;
 import ai.pipestream.integration.v1.CreateConnectionRequest;
 import ai.pipestream.integration.v1.DeleteSinkBindingRequest;
 import ai.pipestream.integration.v1.DeliverRequest;
+import ai.pipestream.integration.v1.DeliverResponse;
+import ai.pipestream.integration.v1.DeliveryPause;
+import ai.pipestream.integration.v1.DeliveryState;
 import ai.pipestream.integration.v1.Entity;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.EntityRevision;
 import ai.pipestream.integration.v1.Lineage;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.ListAssetsResponse;
+import ai.pipestream.integration.v1.ListSinkBindingStatesRequest;
+import ai.pipestream.integration.v1.ListSinkBindingStatesResponse;
 import ai.pipestream.integration.v1.ListUndeliveredRequest;
 import ai.pipestream.integration.v1.ProducerKind;
 import ai.pipestream.integration.v1.PutSinkBindingRequest;
 import ai.pipestream.integration.v1.RecordAssetRequest;
 import ai.pipestream.integration.v1.RegisterSinkRequest;
 import ai.pipestream.integration.v1.SinkBinding;
+import ai.pipestream.integration.v1.SinkBindingState;
 import com.google.protobuf.Any;
 import com.google.protobuf.Duration;
+import com.google.protobuf.Message;
 import com.google.protobuf.Timestamp;
+import com.google.rpc.Code;
+import com.google.rpc.DebugInfo;
+import com.google.rpc.RetryInfo;
 import io.grpc.Server;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.inprocess.InProcessServerBuilder;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -41,6 +55,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -59,6 +74,7 @@ class SinkDeliveryWorkersTest {
     private final FakeSink sink = new FakeSink();
     private final FakeSink other = new FakeSink("other-sink");
     private final List<Server> sinkServers = new ArrayList<>();
+    private final List<String> sinkEndpoints = new ArrayList<>();
     private CoreFixture core;
     private EntityRecorder recorder;
     private EntityRecorder.Source source;
@@ -71,6 +87,7 @@ class SinkDeliveryWorkersTest {
         for (FakeSink one : List.of(sink, other)) {
             String name = InProcessServerBuilder.generateName();
             sinkServers.add(InProcessServerBuilder.forName(name).addService(one).build().start());
+            sinkEndpoints.add(name);
             core.catalog.registerSink(RegisterSinkRequest.newBuilder().setEndpoint(name).build());
         }
         recorder = new EntityRecorder(core.catalog, core.ledgerWrite, core.payloads);
@@ -152,6 +169,34 @@ class SinkDeliveryWorkersTest {
         }
     }
 
+    /** How the core lists one binding. */
+    private SinkBindingState state(String bindingId) {
+        ListSinkBindingStatesResponse listed = core.stub.listSinkBindingStates(ListSinkBindingStatesRequest
+                .newBuilder().addBindingIds(bindingId).build());
+        assertThat(listed.getStatesList()).extracting(SinkBindingState::getBindingId).containsExactly(bindingId);
+        assertThat(listed.getNextPageToken()).isEmpty();
+        return listed.getStates(0);
+    }
+
+    private static Instant at(Timestamp timestamp) {
+        return Instant.ofEpochSecond(timestamp.getSeconds(), timestamp.getNanos());
+    }
+
+    /** An answer of a sink that is not available, with details. */
+    private static Function<DeliverRequest, DeliverResponse> busy(Message... details) {
+        com.google.rpc.Status.Builder status = com.google.rpc.Status.newBuilder().setCode(Code.UNAVAILABLE_VALUE)
+                .setMessage("busy");
+        for (Message detail : details) {
+            status.addDetails(Any.pack(detail));
+        }
+        return request -> DeliverResponse.newBuilder().setDeliveryId(request.getDeliveryId()).setError(status)
+                .build();
+    }
+
+    private static RetryInfo retryIn(long seconds) {
+        return RetryInfo.newBuilder().setRetryDelay(Duration.newBuilder().setSeconds(seconds)).build();
+    }
+
     /** What the deliverer logs from now on, until the test ends. */
     private List<LogRecord> logged() {
         List<LogRecord> logged = new CopyOnWriteArrayList<>();
@@ -188,6 +233,189 @@ class SinkDeliveryWorkersTest {
                 && entry.getParameters()[1] instanceof java.time.Duration
                 && String.valueOf(entry.getParameters()[2]).startsWith("UNAVAILABLE")));
         assertThat(logged).noneMatch(entry -> String.valueOf(entry.getParameters()[2]).contains("\tat "));
+    }
+
+    @Test
+    void aBindingWhoseSinkCannotBeReachedIsListedAsPausedUntilARowIsDelivered() throws Exception {
+        sinkServers.getFirst().shutdownNow();
+        bind("b1", "fake-sink");
+        recorder.record(source, upsert("c1", page("P1", "r1", 1)));
+
+        Instant before = Instant.now();
+        deliveries.deliverDue();
+        Instant after = Instant.now();
+
+        SinkBindingState first = state("b1");
+        assertThat(first.getState()).isEqualTo(DeliveryState.DELIVERY_STATE_PAUSED);
+        assertThat(first.hasLastDeliveredAt()).isFalse();
+        DeliveryPause pause = first.getPause();
+        assertThat(at(pause.getFirstFailureAt())).isBetween(before, after);
+        assertThat(at(pause.getNextTryAt())).isEqualTo(at(pause.getFirstFailureAt()).plusSeconds(1));
+        assertThat(pause.getFailedTries()).isEqualTo(1);
+        assertThat(pause.getLastFailure().getCode()).isEqualTo(Code.UNAVAILABLE_VALUE);
+        assertThat(pause.getLastFailure().getMessage()).isNotBlank()
+                .doesNotContain("\tat ", "\n", "Exception", "cause=");
+
+        await("the second try", () -> {
+            deliveries.deliverDue();
+            return state("b1").getPause().getFailedTries() == 2;
+        });
+        DeliveryPause longer = state("b1").getPause();
+        assertThat(longer.getFirstFailureAt()).isEqualTo(pause.getFirstFailureAt());
+        assertThat(at(longer.getNextTryAt())).isAfterOrEqualTo(at(pause.getNextTryAt()).plusSeconds(2));
+
+        sinkServers.add(InProcessServerBuilder.forName(sinkEndpoints.getFirst()).addService(sink).build().start());
+        await("the row delivered once the sink is back", () -> {
+            deliveries.deliverDue();
+            return delivered("b1") == 1;
+        });
+
+        SinkBindingState back = state("b1");
+        assertThat(back.getState()).isEqualTo(DeliveryState.DELIVERY_STATE_DELIVERING);
+        assertThat(back.hasPause()).isFalse();
+        assertThat(at(back.getLastDeliveredAt())).isBetween(at(longer.getNextTryAt()), Instant.now());
+    }
+
+    @Test
+    void aBindingWhoseSinkDoesNotAnswerIsListedAsPausedWithADeadline() {
+        sink.silent = true;
+        bind("b1", "fake-sink", binding -> binding.setDeliveryTimeout(Duration.newBuilder().setNanos(300_000_000)));
+        recorder.record(source, upsert("c1", page("P1", "r1", 1)));
+
+        deliveries.deliverDue();
+
+        assertThat(state("b1").getState()).isEqualTo(DeliveryState.DELIVERY_STATE_PAUSED);
+        assertThat(state("b1").getPause().getLastFailure()).isEqualTo(com.google.rpc.Status.newBuilder()
+                .setCode(Code.DEADLINE_EXCEEDED_VALUE)
+                .setMessage("the sink did not answer delivery 1 of binding b1 within PT0.3S").build());
+    }
+
+    @Test
+    void aPausedBindingIsListedWithTheDelayItsSinkAskedForAndNoneOfTheDetailsOfTheFailure() {
+        bind("b1", "fake-sink");
+        recorder.record(source, upsert("c1", page("P1", "r1", 1)));
+        sink.answers.add(busy(retryIn(90), DebugInfo.newBuilder().addStackEntries("at sink.py:12").build()));
+
+        deliveries.deliverDue();
+
+        DeliveryPause pause = state("b1").getPause();
+        assertThat(at(pause.getNextTryAt())).isEqualTo(at(pause.getFirstFailureAt()).plusSeconds(90));
+        assertThat(pause.getLastFailure()).isEqualTo(com.google.rpc.Status.newBuilder()
+                .setCode(Code.UNAVAILABLE_VALUE).setMessage("busy").build());
+    }
+
+    @Test
+    void aBindingThatNeverFailedIsListedAsDelivering() {
+        bind("b1", "fake-sink");
+        recorder.record(source, upsert("c1", page("P1", "r1", 1)));
+        assertThat(state("b1")).isEqualTo(SinkBindingState.newBuilder().setBindingId("b1")
+                .setState(DeliveryState.DELIVERY_STATE_DELIVERING).build());
+
+        Instant before = Instant.now();
+        deliveries.deliverDue();
+        SinkBindingState delivered = state("b1");
+        deliveries.deliverDue();
+
+        assertThat(delivered.getState()).isEqualTo(DeliveryState.DELIVERY_STATE_DELIVERING);
+        assertThat(delivered.hasPause()).isFalse();
+        assertThat(at(delivered.getLastDeliveredAt())).isBetween(before, Instant.now());
+        assertThat(state("b1")).isEqualTo(delivered);
+    }
+
+    @Test
+    void aRowDeliveredEndsTheStreakOfFailedTriesWhileTheWaitGoesOnGrowing() {
+        List<SinkBindingState> during = new CopyOnWriteArrayList<>();
+        bind("b1", "fake-sink");
+        for (int i = 1; i <= 3; i++) {
+            recorder.record(source, upsert("c" + i, page("P" + i, "r1", i)));
+        }
+        sink.answers.add(busy(retryIn(0)));
+        sink.answers.add(busy(retryIn(0)));
+        deliveries.deliverDue();
+        deliveries.deliverDue();
+        assertThat(state("b1").getPause().getFailedTries()).isEqualTo(2);
+
+        sink.answers.add(SinkDeliveryTest::ack);
+        sink.answers.add(request -> {
+            during.add(state("b1"));
+            return SinkDeliveryTest.ack(request);
+        });
+        sink.answers.add(busy());
+        deliveries.deliverDue();
+
+        assertThat(during).singleElement().satisfies(state -> {
+            assertThat(state.getState()).isEqualTo(DeliveryState.DELIVERY_STATE_DELIVERING);
+            assertThat(state.hasPause()).isFalse();
+            assertThat(state.hasLastDeliveredAt()).isTrue();
+        });
+        SinkBindingState again = state("b1");
+        assertThat(again.getState()).isEqualTo(DeliveryState.DELIVERY_STATE_PAUSED);
+        assertThat(again.getPause().getFailedTries()).isEqualTo(1);
+        assertThat(at(again.getPause().getFirstFailureAt())).isAfterOrEqualTo(at(again.getLastDeliveredAt()));
+        assertThat(at(again.getPause().getNextTryAt()))
+                .isEqualTo(at(again.getPause().getFirstFailureAt()).plusSeconds(4));
+        assertThat(delivered("b1")).isEqualTo(2);
+    }
+
+    @Test
+    void aRowTheSinkRefusesForGoodEndsThePauseAndIsNoDelivery() {
+        List<SinkBindingState> during = new CopyOnWriteArrayList<>();
+        bind("b1", "fake-sink");
+        recorder.record(source, upsert("c1", page("P1", "r1", 1)));
+        recorder.record(source, upsert("c2", page("P2", "r1", 2)));
+        sink.answers.add(busy(retryIn(0)));
+        deliveries.deliverDue();
+
+        sink.answers.add(request -> DeliverResponse.newBuilder().setDeliveryId(request.getDeliveryId())
+                .setError(com.google.rpc.Status.newBuilder().setCode(Code.INVALID_ARGUMENT_VALUE)).build());
+        sink.answers.add(request -> {
+            during.add(state("b1"));
+            return SinkDeliveryTest.ack(request);
+        });
+        deliveries.deliverDue();
+
+        assertThat(during).containsExactly(SinkBindingState.newBuilder().setBindingId("b1")
+                .setState(DeliveryState.DELIVERY_STATE_DELIVERING).build());
+        assertThat(state("b1").hasLastDeliveredAt()).isTrue();
+    }
+
+    @Test
+    void bindingStatesArePagedInIdOrderAndABindingTheCatalogDoesNotHoldIsNotFound() {
+        for (String bindingId : List.of("b3", "b1", "b2")) {
+            bind(bindingId, "fake-sink");
+            bind(bindingId + "-other", "other-sink");
+        }
+        ListSinkBindingStatesRequest two = ListSinkBindingStatesRequest.newBuilder().setPageSize(2).build();
+
+        ListSinkBindingStatesResponse first = core.stub.listSinkBindingStates(two);
+        core.catalog.deleteSinkBinding(DeleteSinkBindingRequest.newBuilder().setBindingId("b1-other").build());
+        ListSinkBindingStatesResponse second = core.stub.listSinkBindingStates(two.toBuilder()
+                .setPageToken(first.getNextPageToken()).build());
+        ListSinkBindingStatesResponse third = core.stub.listSinkBindingStates(two.toBuilder()
+                .setPageToken(second.getNextPageToken()).build());
+        ListSinkBindingStatesResponse named = core.stub.listSinkBindingStates(ListSinkBindingStatesRequest
+                .newBuilder().addAllBindingIds(List.of("b3", "b1", "b3")).build());
+
+        assertThat(first.getStatesList()).extracting(SinkBindingState::getBindingId).containsExactly("b1", "b1-other");
+        assertThat(second.getStatesList()).extracting(SinkBindingState::getBindingId)
+                .containsExactly("b2", "b2-other");
+        assertThat(third.getStatesList()).extracting(SinkBindingState::getBindingId)
+                .containsExactly("b3", "b3-other");
+        assertThat(third.getNextPageToken()).isEmpty();
+        assertThat(named.getStatesList()).extracting(SinkBindingState::getBindingId).containsExactly("b1", "b3");
+        assertThat(refused(ListSinkBindingStatesRequest.newBuilder().addBindingIds("b1").addBindingIds("b1-other")))
+                .satisfies(status -> {
+                    assertThat(status.getCode()).isEqualTo(Status.Code.NOT_FOUND);
+                    assertThat(status.getDescription()).isEqualTo("binding b1-other not found");
+                });
+        assertThat(refused(ListSinkBindingStatesRequest.newBuilder().setPageSize(-1)).getCode())
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+
+    /** What the core refuses a listing with. */
+    private Status refused(ListSinkBindingStatesRequest.Builder request) {
+        return catchThrowableOfType(StatusRuntimeException.class,
+                () -> core.stub.listSinkBindingStates(request.build())).getStatus();
     }
 
     @Test
@@ -244,6 +472,10 @@ class SinkDeliveryWorkersTest {
         core.service.startDeliveries();
 
         await("the binding paused", () -> deliveries.backoff("b1").isPresent());
+        com.google.rpc.Status failure = state("b1").getPause().getLastFailure();
+        assertThat(failure.getCode()).isEqualTo(Code.DEADLINE_EXCEEDED_VALUE);
+        assertThat(failure.getMessage()).isEqualTo("connector fake did not answer the Fetch of "
+                + rows().getFirst().getAssetId() + " for binding b1 within PT0.3S");
         await("the entity fetched once more after the pause", () -> connector.fetchDeadlines.size() >= 2);
         await("a longer pause after the second unanswered Fetch",
                 () -> deliveries.backoff("b1").equals(Optional.of(java.time.Duration.ofSeconds(4))));

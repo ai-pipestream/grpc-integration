@@ -48,7 +48,7 @@ final class RunPages {
             }
         }
         int size = request.getPageSize() == 0 ? DEFAULT_PAGE_SIZE : request.getPageSize();
-        int to = Math.min(matching.size(), from + size);
+        int to = from + Math.min(matching.size() - from, size);
         ListRunsResponse.Builder page = ListRunsResponse.newBuilder().addAllRuns(matching.subList(from, to));
         if (to < matching.size()) {
             page.setNextPageToken(matching.get(to - 1).getRunId());

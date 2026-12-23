@@ -1,10 +1,14 @@
 package ai.pipestream.integration.sinks;
 
+import ai.pipestream.integration.sinks.v1.OkfArchives;
 import ai.pipestream.integration.sinks.v1.OkfSinkSecrets;
 import ai.pipestream.integration.sinks.v1.OkfSinkSettings;
+import ai.pipestream.okf.KnowledgeBundle.Archive;
 import com.google.protobuf.Any;
 import com.google.protobuf.InvalidProtocolBufferException;
 import java.time.Duration;
+import java.util.EnumSet;
+import java.util.Set;
 
 /**
  * The settings and secrets of an OKF binding.
@@ -32,7 +36,7 @@ record OkfBinding(OkfSinkSettings settings, OkfSinkSecrets secrets) {
      * @param settings an {@code OkfSinkSettings}
      * @param secrets an {@code OkfSinkSecrets}, or the default instance
      * @return the binding
-     * @throws SinkFailure when they are of another type
+     * @throws SinkFailure when they are of another type or name archives the sink does not know
      */
     static OkfBinding of(Any settings, Any secrets) throws SinkFailure {
         OkfSinkSettings config;
@@ -40,6 +44,9 @@ record OkfBinding(OkfSinkSettings settings, OkfSinkSecrets secrets) {
             config = settings.unpack(OkfSinkSettings.class);
         } catch (InvalidProtocolBufferException e) {
             throw SinkFailure.invalid("settings are not an " + OkfSinkSettings.getDescriptor().getFullName());
+        }
+        if (config.getArchives() == OkfArchives.UNRECOGNIZED) {
+            throw SinkFailure.invalid("settings.archives is a value this sink does not know");
         }
         try {
             return new OkfBinding(config, secrets.equals(Any.getDefaultInstance())
@@ -72,11 +79,36 @@ record OkfBinding(OkfSinkSettings settings, OkfSinkSecrets secrets) {
      */
     byte[] place() {
         OkfSinkSettings.Builder place = settings.toBuilder().clearQuiet().clearMaxDelay().clearFirstRetry()
-                .clearMaxRetry();
+                .clearMaxRetry().clearArchives().clearArchiveInterval();
         if (place.hasS3()) {
             place.setS3(place.getS3().toBuilder().clearPathStyle().clearPartSizeBytes());
         }
         return place.build().toByteArray();
+    }
+
+    /**
+     * The archives that are written.
+     *
+     * @return the archives, in the order they are written
+     */
+    Set<Archive> archives() {
+        return archives(settings.getArchives());
+    }
+
+    /**
+     * The archives a setting names.
+     *
+     * @param setting the setting
+     * @return a new set of them
+     */
+    static Set<Archive> archives(OkfArchives setting) {
+        return switch (setting) {
+            case OKF_ARCHIVES_UNSPECIFIED, OKF_ARCHIVES_ZIP_AND_WARC -> EnumSet.allOf(Archive.class);
+            case OKF_ARCHIVES_ZIP -> EnumSet.of(Archive.ZIP);
+            case OKF_ARCHIVES_WARC -> EnumSet.of(Archive.WARC);
+            case OKF_ARCHIVES_NONE -> EnumSet.noneOf(Archive.class);
+            case UNRECOGNIZED -> throw new IllegalArgumentException("unknown OKF archives");
+        };
     }
 
     /**
@@ -103,7 +135,12 @@ record OkfBinding(OkfSinkSettings settings, OkfSinkSecrets secrets) {
         if (firstRetry.isZero()) {
             throw SinkFailure.invalid("settings.first_retry and settings.max_retry must be more than zero");
         }
-        return new BundleSchedule.Timing(quiet, maxDelay, firstRetry, maxRetry);
+        Duration archiveInterval = settings.hasArchiveInterval()
+                ? duration("archive_interval", settings.getArchiveInterval()) : Duration.ZERO;
+        if (settings.hasArchiveInterval() && archiveInterval.isZero()) {
+            throw SinkFailure.invalid("settings.archive_interval must be more than zero");
+        }
+        return new BundleSchedule.Timing(quiet, maxDelay, firstRetry, maxRetry, archiveInterval);
     }
 
     /** Names the store alone, so that no secret is logged. */

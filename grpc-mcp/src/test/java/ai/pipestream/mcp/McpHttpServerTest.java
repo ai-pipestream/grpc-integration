@@ -94,7 +94,7 @@ class McpHttpServerTest {
             List<McpSchema.Tool> tools = client.listTools().tools();
             assertThat(tools).extracting(McpSchema.Tool::name)
                     .contains("catalog_create_connection", "entity_start_extract", "entity_watch_run",
-                            "ledger_get_asset", "ledger_list_assets", "ledger_watch")
+                            "entity_list_sink_binding_states", "ledger_get_asset", "ledger_list_assets", "ledger_watch")
                     .doesNotContain("ledger_write_record_asset");
             McpSchema.Tool create = tools.stream().filter(tool -> tool.name().equals("catalog_create_connection"))
                     .findFirst().orElseThrow();

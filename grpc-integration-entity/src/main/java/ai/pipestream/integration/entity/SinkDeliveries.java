@@ -8,6 +8,8 @@ import ai.pipestream.integration.v1.ChangeOperation;
 import ai.pipestream.integration.v1.DeliverRequest;
 import ai.pipestream.integration.v1.DeliverResponse;
 import ai.pipestream.integration.v1.DeliveryAck;
+import ai.pipestream.integration.v1.DeliveryPause;
+import ai.pipestream.integration.v1.DeliveryState;
 import ai.pipestream.integration.v1.Entity;
 import ai.pipestream.integration.v1.FetchEntityRequest;
 import ai.pipestream.integration.v1.FetchFrame;
@@ -20,6 +22,7 @@ import ai.pipestream.integration.v1.ListUndeliveredRequest;
 import ai.pipestream.integration.v1.ListUndeliveredResponse;
 import ai.pipestream.integration.v1.RecordDeliveryRequest;
 import ai.pipestream.integration.v1.SinkBinding;
+import ai.pipestream.integration.v1.SinkBindingState;
 import ai.pipestream.integration.v1.SinkRegistration;
 import ai.pipestream.integration.v1.SinkServiceGrpc;
 import ai.pipestream.integration.v1.WatchRequest;
@@ -72,7 +75,8 @@ import java.util.stream.Collectors;
  * binding's delivery_timeout pauses the binding too, and a derived row
  * without its envelope fails. The bindings are read again and their
  * workers woken on every ledger mutation, and at least once per poll
- * interval.
+ * interval. How each binding stands ({@link #state}) is kept in memory,
+ * for as long as its worker lives.
  */
 final class SinkDeliveries implements AutoCloseable {
 
@@ -84,8 +88,15 @@ final class SinkDeliveries implements AutoCloseable {
 
     private static final System.Logger LOG = System.getLogger(SinkDeliveries.class.getName());
 
-    /** When a paused binding is tried again, and the wait after that. */
-    private record Pause(Instant until, Duration next) {
+    /**
+     * A streak of failed tries: when the first failed, how many have, how the last one ended, when the binding is
+     * tried again, and the wait after that.
+     */
+    private record Pause(Instant since, int tries, com.google.rpc.Status failure, Instant until, Duration next) {
+    }
+
+    /** How a binding stands: the pause it is in and when its sink last acknowledged a row, each null for none. */
+    private record Standing(Pause pause, Instant deliveredAt) {
     }
 
     /** What a worker delivers: the binding as stored, its sink and the connections whose rows it receives. */
@@ -266,7 +277,37 @@ final class SinkDeliveries implements AutoCloseable {
      */
     Optional<Duration> backoff(String bindingId) {
         Worker worker = workers.get(bindingId);
-        return worker == null ? Optional.empty() : Optional.ofNullable(worker.pause).map(Pause::next);
+        return worker == null ? Optional.empty() : Optional.ofNullable(worker.standing.pause()).map(Pause::next);
+    }
+
+    /**
+     * How the deliveries to a binding stand.
+     *
+     * @param bindingId a binding of the catalog
+     * @return its state; a binding without a worker is delivering and has delivered nothing
+     */
+    SinkBindingState state(String bindingId) {
+        SinkBindingState.Builder state = SinkBindingState.newBuilder().setBindingId(bindingId)
+                .setState(DeliveryState.DELIVERY_STATE_DELIVERING);
+        Worker worker = workers.get(bindingId);
+        if (worker == null) {
+            return state.build();
+        }
+        Standing standing = worker.standing;
+        if (standing.deliveredAt() != null) {
+            state.setLastDeliveredAt(timestamp(standing.deliveredAt()));
+        }
+        Pause pause = standing.pause();
+        if (pause != null) {
+            state.setState(DeliveryState.DELIVERY_STATE_PAUSED).setPause(DeliveryPause.newBuilder()
+                    .setFirstFailureAt(timestamp(pause.since())).setNextTryAt(timestamp(pause.until()))
+                    .setFailedTries(pause.tries()).setLastFailure(pause.failure()));
+        }
+        return state.build();
+    }
+
+    private static Timestamp timestamp(Instant at) {
+        return Timestamp.newBuilder().setSeconds(at.getEpochSecond()).setNanos(at.getNano()).build();
     }
 
     /**
@@ -324,7 +365,8 @@ final class SinkDeliveries implements AutoCloseable {
         private final Semaphore due = new Semaphore(0);
         private final ReentrantLock round = new ReentrantLock();
         private volatile Assignment assignment;
-        private volatile Pause pause;
+        /** Written by the round in progress alone. */
+        private volatile Standing standing = new Standing(null, null);
         private volatile boolean stopped;
         private boolean running;
 
@@ -338,7 +380,7 @@ final class SinkDeliveries implements AutoCloseable {
                 due.drainPermits();
                 attempt();
                 try {
-                    Pause paused = pause;
+                    Pause paused = standing.pause();
                     if (paused == null) {
                         due.acquire();
                     } else {
@@ -358,7 +400,7 @@ final class SinkDeliveries implements AutoCloseable {
         void attempt() {
             round.lock();
             try {
-                Pause paused = pause;
+                Pause paused = standing.pause();
                 Assignment current = assignment;
                 if (halted() || current == null
                         || (paused != null && Instant.now().isBefore(paused.until()))) {
@@ -366,7 +408,7 @@ final class SinkDeliveries implements AutoCloseable {
                 }
                 try {
                     deliver(this, current);
-                    pause = null;
+                    lift();
                 } catch (RuntimeException e) {
                     pause(paused, e);
                 }
@@ -385,7 +427,22 @@ final class SinkDeliveries implements AutoCloseable {
             return halted() || assignment != current;
         }
 
-        /** Pauses the binding after a failure of its round. */
+        /** Ends the streak of failed tries, if there is one. */
+        void lift() {
+            standing = new Standing(null, standing.deliveredAt());
+        }
+
+        /** Keeps the time of a row the sink acknowledged, and ends the streak of failed tries. */
+        void delivered() {
+            standing = new Standing(null, Instant.now());
+        }
+
+        /**
+         * Pauses the binding after a failure of its round.
+         *
+         * @param last the pause the round began in, which the wait goes on from; null for none
+         * @param failure what ended the round
+         */
         private void pause(Pause last, RuntimeException failure) {
             if (halted()) {
                 return;
@@ -396,8 +453,26 @@ final class SinkDeliveries implements AutoCloseable {
             LOG.log(System.Logger.Level.WARNING, "binding {0} is paused for {1} after {2}", bindingId, wait,
                     failure instanceof StatusRuntimeException ? failure.getMessage()
                             : failure.getClass().getSimpleName() + ": " + failure.getMessage());
-            pause = new Pause(Instant.now().plus(wait), Retries.next(backoff));
+            Instant now = Instant.now();
+            // None when the sink settled a row in this round.
+            Pause streak = standing.pause();
+            standing = new Standing(new Pause(streak == null ? now : streak.since(),
+                    streak == null ? 1 : streak.tries() + 1, status(failure), now.plus(wait), Retries.next(backoff)),
+                    standing.deliveredAt());
         }
+    }
+
+    /** The code and message of what ended a round, without its details and its cause. */
+    private static com.google.rpc.Status status(RuntimeException failure) {
+        Status status = switch (failure) {
+            case StatusRuntimeException answered -> answered.getStatus();
+            case Overdue overdue -> Status.DEADLINE_EXCEEDED.withDescription(overdue.getMessage());
+            default -> Status.INTERNAL.withDescription(failure.getMessage() == null
+                    ? failure.getClass().getSimpleName() : failure.getMessage());
+        };
+        String message = status.getDescription();
+        return com.google.rpc.Status.newBuilder().setCode(status.getCode().value())
+                .setMessage(message == null ? "" : message).build();
     }
 
     /** Delivers the due rows of the connections to one binding, on one stream opened at the first. */
@@ -426,7 +501,7 @@ final class SinkDeliveries implements AutoCloseable {
                             }
                             stream = new DeliverStream(assignment.sink().getEndpoint(), timeout(binding));
                         }
-                        deliverRow(stream, row, binding, secrets);
+                        deliverRow(worker, stream, row, binding, secrets);
                     }
                     token = page.getNextPageToken();
                 } while (!token.isEmpty() && !worker.superseded(assignment));
@@ -457,7 +532,7 @@ final class SinkDeliveries implements AutoCloseable {
     }
 
     /** Sends one row and records the outcome; a failure that is not the row's ends the binding's round. */
-    private void deliverRow(DeliverStream stream, Asset row, SinkBinding binding, Any secrets) {
+    private void deliverRow(Worker worker, DeliverStream stream, Asset row, SinkBinding binding, Any secrets) {
         Optional<Delivery> delivery = withPayload(stream.nextId(), row, binding, secrets);
         if (delivery.isEmpty()) {
             return;
@@ -473,19 +548,26 @@ final class SinkDeliveries implements AutoCloseable {
             fail(sent, binding, (GrpcTransport.messageTooLarge(e.getStatus())
                     ? "the delivery is larger than the sink accepts: "
                     : "the Deliver stream failed: ") + e.getStatus().getCode() + ": " + e.getStatus().getDescription());
+            worker.lift();
             return;
         }
         switch (answer.getOutcomeCase()) {
-            case ACK -> record(sent, binding, answer.getAck());
+            case ACK -> {
+                record(sent, binding, answer.getAck());
+                worker.delivered();
+            }
             case ERROR -> {
                 StatusRuntimeException error = StatusProto.toStatusRuntimeException(answer.getError());
                 if (Retries.retryable(error.getStatus())) {
                     throw error;
                 }
                 fail(sent, binding, error.getStatus().getCode() + ": " + answer.getError().getMessage());
+                worker.lift();
             }
-            default -> fail(sent, binding, "the sink answered delivery " + answer.getDeliveryId()
-                    + " with no outcome");
+            default -> {
+                fail(sent, binding, "the sink answered delivery " + answer.getDeliveryId() + " with no outcome");
+                worker.lift();
+            }
         }
     }
 
@@ -555,9 +637,8 @@ final class SinkDeliveries implements AutoCloseable {
         Connectors.Resolved connection = connectors.saved(row.getRef().getConnectionId());
         EntityRecorder.Source source = new EntityRecorder.Source(connection.registration(),
                 row.getRef().getConnectionId(), "delivery-" + UUID.randomUUID(), Any.getDefaultInstance());
-        Instant now = Instant.now();
         Change.Builder change = Change.newBuilder().setChangeId(source.runId())
-                .setOccurredAt(Timestamp.newBuilder().setSeconds(now.getEpochSecond()).setNanos(now.getNano()));
+                .setOccurredAt(timestamp(Instant.now()));
         try {
             Entity entity = fetched(connection, row, binding);
             List<EntityRecorder.Recorded> recorded = recorder.record(source,

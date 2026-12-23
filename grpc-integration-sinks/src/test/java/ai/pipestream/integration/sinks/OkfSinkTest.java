@@ -8,6 +8,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.tuple;
 
 import ai.pipestream.integration.sinks.v1.FilesystemSinkSettings;
+import ai.pipestream.integration.sinks.v1.OkfArchives;
 import ai.pipestream.integration.sinks.v1.OkfSinkSettings;
 import ai.pipestream.integration.v1.Change;
 import ai.pipestream.integration.v1.ChangeOperation;
@@ -34,6 +35,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.stream.Stream;
@@ -203,6 +205,28 @@ class OkfSinkTest {
         }
     }
 
+    /** The pages in the zip and the pages in the WARC, which each lists by path. */
+    private List<List<String>> archivedPages() throws IOException {
+        String page = "urn:okf:0.2:";
+        return List.of(zipped().stream().filter(path -> path.startsWith("pages/P")).toList(),
+                warc().stream().filter(record -> record.type().equals("conversion"))
+                        .map(record -> record.targetUri().substring(page.length())).toList());
+    }
+
+    /** The archives that are in the store. */
+    private List<String> archives() {
+        return Stream.of("bundle.zip", "bundle.warc.gz").filter(file -> Files.exists(bundle().resolve(file)))
+                .toList();
+    }
+
+    private void archives(OkfArchives archives) {
+        settings = settings.toBuilder().setArchives(archives).build();
+    }
+
+    private void archiveInterval(long seconds) {
+        settings = settings.toBuilder().setArchiveInterval(seconds(seconds)).build();
+    }
+
     private List<String> tree() throws IOException {
         Path tree = bundle().resolve("okf");
         try (Stream<Path> files = Files.walk(tree)) {
@@ -354,14 +378,27 @@ class OkfSinkTest {
                 settings.toBuilder().setMaxDelay(seconds(Long.MAX_VALUE)).build(),
                 settings.toBuilder().setFirstRetry(seconds(0)).build(),
                 settings.toBuilder().setMaxRetry(seconds(0)).clearFirstRetry().build(),
-                settings.toBuilder().setFirstRetry(seconds(41)).build())) {
+                settings.toBuilder().setFirstRetry(seconds(41)).build(),
+                settings.toBuilder().setArchiveInterval(seconds(0)).build(),
+                settings.toBuilder().setArchiveInterval(seconds(-1)).build(),
+                settings.toBuilder().setArchiveInterval(seconds(Long.MAX_VALUE)).build())) {
             assertThat(sink.deliver(request("d1", bad, change(UPSERT, ref("page", "P1"), 1)))).as("%s", bad)
                     .singleElement().satisfies(answer -> assertThat(answer.getError().getCode()).isEqualTo(INVALID));
         }
         OkfBinding binding = OkfBinding.of(Any.pack(settings("out").toBuilder().clearQuiet().clearMaxDelay()
                 .clearFirstRetry().clearMaxRetry().build()), Any.getDefaultInstance());
         assertThat(binding.timing()).isEqualTo(new BundleSchedule.Timing(Duration.ofSeconds(30),
-                Duration.ofMinutes(10), Duration.ofSeconds(10), Duration.ofMinutes(15)));
+                Duration.ofMinutes(10), Duration.ofSeconds(10), Duration.ofMinutes(15), Duration.ZERO));
+    }
+
+    @Test
+    void archivesTheSinkDoesNotKnowAreInvalid() throws Exception {
+        settings = settings.toBuilder().setArchivesValue(99).build();
+
+        DeliverResponse answer = deliver(ref("page", "P1"), 1);
+
+        assertThat(answer.getError().getCode()).isEqualTo(INVALID);
+        assertThat(answer.getError().getMessage()).contains("settings.archives");
     }
 
     @Test
@@ -559,5 +596,264 @@ class OkfSinkTest {
 
         assertThat(one).startsWith("bundles/fake/").isNotEqualTo(two);
         assertThat(two).isEqualTo("bundles/fake/a_b");
+    }
+
+    @Test
+    void withoutAnIntervalTheArchivesFollowEveryWrite() throws Exception {
+        List<String> pages = new ArrayList<>();
+        for (int i = 1; i <= 3; i++) {
+            deliver(ref("page", "P" + i), i);
+            writeQuiet();
+
+            pages.add("pages/P" + i + ".md");
+            assertThat(archivedPages()).containsExactly(pages, pages);
+        }
+    }
+
+    @Test
+    void withAnIntervalTheTreeChangesAtOnceAndTheArchivesWhenItEnds() throws Exception {
+        archiveInterval(3600);
+        deliver(ref("page", "P1"), 1);
+        writeQuiet();
+        List<String> first = List.of("pages/P1.md");
+        assertThat(archivedPages()).as("the first write").containsExactly(first, first);
+
+        deliver(ref("page", "P2"), 2);
+        writeQuiet();
+        deliver(ref("page", "P3"), 3);
+        writeQuiet();
+        assertThat(tree()).contains("pages/P1.md", "pages/P2.md", "pages/P3.md");
+        assertThat(archivedPages()).containsExactly(first, first);
+
+        writes = 0;
+        clock.advance(Duration.ofSeconds(3600 - 61));
+        okf.writeDue();
+        assertThat(writes).as("a second before the interval ends").isZero();
+        clock.advance(Duration.ofSeconds(1));
+        okf.writeDue();
+
+        List<String> all = List.of("pages/P1.md", "pages/P2.md", "pages/P3.md");
+        assertThat(archivedPages()).containsExactly(all, all);
+        clock.advance(Duration.ofHours(2));
+        okf.writeDue();
+        assertThat(writes).as("nothing is left to write").isEqualTo(1);
+    }
+
+    @Test
+    void aChangeThatIsNotQuietWhenTheIntervalEndsIsWrittenWithTheArchives() throws Exception {
+        archiveInterval(100);
+        deliver(ref("page", "P1"), 1);
+        writeQuiet();
+        deliver(ref("page", "P2"), 2);
+        writeQuiet();
+        clock.advance(Duration.ofSeconds(60));
+        deliver(ref("page", "P3"), 3);
+
+        clock.advance(Duration.ofSeconds(29));
+        okf.writeDue();
+        assertThat(tree()).doesNotContain("pages/P3.md");
+        assertThat(archivedPages().getFirst()).containsExactly("pages/P1.md");
+        clock.advance(Duration.ofSeconds(1));
+        okf.writeDue();
+
+        List<String> all = List.of("pages/P1.md", "pages/P2.md", "pages/P3.md");
+        assertThat(tree()).contains("pages/P3.md");
+        assertThat(archivedPages()).containsExactly(all, all);
+    }
+
+    @Test
+    void theWaitOfTheArchivesOutlivesACrash() throws Exception {
+        archiveInterval(3600);
+        deliver(ref("page", "P1"), 1);
+        writeQuiet();
+        deliver(ref("page", "P2"), 2);
+        writeQuiet();
+        Files.writeString(bundle().resolve("okf/pages/P2.md"), "as the tree was written");
+        clock.advance(Duration.ofSeconds(1800));
+
+        crash();
+        okf.writeDue();
+        assertThat(archivedPages().getFirst()).as("the interval has not ended").containsExactly("pages/P1.md");
+        clock.advance(Duration.ofSeconds(3600 - 1800 - 31));
+        okf.writeDue();
+        assertThat(archivedPages().getFirst()).containsExactly("pages/P1.md");
+        clock.advance(Duration.ofSeconds(1));
+        okf.writeDue();
+
+        List<String> all = List.of("pages/P1.md", "pages/P2.md");
+        assertThat(archivedPages()).containsExactly(all, all);
+        assertThat(concept("P2")).as("the tree is left").isEqualTo("as the tree was written");
+    }
+
+    @Test
+    void onlyTheArchivesTheSettingNamesAreWritten() throws Exception {
+        Map<OkfArchives, List<String>> written = Map.of(
+                OkfArchives.OKF_ARCHIVES_UNSPECIFIED, List.of("bundle.zip", "bundle.warc.gz"),
+                OkfArchives.OKF_ARCHIVES_ZIP_AND_WARC, List.of("bundle.zip", "bundle.warc.gz"),
+                OkfArchives.OKF_ARCHIVES_ZIP, List.of("bundle.zip"),
+                OkfArchives.OKF_ARCHIVES_WARC, List.of("bundle.warc.gz"),
+                OkfArchives.OKF_ARCHIVES_NONE, List.of());
+        for (OkfArchives choice : OkfArchives.values()) {
+            if (choice == OkfArchives.UNRECOGNIZED) {
+                continue;
+            }
+            settings = settings("out-" + choice).toBuilder().setArchives(choice).build();
+            deliver(ref("page", "P1"), 1);
+            writes = 0;
+            writeQuiet();
+
+            Path at = root.resolve("out-" + choice).resolve("bundles/fake/conn-1");
+            assertThat(at.resolve("okf/index.md")).isNotEmptyFile();
+            try (Stream<Path> files = Files.list(at)) {
+                assertThat(files.map(file -> file.getFileName().toString()).filter(name -> !name.equals("okf")))
+                        .as("%s", choice).containsExactlyInAnyOrderElementsOf(written.get(choice));
+            }
+            clock.advance(Duration.ofHours(1));
+            okf.writeDue();
+            assertThat(writes).as("nothing is left to write with %s", choice).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void anArchiveSwitchedOffIsDeletedAndTheOtherWaitsForItsInterval() throws Exception {
+        archiveInterval(3600);
+        deliver(ref("page", "P1"), 1);
+        writeQuiet();
+
+        archives(OkfArchives.OKF_ARCHIVES_ZIP);
+        deliver(ref("page", "P2"), 2);
+        writeQuiet();
+        assertThat(archives()).containsExactly("bundle.zip");
+        assertThat(zipped()).doesNotContain("pages/P2.md");
+        clock.advance(Duration.ofSeconds(3600 - 30));
+        okf.writeDue();
+        assertThat(zipped()).contains("pages/P2.md");
+        assertThat(archives()).containsExactly("bundle.zip");
+
+        archives(OkfArchives.OKF_ARCHIVES_NONE);
+        deliver(ref("page", "P3"), 3);
+        writeQuiet();
+        assertThat(archives()).isEmpty();
+        assertThat(tree()).contains("pages/P3.md");
+    }
+
+    @Test
+    void anArchiveSwitchedOnIsWrittenWithTheNextWrite() throws Exception {
+        archiveInterval(3600);
+        archives(OkfArchives.OKF_ARCHIVES_WARC);
+        deliver(ref("page", "P1"), 1);
+        writeQuiet();
+        assertThat(archives()).containsExactly("bundle.warc.gz");
+
+        archives(OkfArchives.OKF_ARCHIVES_ZIP_AND_WARC);
+        deliver(ref("page", "P2"), 2);
+        writeQuiet();
+        List<String> both = List.of("pages/P1.md", "pages/P2.md");
+        assertThat(archivedPages()).containsExactly(both, both);
+
+        archives(OkfArchives.OKF_ARCHIVES_NONE);
+        deliver(ref("page", "P3"), 3);
+        writeQuiet();
+        archives(OkfArchives.OKF_ARCHIVES_ZIP);
+        deliver(ref("page", "P4"), 4);
+        writeQuiet();
+        assertThat(archives()).containsExactly("bundle.zip");
+        assertThat(zipped()).contains("pages/P3.md", "pages/P4.md");
+    }
+
+    @Test
+    void aFailedArchiveIsTriedAgainWhateverTheInterval() throws Exception {
+        archiveInterval(3600);
+        deliver(ref("page", "P1"), 1);
+        writeQuiet();
+        Path warc = bundle().resolve("bundle.warc.gz");
+        Files.delete(warc);
+        Path obstacle = Files.createDirectories(warc.resolve("x"));
+        deliver(ref("page", "P2"), 2);
+        clock.advance(Duration.ofSeconds(3600));
+        writes = 0;
+        okf.writeDue();
+        for (int wait : new int[] {10, 20}) {
+            assertThat(concept("P2")).contains("Page P2");
+            clock.advance(Duration.ofSeconds(wait - 1));
+            okf.writeDue();
+            clock.advance(Duration.ofSeconds(1));
+            okf.writeDue();
+        }
+        assertThat(writes).as("the first try and one after each wait").isEqualTo(3);
+        Files.delete(obstacle);
+        Files.delete(warc);
+
+        clock.advance(Duration.ofSeconds(40));
+        okf.writeDue();
+
+        List<String> both = List.of("pages/P1.md", "pages/P2.md");
+        assertThat(archivedPages()).containsExactly(both, both);
+    }
+
+    @Test
+    void anArchiveThatCannotBeDeletedIsTriedAgain() throws Exception {
+        deliver(ref("page", "P1"), 1);
+        writeQuiet();
+        Path zip = bundle().resolve("bundle.zip");
+        Files.delete(zip);
+        Path obstacle = Files.createDirectories(zip.resolve("x"));
+        archives(OkfArchives.OKF_ARCHIVES_NONE);
+        deliver(ref("page", "P2"), 2);
+        writeQuiet();
+        assertThat(tree()).contains("pages/P2.md");
+        assertThat(archives()).containsExactly("bundle.zip", "bundle.warc.gz");
+        clock.advance(Duration.ofSeconds(10));
+        okf.writeDue();
+        assertThat(writes).as("the first write, the failed one and its next try").isEqualTo(3);
+        Files.delete(obstacle);
+
+        crash();
+        okf.writeDue();
+
+        assertThat(archives()).isEmpty();
+    }
+
+    @Test
+    void anArchiveOfAWriteThatFailedIsDeletedWhenItIsSwitchedOff() throws Exception {
+        archives(OkfArchives.OKF_ARCHIVES_NONE);
+        deliver(ref("page", "P1"), 1);
+        writeQuiet();
+        Path warc = bundle().resolve("bundle.warc.gz");
+        Path obstacle = Files.createDirectories(warc.resolve("x"));
+        archives(OkfArchives.OKF_ARCHIVES_ZIP_AND_WARC);
+        deliver(ref("page", "P2"), 2);
+        writeQuiet();
+        assertThat(zipped()).as("written before the WARC failed").contains("pages/P2.md");
+        Files.delete(obstacle);
+        Files.delete(warc);
+
+        archives(OkfArchives.OKF_ARCHIVES_NONE);
+        deliver(ref("page", "P3"), 3);
+        writeQuiet();
+
+        assertThat(archives()).isEmpty();
+    }
+
+    @Test
+    void archivesAtANewPlaceAreWrittenWithItsTree() throws Exception {
+        archiveInterval(3600);
+        deliver(ref("page", "P1"), 1);
+        writeQuiet();
+        settings = settings("moved").toBuilder().setArchiveInterval(seconds(3600)).build();
+        deliver(ref("page", "P2"), 2);
+        writeQuiet();
+
+        Path moved = root.resolve("moved/bundles/fake/conn-1");
+        assertThat(moved.resolve("bundle.zip")).isNotEmptyFile();
+        assertThat(moved.resolve("bundle.warc.gz")).isNotEmptyFile();
+
+        settings = settings("out");
+        archives(OkfArchives.OKF_ARCHIVES_NONE);
+        deliver(ref("page", "P3"), 3);
+        writeQuiet();
+        assertThat(tree()).contains("pages/P1.md", "pages/P2.md", "pages/P3.md");
+        assertThat(archives()).as("what an earlier write left at the place").isEmpty();
+        assertThat(moved.resolve("bundle.zip")).as("the place it moved from").isNotEmptyFile();
     }
 }

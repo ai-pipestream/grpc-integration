@@ -94,17 +94,33 @@ message KafkaSinkSecrets {
   map<string, string> properties = 1;
 }
 
+// The archives of a bundle, each one file that holds the whole bundle.
+enum OkfArchives {
+  // Zero value; treated as OKF_ARCHIVES_ZIP_AND_WARC.
+  OKF_ARCHIVES_UNSPECIFIED = 0;
+  // bundle.zip and bundle.warc.gz.
+  OKF_ARCHIVES_ZIP_AND_WARC = 1;
+  // bundle.zip alone: the concept tree.
+  OKF_ARCHIVES_ZIP = 2;
+  // bundle.warc.gz alone: the resources and their concepts by URI.
+  OKF_ARCHIVES_WARC = 3;
+  // No archive: the concept tree is all that is written.
+  OKF_ARCHIVES_NONE = 4;
+}
+
 // Settings of the OKF sink (sink_id "okf"). It maps each delivered entity
 // with the OKF rules of its connector, keeps the latest entry of each
 // entity and brings one OKF v0.2 bundle per connection up to date (the
-// concept tree under okf/, bundle.zip and bundle.warc.gz) at
+// concept tree under okf/ and the `archives` beside it) at
 // {prefix}/{connector_id}/{connection_id} in its store. A deleted entity
 // stays in the bundle as a deprecated concept until another entity takes its
 // path. A bundle is written once deliveries for its connection have been
 // quiet for `quiet`, or have kept coming for `max_delay`; the tree's changed
-// files are written one by one, and all of them when `store` changes. A
-// write that fails is tried again after `first_retry`, and after twice the
-// last wait each time it fails again, up to `max_retry`.
+// files are written one by one, and all of them when `store` changes. The
+// archives follow the tree, each written as a whole, or wait for
+// `archive_interval` to end. A write that fails is tried again after
+// `first_retry`, and after twice the last wait each time it fails again, up
+// to `max_retry`.
 message OkfSinkSettings {
   // Where the bundles are written. Required.
   oneof store {
@@ -126,6 +142,16 @@ message OkfSinkSettings {
   // shorter than first_retry. Unset = 15 minutes, or first_retry when that is
   // longer.
   google.protobuf.Duration max_retry = 6;
+  // The archives that are written. A change of it takes effect when a
+  // connection's bundle is next written: an archive no longer named is
+  // deleted from the store, and when one is added all that are named are
+  // written, whatever `archive_interval` is.
+  OkfArchives archives = 7;
+  // The shortest time between two writes of a bundle's archives; more than
+  // zero. Archives that are behind their tree are written when it ends, or
+  // with the bundle's next write when a change is waiting for that. Unset = no
+  // minimum: they are written each time the bundle is.
+  google.protobuf.Duration archive_interval = 8;
 }
 
 // Secrets of the OKF sink.

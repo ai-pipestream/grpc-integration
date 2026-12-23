@@ -1,6 +1,7 @@
 package ai.pipestream.integration.sinks;
 
 import ai.pipestream.integration.catalog.SecretSeal;
+import ai.pipestream.integration.sinks.v1.OkfArchives;
 import ai.pipestream.integration.sinks.v1.OkfSinkSecrets;
 import ai.pipestream.integration.sinks.v1.OkfSinkSettings;
 import ai.pipestream.integration.v1.EntityRef;
@@ -16,6 +17,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -26,8 +28,9 @@ import java.util.Map;
  *
  * <p>Every change of a bundle gives it the next version, which the entry
  * that changed carries too. A bundle has the version its tree was last
- * brought up to, at which place, and the version of everything written of
- * it; what is newer is unwritten. Whatever a method kept is on disk when it
+ * brought up to, at which place, the archives that may be beside the tree
+ * and when they were written, and the version of everything written of it;
+ * what is newer is unwritten. Whatever a method kept is on disk when it
  * returns. One process at a time uses a database.
  */
 final class OkfState implements AutoCloseable {
@@ -54,6 +57,8 @@ final class OkfState implements AutoCloseable {
           version INTEGER NOT NULL DEFAULT 0,
           tree_version INTEGER NOT NULL DEFAULT 0,
           tree_place BLOB,
+          archives INTEGER NOT NULL DEFAULT 0,
+          archives_at TEXT,
           written_version INTEGER NOT NULL DEFAULT 0,
           UNIQUE (binding_id, connector_id, connection_id)
         )
@@ -327,7 +332,8 @@ final class OkfState implements AutoCloseable {
             try {
                 reader.setAutoCommit(false);
                 try (PreparedStatement statement = prepare(reader, """
-                        SELECT bundle_id, version, tree_version, tree_place, written_version, settings, sealed_secrets
+                        SELECT bundle_id, version, tree_version, tree_place, archives, archives_at, written_version,
+                          settings, sealed_secrets
                         FROM okf_bundles JOIN okf_bindings USING (binding_id)
                         WHERE binding_id = ? AND connector_id = ? AND connection_id = ?
                         """, bundle.bindingId(), bundle.connectorId(), bundle.connectionId());
@@ -335,8 +341,11 @@ final class OkfState implements AutoCloseable {
                     if (!found.next()) {
                         throw new SQLException("nothing is kept of bundle " + bundle);
                     }
+                    String archivesAt = found.getString(6);
                     return new OkfSnapshot(reader, found.getLong(1), found.getLong(2), found.getLong(3),
-                            found.getBytes(4), found.getLong(5), binding(found.getBytes(6), found.getBytes(7)));
+                            found.getBytes(4), OkfArchives.forNumber(found.getInt(5)),
+                            archivesAt == null ? null : Instant.parse(archivesAt), found.getLong(7),
+                            binding(found.getBytes(8), found.getBytes(9)));
                 }
             } catch (SQLException | IOException | RuntimeException e) {
                 reader.close();
@@ -348,7 +357,8 @@ final class OkfState implements AutoCloseable {
     }
 
     /**
-     * Notes that the tree of a bundle was brought up to a snapshot.
+     * Notes that the tree of a bundle was brought up to a snapshot, beside the
+     * archives the snapshot found.
      *
      * @param snapshot the snapshot
      * @throws IOException when the database cannot keep it
@@ -357,23 +367,47 @@ final class OkfState implements AutoCloseable {
         this.<Void, RuntimeException>transact("keep what was written", () -> {
             update("UPDATE okf_bundles SET tree_version = ?, tree_place = ? WHERE bundle_id = ?", snapshot.version(),
                     snapshot.binding().place(), snapshot.id());
+            archives(snapshot.id(), snapshot.archives(), snapshot.archivesAt());
             update("DELETE FROM okf_removed WHERE bundle_id = ? AND version <= ?", snapshot.id(), snapshot.version());
             return null;
         });
     }
 
     /**
-     * Notes that everything of a snapshot was written.
+     * Notes that no archives but those the snapshot's binding names can be
+     * beside its tree from here on.
      *
      * @param snapshot the snapshot
+     * @param at when those were written, or {@code null} when they are to be written now
      * @throws IOException when the database cannot keep it
      */
-    void written(OkfSnapshot snapshot) throws IOException {
+    void archivesLeft(OkfSnapshot snapshot, Instant at) throws IOException {
+        this.<Void, RuntimeException>transact("keep which archives there are", () -> {
+            archives(snapshot.id(), snapshot.binding().settings().getArchives(), at);
+            return null;
+        });
+    }
+
+    /**
+     * Notes that everything of a snapshot was written, the archives its
+     * binding names last.
+     *
+     * @param snapshot the snapshot
+     * @param at when they were written
+     * @throws IOException when the database cannot keep it
+     */
+    void written(OkfSnapshot snapshot, Instant at) throws IOException {
         this.<Void, RuntimeException>transact("keep what was written", () -> {
+            archives(snapshot.id(), snapshot.binding().settings().getArchives(), at);
             update("UPDATE okf_bundles SET written_version = ? WHERE bundle_id = ?", snapshot.version(),
                     snapshot.id());
             return null;
         });
+    }
+
+    private void archives(long bundleId, OkfArchives archives, Instant at) throws SQLException {
+        update("UPDATE okf_bundles SET archives = ?, archives_at = ? WHERE bundle_id = ?", archives.getNumber(),
+                at == null ? null : at.toString(), bundleId);
     }
 
     /**

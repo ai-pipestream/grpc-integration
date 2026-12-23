@@ -20,7 +20,7 @@ public interface WatchSource {
         START,
         /** The poll interval passed. */
         TIMER,
-        /** The full pass interval passed. */
+        /** A scope's full sweep is due by the full pass interval, so the pass is given nothing for the scope. */
         FULL_INTERVAL,
         /** An upstream event asked for a pass before the poll interval passed. */
         REQUESTED
@@ -28,11 +28,16 @@ public interface WatchSource {
 
     /**
      * Runs one pass. The next pass of the stream starts from the cursors its
-     * scope markers and its {@code pass_completed} carry.
+     * scope markers and its {@code pass_completed} carry, without those of
+     * the scopes whose full sweep is due by then. An empty cursor in the
+     * {@code pass_completed} starts its scope over: the next pass is given
+     * nothing for it and its marker is dated again.
      *
-     * @param since the cursors to start from; a scope with none is swept in full; empty for a full pass
+     * @param since the cursors to start from, none of them empty; a scope with none is swept in full
      * @param trigger why the pass runs
-     * @param send takes every event of the pass but its {@code pass_completed}
+     * @param send takes every event of the pass but its {@code pass_completed}; the stream sets
+     *     {@code full_sweep_at} on the marker of a scope whose full sweep was due and on one with
+     *     {@code reswept}, and clears it on any other, which may be one of a scope that has no cursor
      * @param ended true once the stream has ended and the pass should stop
      * @return the pass's {@code pass_completed}; the stream numbers and sends it
      * @throws Exception when the pass fails, which ends the stream

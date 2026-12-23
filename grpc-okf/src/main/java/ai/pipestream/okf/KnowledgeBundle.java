@@ -19,24 +19,43 @@ import java.util.zip.GZIPOutputStream;
 
 /**
  * Writes the entries of a bundle to an output store: the OKF tree under
- * {@code okf/}, the tree as {@code bundle.zip}, and the sibling WARC 1.1
- * archive {@code bundle.warc.gz}. Entries are read one at a time and every
- * file is streamed, so what is held in memory does not grow with the number
- * of entries or the size of a resource.
+ * {@code okf/} and, beside it, each {@link Archive} asked for. Entries are
+ * read one at a time and every file is streamed, so what is held in memory
+ * does not grow with the number of entries or the size of a resource.
  */
 public final class KnowledgeBundle {
 
     /** Directory of the OKF tree. */
     public static final String TREE = "okf";
-    /** The tree as one archive. */
-    public static final String ZIP = "bundle.zip";
-    /** The resources and their markdown as one archive. */
-    public static final String WARC = "bundle.warc.gz";
     /** The collection page, in the tree and in the WARC. */
     static final String COLLECTION = "collection.html";
 
     private static final String MARKDOWN = "text/markdown; charset=utf-8";
     private static final String HTML = "text/html; charset=utf-8";
+
+    /** One file that holds every entry of a bundle, beside its tree. */
+    public enum Archive {
+        /** The tree as a zip, {@code bundle.zip}. */
+        ZIP("bundle.zip"),
+        /** The resources and their markdown as a WARC 1.1 archive, {@code bundle.warc.gz}. */
+        WARC("bundle.warc.gz");
+
+        private final String file;
+
+        Archive(String file) {
+            this.file = file;
+        }
+
+        /**
+         * Where the archive of a bundle is.
+         *
+         * @param prefix the bundle's store prefix, or blank
+         * @return its key
+         */
+        public String key(String prefix) {
+            return ObjectKeys.under(prefix, file);
+        }
+    }
 
     private final OkfBundleInfo info;
     private final String generatedBy;
@@ -88,16 +107,18 @@ public final class KnowledgeBundle {
     }
 
     /**
-     * Writes the zip and the WARC of every entry at {@code {prefix}/bundle.zip}
-     * and {@code {prefix}/bundle.warc.gz}, each replaced as a whole.
+     * Writes an archive of every entry, replaced as a whole.
      *
+     * @param archive the archive
      * @param store destination
      * @param prefix store prefix, or blank
-     * @throws IOException if a write fails
+     * @throws IOException if the write fails
      */
-    public void writeArchives(OutputStore store, String prefix) throws IOException {
-        store.put(new OutputObject(ObjectKeys.under(prefix, ZIP), this::zip, "application/zip"));
-        store.put(new OutputObject(ObjectKeys.under(prefix, WARC), this::warc, "application/gzip"));
+    public void writeArchive(Archive archive, OutputStore store, String prefix) throws IOException {
+        store.put(switch (archive) {
+            case ZIP -> new OutputObject(archive.key(prefix), this::zip, "application/zip");
+            case WARC -> new OutputObject(archive.key(prefix), this::warc, "application/gzip");
+        });
     }
 
     private void zip(OutputStream out) throws IOException {

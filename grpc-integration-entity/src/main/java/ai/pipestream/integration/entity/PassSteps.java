@@ -13,11 +13,13 @@ import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
 import ai.pipestream.integration.v1.MarkAssetSeenRequest;
 import ai.pipestream.integration.v1.PassCompleted;
 import ai.pipestream.integration.v1.PutCheckpointRequest;
+import ai.pipestream.integration.v1.PutCheckpointResponse;
 import ai.pipestream.integration.v1.Run;
 import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.ScopeCursor;
 import ai.pipestream.integration.v1.WatchRunResponse;
-import java.util.ArrayList;
+import com.google.protobuf.Timestamp;
+import java.time.Instant;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -26,11 +28,17 @@ import java.util.Map;
 /**
  * The ledger steps of a pass, shared by Extract and watch runs: BeginPass,
  * recording each change, marking the row of an entity error seen,
- * reconciling what the pass listed in full and merging its cursors into the
- * checkpoint, for a scope whose marker carries a cursor at the marker and for
- * the rest at the end of the pass. Every frame is appended to the run's log;
- * counts and merged cursors go to the run and to the pass. Where a pass began
- * and its scope markers are kept in the run store.
+ * reconciling at each scope marker what it listed in full and merging the
+ * pass's cursors into the checkpoint, a marker's at the marker and those of
+ * the pass_completed at the end of the pass. A marker the pass reconciles
+ * that reports a full sweep ({@code full_sweep_at}, {@code reswept}) dates
+ * its scope: its time is merged as the scope's {@code full_sweep_at}, with
+ * the marker's cursor or, when it carries none, beside the cursor stored
+ * for the scope. Any other cursor keeps the time stored for its scope, and
+ * an empty one of the pass_completed removes the scope's entry. Every frame
+ * is appended to the run's log; counts and merged entries go to the run and
+ * to the pass. Where a pass began and its scope markers are kept in the run
+ * store.
  */
 final class PassSteps {
 
@@ -38,8 +46,8 @@ final class PassSteps {
     enum Reconciling {
         /** Every marker. */
         EVERY_MARKER,
-        /** Every marker when the pass turns out to be full, which its pass_completed tells. */
-        MARKERS_OF_A_FULL_PASS,
+        /** The markers of the scopes a watch stream swept in full, which carry {@code full_sweep_at}. */
+        FULL_SWEEP_MARKERS,
         /** No other marker. */
         RESWEPT_SCOPES_ONLY
     }
@@ -53,9 +61,7 @@ final class PassSteps {
         private final Reconciling reconciling;
         private final long begin;
         private final Map<String, Long> counts = new LinkedHashMap<>();
-        /** The markers that are reconciled, and their cursors merged, at the end of the pass. */
-        private final List<ScopeCompleted> waiting = new ArrayList<>();
-        /** The cursors merged so far, by scope. */
+        /** The entries merged so far, by scope. */
         private final Map<EntityRef, ScopeCursor> cursors = new LinkedHashMap<>();
         private int errors;
         private int reconciled;
@@ -115,9 +121,9 @@ final class PassSteps {
         }
 
         /**
-         * The cursors of the pass merged into the checkpoint so far, the last one of each scope.
+         * The entries of the pass merged into the checkpoint so far, the last one of each scope.
          *
-         * @return the cursors
+         * @return the entries
          */
         Collection<ScopeCursor> cursors() {
             return cursors.values();
@@ -169,16 +175,17 @@ final class PassSteps {
     }
 
     /**
-     * The cursors a run that has recorded no whole pass opens its connector
-     * stream from: those its start asked for, or with {@code resume} every
-     * stored cursor of the connection, and, for each scope the run has
-     * merged a cursor of, what the checkpoint holds now, which is nothing
-     * once the scope's row was deleted.
+     * The checkpoint entries a run that has recorded no whole pass opens its
+     * connector stream from: those its start asked for, or with
+     * {@code resume} every stored entry of the connection, and, for each
+     * scope the run has merged an entry of, what the checkpoint holds now,
+     * which is nothing once the scope's row was deleted or the connector
+     * started the scope over.
      *
      * @param run the run
      * @param asked the cursors of its request, which override {@code resume}
      * @param resume whether the request starts from the stored checkpoint
-     * @return the cursors; empty = in full
+     * @return the entries; empty = in full
      */
     List<ScopeCursor> since(Run run, List<ScopeCursor> asked, boolean resume) {
         List<ScopeCursor> stored = stored(run.getConnectionId());
@@ -200,11 +207,24 @@ final class PassSteps {
     }
 
     /**
-     * The stored cursors of a connection, whatever scopes a run names: the
-     * connector uses those of what it reads.
+     * The entries an Extract stream is sent, of those a run opens from: all
+     * but the ones that hold no cursor and only date their scope's full
+     * sweep.
+     *
+     * @param since the entries the run opens from
+     * @return the entries with a cursor, and those with neither a cursor nor a time
+     */
+    static List<ScopeCursor> withoutTimesAlone(List<ScopeCursor> since) {
+        return since.stream().filter(cursor -> !cursor.getCursor().isEmpty() || !cursor.hasFullSweepAt()).toList();
+    }
+
+    /**
+     * The stored checkpoint entries of a connection, whatever scopes a run
+     * names: the connector uses those of what it reads. An entry with an
+     * empty cursor only dates the full sweep of its scope.
      *
      * @param connectionId the connection
-     * @return the cursors
+     * @return the entries
      */
     List<ScopeCursor> stored(String connectionId) {
         return ledger.getCheckpoint(GetCheckpointRequest.newBuilder()
@@ -258,11 +278,11 @@ final class PassSteps {
     }
 
     /**
-     * Logs a scope marker and keeps it under the pass's id. When the marker
-     * carries a cursor, it is reconciled if the pass reconciles it, then its
-     * cursor is merged into the checkpoint and the run is stored. A marker
-     * with no cursor waits for {@link #complete}, and so does one whose
-     * reconcile depends on the pass being full.
+     * Logs a scope marker and keeps it under the pass's id, reconciles it if
+     * the pass reconciles it, merges into the checkpoint the cursor it
+     * carries and, when the pass reconciles it and it reports a full sweep,
+     * the time of that sweep, and stores the run. A marker with neither
+     * merges nothing.
      *
      * @param pass the pass, whose changes before the marker are recorded
      * @param marker the marker
@@ -271,43 +291,34 @@ final class PassSteps {
     boolean marker(Pass pass, ScopeCompleted marker) {
         log.store().addMarker(pass.passRunId(), marker);
         frame(pass.run, ExtractEvent.newBuilder().setScopeCompleted(marker).build());
-        if (marker.getCursor().isEmpty() || undecided(pass, marker)) {
-            pass.waiting.add(marker);
-            return true;
+        ScopeCursor.Builder entry = ScopeCursor.newBuilder().setCursor(marker.getCursor());
+        if (marker.hasScope()) {
+            entry.setScope(marker.getScope());
         }
-        reconcile(pass, marker, pass.reconciling == Reconciling.EVERY_MARKER);
-        boolean whole = merge(pass, List.of(cursor(marker)));
+        if (reconcile(pass, marker)) {
+            if (marker.hasFullSweepAt()) {
+                entry.setFullSweepAt(marker.getFullSweepAt());
+            } else if (marker.getReswept()) {
+                entry.setFullSweepAt(marker.hasCompletedAt() ? marker.getCompletedAt() : now());
+            }
+        }
+        boolean whole = marker.getCursor().isEmpty() && !entry.hasFullSweepAt() || merge(pass, List.of(entry.build()));
         log.store().put(pass.run.snapshot());
         return whole;
     }
 
-    /** True when only the pass_completed tells whether the marker is reconciled. */
-    private static boolean undecided(Pass pass, ScopeCompleted marker) {
-        return pass.reconciling == Reconciling.MARKERS_OF_A_FULL_PASS && !marker.getReswept()
-                && !MarkerReconciler.listed(pass.source.registration(), marker).isEmpty();
-    }
-
     /**
-     * Ends a pass: reconciles the markers that waited for its end, then
-     * merges their cursors and those of its pass_completed into the
-     * checkpoint; of two cursors of one scope the pass_completed's counts.
+     * Ends a pass: merges the cursors of its pass_completed into the
+     * checkpoint, where one replaces the cursor a marker carried for its
+     * scope and keeps its time, and an empty one removes the scope's entry.
      *
      * @param pass the pass
      * @param completed its pass_completed
      * @return false when the merge left a scope out, because its row was deleted since the pass began
      */
     boolean complete(Pass pass, PassCompleted completed) {
-        boolean every = pass.reconciling == Reconciling.EVERY_MARKER
-                || pass.reconciling == Reconciling.MARKERS_OF_A_FULL_PASS && completed.getFull();
-        List<ScopeCursor> cursors = new ArrayList<>();
-        for (ScopeCompleted marker : pass.waiting) {
-            reconcile(pass, marker, every);
-            if (!marker.getCursor().isEmpty()) {
-                cursors.add(cursor(marker));
-            }
-        }
-        cursors.addAll(completed.getCursorsList());
-        return merge(pass, byScope(cursors).values());
+        return merge(pass, byScope(completed.getCursorsList()).values().stream()
+                .map(cursor -> cursor.toBuilder().clearFullSweepAt().build()).toList());
     }
 
     /**
@@ -320,34 +331,57 @@ final class PassSteps {
         log.append(run.runId(), WatchRunResponse.newBuilder().setConnector(event));
     }
 
-    /** Reconciles the kinds a marker listed in full when every marker is reconciled or its scope was reswept. */
-    private void reconcile(Pass pass, ScopeCompleted marker, boolean every) {
+    /**
+     * Reconciles the kinds a marker listed in full when the pass reconciles the marker.
+     *
+     * @return true when the pass reconciles the marker, whether or not it listed a kind in full
+     */
+    private boolean reconcile(Pass pass, ScopeCompleted marker) {
+        if (!reconciles(pass.reconciling, marker)) {
+            return false;
+        }
         ConnectorRegistration registration = pass.source.registration();
         List<String> listed = MarkerReconciler.listed(registration, marker);
-        if (listed.isEmpty() || !every && !marker.getReswept()) {
-            return;
+        if (listed.isEmpty()) {
+            return true;
         }
         int deleted = reconciler.reconcile(registration, new RunStore.Pass(pass.passRunId(),
                 pass.source.connectionId(), pass.begin, List.of(marker)), marker, listed);
         pass.reconciled += deleted;
         pass.run.update(builder -> builder.setReconciled(builder.getReconciled() + deleted));
+        return true;
+    }
+
+    /** True when a pass that reconciles these markers reconciles this one. */
+    private static boolean reconciles(Reconciling reconciling, ScopeCompleted marker) {
+        return marker.getReswept() || switch (reconciling) {
+            case EVERY_MARKER -> true;
+            case FULL_SWEEP_MARKERS -> marker.hasFullSweepAt();
+            case RESWEPT_SCOPES_ONLY -> false;
+        };
     }
 
     /**
-     * Merges cursors of a pass into the stored checkpoint and keeps those
-     * stored with the pass and the run.
+     * Merges entries of a pass into the stored checkpoint and keeps them as
+     * stored with the pass and the run; one the merge removed, as sent.
      *
      * @return false when a scope was left out
      */
     private boolean merge(Pass pass, Collection<ScopeCursor> cursors) {
-        List<EntityRef> skipped = ledgerWrite.putCheckpoint(PutCheckpointRequest.newBuilder()
+        Map<EntityRef, ScopeCursor> merging = new LinkedHashMap<>();
+        cursors.forEach(cursor -> merging.put(cursor.getScope(), cursor));
+        PutCheckpointResponse put = ledgerWrite.putCheckpoint(PutCheckpointRequest.newBuilder()
                 .setBeginPosition(pass.begin).setCheckpoint(Checkpoint.newBuilder()
                         .setConnectionId(pass.source.connectionId()).setRunId(pass.passRunId())
-                        .addAllCursors(cursors)).build()).getSkippedScopesList();
-        apply(pass.cursors, cursors, skipped);
+                        .addAllCursors(merging.values())).build());
+        List<EntityRef> skipped = put.getSkippedScopesList();
+        for (ScopeCursor stored : put.getCheckpoint().getCursorsList()) {
+            merging.computeIfPresent(stored.getScope(), (scope, sent) -> stored);
+        }
+        apply(pass.cursors, merging.values(), skipped);
         pass.run.update(builder -> {
             Map<EntityRef, ScopeCursor> merged = byScope(builder.getCursorsList());
-            apply(merged, cursors, skipped);
+            apply(merged, merging.values(), skipped);
             builder.clearCursors().addAllCursors(merged.values());
         });
         return skipped.isEmpty();
@@ -367,12 +401,8 @@ final class PassSteps {
         return byScope;
     }
 
-    /** The cursor a marker carries, for its scope; connection-wide for the connection-level marker. */
-    private static ScopeCursor cursor(ScopeCompleted marker) {
-        ScopeCursor.Builder cursor = ScopeCursor.newBuilder().setCursor(marker.getCursor());
-        if (marker.hasScope()) {
-            cursor.setScope(marker.getScope());
-        }
-        return cursor.build();
+    private static Timestamp now() {
+        Instant now = Instant.now();
+        return Timestamp.newBuilder().setSeconds(now.getEpochSecond()).setNanos(now.getNano()).build();
     }
 }
