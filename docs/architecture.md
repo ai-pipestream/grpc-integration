@@ -100,7 +100,13 @@ rows a sink binding has still to receive are read by row version
 which the ledger last found none due for the binding. The core delivers
 each binding on a worker of its own and cancels a delivery its sink does
 not answer within the binding's `delivery_timeout`; the `Fetch` of an entity
-whose envelope is lost has the same deadline.
+whose envelope is lost has the same deadline. A failure that says nothing
+about the row (such a deadline, `UNAVAILABLE`, `RESOURCE_EXHAUSTED`, a refused
+call token) pauses the binding, which is tried again after a growing wait. The
+worker keeps in memory how its binding stands: the time of the last row the
+sink acknowledged and, while paused, when the tries began to fail, how many
+have, the last failure and the time of the next try.
+`EntityService.ListSinkBindingStates` answers it; a restart clears it.
 
 One call at a time has the ledger. A call with many rows to read or to
 change (`ListAssets`, the snapshot of `Watch`, `DeleteAsset`, `Reconcile`,

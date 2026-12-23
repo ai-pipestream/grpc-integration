@@ -6,10 +6,13 @@ import static ai.pipestream.integration.entity.WritingConnector.upsert;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import ai.pipestream.integration.v1.Asset;
+import ai.pipestream.integration.v1.DeliveryState;
 import ai.pipestream.integration.v1.GetAssetRequest;
+import ai.pipestream.integration.v1.ListSinkBindingStatesRequest;
 import ai.pipestream.integration.v1.PutSinkBindingRequest;
 import ai.pipestream.integration.v1.RegisterSinkRequest;
 import ai.pipestream.integration.v1.SinkBinding;
+import ai.pipestream.integration.v1.SinkBindingState;
 import ai.pipestream.server.GrpcTransport;
 import com.google.protobuf.Any;
 import com.google.protobuf.Duration;
@@ -69,6 +72,12 @@ class CallTokenRefusedTest {
         return core.ledger.getAsset(GetAssetRequest.newBuilder().setRef(ref("page", "P1")).build()).getAsset();
     }
 
+    /** How the core lists the binding. */
+    private SinkBindingState state() {
+        return core.stub.listSinkBindingStates(ListSinkBindingStatesRequest.newBuilder().addBindingIds("b1").build())
+                .getStates(0);
+    }
+
     /** Waits until a condition holds, failing after 30 seconds. */
     private static void await(String what, BooleanSupplier condition) throws InterruptedException {
         long deadline = System.nanoTime() + java.time.Duration.ofSeconds(30).toNanos();
@@ -85,6 +94,10 @@ class CallTokenRefusedTest {
         core.service.deliveries().deliverDue();
 
         assertThat(core.service.deliveries().backoff("b1")).isPresent();
+        SinkBindingState paused = state();
+        assertThat(paused.getState()).isEqualTo(DeliveryState.DELIVERY_STATE_PAUSED);
+        assertThat(paused.getPause().getLastFailure().getCode()).isEqualTo(Status.Code.UNAUTHENTICATED.value());
+        assertThat(paused.getPause().getLastFailure().getMessage()).isNotBlank().doesNotContain("core-token");
         assertThat(sink.received).isEmpty();
         assertThat(row().getDeliveriesList()).isEmpty();
 
@@ -97,6 +110,9 @@ class CallTokenRefusedTest {
             assertThat(entry.getFailedRowVersion()).isZero();
         });
         assertThat(sink.received).hasSize(1);
+        await("the binding no longer paused", () -> !state().hasPause());
+        assertThat(state().getState()).isEqualTo(DeliveryState.DELIVERY_STATE_DELIVERING);
+        assertThat(state().hasLastDeliveredAt()).isTrue();
     }
 
     @Test

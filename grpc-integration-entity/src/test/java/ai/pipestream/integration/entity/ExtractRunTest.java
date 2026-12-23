@@ -253,6 +253,9 @@ class ExtractRunTest {
         assertThat(first.getRunsList()).extracting(Run::getRunId).containsExactly(ids.get(2), ids.get(1));
         assertThat(second.getRunsList()).extracting(Run::getRunId).containsExactly(ids.get(0));
         assertThat(second.getNextPageToken()).isEmpty();
+        assertThat(core.stub.listRuns(ListRunsRequest.newBuilder().setPageSize(Integer.MAX_VALUE)
+                .setPageToken(first.getNextPageToken()).build()).getRunsList()).extracting(Run::getRunId)
+                .containsExactly(ids.get(0));
         assertThat(core.stub.listRuns(ListRunsRequest.newBuilder().setState(RunState.RUN_STATE_FAILED).build())
                 .getRunsList()).isEmpty();
         assertThatThrownBy(() -> run("run-missing")).hasMessageContaining("NOT_FOUND");

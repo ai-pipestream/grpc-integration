@@ -19,6 +19,7 @@ import ai.pipestream.integration.v1.CreateConnectionRequest;
 import ai.pipestream.integration.v1.DeliverRequest;
 import ai.pipestream.integration.v1.DeliverResponse;
 import ai.pipestream.integration.v1.DeliveryAck;
+import ai.pipestream.integration.v1.DeliveryState;
 import ai.pipestream.integration.v1.DescribeRequest;
 import ai.pipestream.integration.v1.DescribeResponse;
 import ai.pipestream.integration.v1.DescribeSinkRequest;
@@ -38,6 +39,7 @@ import ai.pipestream.integration.v1.LedgerServiceGrpc;
 import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.ListConnectorsRequest;
+import ai.pipestream.integration.v1.ListSinkBindingStatesRequest;
 import ai.pipestream.integration.v1.PassCompleted;
 import ai.pipestream.integration.v1.ProbeConnectionRequest;
 import ai.pipestream.integration.v1.ProbeRequest;
@@ -48,6 +50,7 @@ import ai.pipestream.integration.v1.RegisterSinkRequest;
 import ai.pipestream.integration.v1.Run;
 import ai.pipestream.integration.v1.RunState;
 import ai.pipestream.integration.v1.SinkBinding;
+import ai.pipestream.integration.v1.SinkBindingState;
 import ai.pipestream.integration.v1.SinkDescriptor;
 import ai.pipestream.integration.v1.SinkServiceGrpc;
 import ai.pipestream.integration.v1.StartExtractRequest;
@@ -89,6 +92,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -116,6 +120,7 @@ class IntegrationHostTest {
     private final List<ProbeRequest> probed = new CopyOnWriteArrayList<>();
     private final BlockingQueue<DeliverRequest> delivered = new LinkedBlockingQueue<>();
     private volatile List<ExtractEvent> extracted = List.of();
+    private volatile String sinkFailure = "";
     private final String key = randomKey();
     private Server source;
     private String endpoint;
@@ -124,7 +129,8 @@ class IntegrationHostTest {
      * A connector and a sink that describe themselves with Duration settings
      * and Timestamp secrets. The connector's kind page carries a BytesValue;
      * Extract streams {@link #extracted} through the size guard. The sink
-     * keeps every delivery and acks it.
+     * keeps every delivery and acks it, or answers UNAVAILABLE while
+     * {@link #sinkFailure} is set.
      */
     @BeforeEach
     void startSource() throws Exception {
@@ -173,6 +179,13 @@ class IntegrationHostTest {
                         return new StreamObserver<>() {
                             @Override
                             public void onNext(DeliverRequest request) {
+                                String failure = sinkFailure;
+                                if (!failure.isEmpty()) {
+                                    observer.onNext(DeliverResponse.newBuilder()
+                                            .setDeliveryId(request.getDeliveryId()).setError(unavailable(failure))
+                                            .build());
+                                    return;
+                                }
                                 delivered.add(request);
                                 observer.onNext(DeliverResponse.newBuilder().setDeliveryId(request.getDeliveryId())
                                         .setAck(DeliveryAck.newBuilder().setReceipt("kept")).build());
@@ -377,6 +390,53 @@ class IntegrationHostTest {
         assertThat(delivery).isNotNull();
         assertThat(delivery.getSerializedSize()).isGreaterThan(6 * MIB);
         assertThat(delivery.getChange().getEntity().getPayload().equals(page.getPayload())).isTrue();
+    }
+
+    private static com.google.rpc.Status unavailable(String message) {
+        return com.google.rpc.Status.newBuilder().setCode(Status.Code.UNAVAILABLE.value()).setMessage(message).build();
+    }
+
+    /** Waits until the core lists the bound sink's binding in a state a test waits for, at most 30 seconds. */
+    private static SinkBindingState listed(ManagedChannel channel, Predicate<SinkBindingState> reached)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (true) {
+            List<SinkBindingState> states = EntityServiceGrpc.newBlockingStub(channel)
+                    .listSinkBindingStates(ListSinkBindingStatesRequest.getDefaultInstance()).getStatesList();
+            assertThat(states).extracting(SinkBindingState::getBindingId).containsExactly("files-conn-1");
+            if (reached.test(states.getFirst())) {
+                return states.getFirst();
+            }
+            assertThat(System.nanoTime()).as("waiting for another state than " + states).isLessThan(deadline);
+            Thread.sleep(10);
+        }
+    }
+
+    @Test
+    void aBindingIsListedAsPausedWhileItsSinkIsUnavailableAndAsDeliveringOnceItTakesTheRow() throws Exception {
+        ManagedChannel channel = channel(host("", "", ""));
+        registerAndConnect(channel);
+        bindTheSink(channel);
+        sinkFailure = "disk full";
+        recordedAt(channel, "P1");
+
+        SinkBindingState paused = listed(channel, SinkBindingState::hasPause);
+
+        assertThat(paused.getState()).isEqualTo(DeliveryState.DELIVERY_STATE_PAUSED);
+        assertThat(paused.hasLastDeliveredAt()).isFalse();
+        assertThat(paused.getPause().getFailedTries()).isPositive();
+        assertThat(paused.getPause().getLastFailure()).isEqualTo(unavailable("disk full"));
+
+        sinkFailure = "";
+        SinkBindingState delivering = listed(channel, SinkBindingState::hasLastDeliveredAt);
+
+        assertThat(delivered).hasSize(1);
+        assertThat(delivering.getState()).isEqualTo(DeliveryState.DELIVERY_STATE_DELIVERING);
+        assertThat(delivering.hasPause()).isFalse();
+        assertThatThrownBy(() -> EntityServiceGrpc.newBlockingStub(channel).listSinkBindingStates(
+                ListSinkBindingStatesRequest.newBuilder().addBindingIds("nope").build()))
+                .isInstanceOfSatisfying(StatusRuntimeException.class, refused -> assertThat(refused.getStatus()
+                        .getCode()).isEqualTo(Status.Code.NOT_FOUND));
     }
 
     @Test

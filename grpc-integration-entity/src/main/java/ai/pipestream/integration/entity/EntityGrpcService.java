@@ -39,6 +39,8 @@ import ai.pipestream.integration.v1.ListHooksRequest;
 import ai.pipestream.integration.v1.ListHooksResponse;
 import ai.pipestream.integration.v1.ListRunsRequest;
 import ai.pipestream.integration.v1.ListRunsResponse;
+import ai.pipestream.integration.v1.ListSinkBindingStatesRequest;
+import ai.pipestream.integration.v1.ListSinkBindingStatesResponse;
 import ai.pipestream.integration.v1.MapEntityRequest;
 import ai.pipestream.integration.v1.MapEntityResponse;
 import ai.pipestream.integration.v1.ProbeConnectionRequest;
@@ -92,7 +94,8 @@ import java.util.function.Function;
  * {@code ReadContent} streams the content bytes of a recorded revision, named
  * by the revision or by the claim check in its Content.reference; it runs no
  * hook, and a hook may call it. Once started, the recorded rows are delivered
- * to the sinks bound in the catalog.
+ * to the sinks bound in the catalog, and {@code ListSinkBindingStates} lists
+ * how the deliveries to each binding stand since then.
  */
 public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImplBase implements AutoCloseable {
 
@@ -558,6 +561,17 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         try {
             HookChain.refuseReentry("InvokeEntityAction");
             customActions.invoke(request, observer);
+            observer.onCompleted();
+        } catch (RuntimeException e) {
+            EntityErrors.fail(observer, e);
+        }
+    }
+
+    @Override
+    public void listSinkBindingStates(ListSinkBindingStatesRequest request,
+            StreamObserver<ListSinkBindingStatesResponse> observer) {
+        try {
+            observer.onNext(BindingStatePages.page(SinkBindings.all(catalog), deliveries::state, request));
             observer.onCompleted();
         } catch (RuntimeException e) {
             EntityErrors.fail(observer, e);

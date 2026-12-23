@@ -294,6 +294,51 @@ message ExtractCompleted {
   int64 passes = 8;
 }
 
+// Whether the core delivers to a sink binding.
+enum DeliveryState {
+  // Zero value; never answered.
+  DELIVERY_STATE_UNSPECIFIED = 0;
+  // Not paused: the rows due for the binding are delivered.
+  DELIVERY_STATE_DELIVERING = 1;
+  // Paused: the last try failed for a reason that says nothing about the
+  // row it was for. The rows stay due, and the binding is tried again after
+  // a wait.
+  DELIVERY_STATE_PAUSED = 2;
+}
+
+// Why a binding is paused and when it is tried again. A try sends the rows
+// due for the binding, until none is left or a failure pauses the binding.
+// A streak of failed tries ends when the sink settles a row (acknowledges
+// it or fails it for good) or a try ends without a failure.
+message DeliveryPause {
+  // When the first try of the current streak failed.
+  google.protobuf.Timestamp first_failure_at = 1;
+  // When the binding is tried next. In the past while that try is in
+  // progress and has not ended the streak.
+  google.protobuf.Timestamp next_try_at = 2;
+  // How many tries of the current streak have failed, at least 1.
+  int32 failed_tries = 3;
+  // What the last try failed with, code and message without details: the
+  // status of the call to the sink, or of another call the delivery needed;
+  // DEADLINE_EXCEEDED when the sink, or the connector's Fetch, did not
+  // answer within SinkBinding.delivery_timeout.
+  google.rpc.Status last_failure = 4;
+}
+
+// How deliveries to one sink binding stand.
+message SinkBindingState {
+  // The binding.
+  string binding_id = 1;
+  // Whether it is delivered to. A binding the core has not begun to deliver
+  // to is DELIVERING.
+  DeliveryState state = 2;
+  // The pause it is in; set when state is PAUSED.
+  DeliveryPause pause = 3;
+  // When its sink last acknowledged a row; unset when it has acknowledged
+  // none since the core started.
+  google.protobuf.Timestamp last_delivered_at = 4;
+}
+
 // The per-entity facade.
 service EntityService {
   // Actions available on one entity (or one kind), hooks included.
@@ -378,6 +423,14 @@ service EntityService {
   // recorded like an Extract change (POST hooks on EXTRACT, sinks), with
   // Change.self_write set by the usual rule against the stored receipt.
   rpc InvokeEntityAction(InvokeEntityActionRequest) returns (stream InvokeEntityActionResponse);
+
+  // How deliveries to the sink bindings stand, in binding_id order,
+  // paginated: which bindings are paused, since when, why and until when,
+  // and when each last delivered a row. NOT_FOUND when the catalog holds no
+  // binding of a named id. The state is the core process's own, kept in
+  // memory: it starts empty after a restart, with every binding DELIVERING
+  // and without a last delivery.
+  rpc ListSinkBindingStates(ListSinkBindingStatesRequest) returns (ListSinkBindingStatesResponse);
 }
 
 // Request to list actions on one entity or kind.
@@ -846,4 +899,22 @@ message InvokeEntityActionResponse {
     // A hook finished.
     HookOutcome hook = 4;
   }
+}
+
+// Which sink bindings to list. Empty lists every binding.
+message ListSinkBindingStatesRequest {
+  // The bindings; empty = every binding the catalog holds.
+  repeated string binding_ids = 1;
+  // Page size; 0 = server default.
+  int32 page_size = 2;
+  // Token from the previous page; empty = first page.
+  string page_token = 3;
+}
+
+// One page of sink binding states.
+message ListSinkBindingStatesResponse {
+  // The states, in binding_id order.
+  repeated SinkBindingState states = 1;
+  // Token for the next page; empty when this is the last.
+  string next_page_token = 2;
 }

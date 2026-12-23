@@ -75,7 +75,10 @@ stored transform to one recorded revision through protomolt's CEL mapper
 and projection and record the derived entities with their lineage;
 write receipts are stored on the ledger,
 and the changes a custom action answers or a run reads are recorded
-there, and delivered to the sinks bound in the catalog). `grpc-integration-host` is the core process that serves all of
+there, and delivered to the sinks bound in the catalog;
+`ListSinkBindingStates` tells which of those bindings are paused, since
+when, why and until when, from the memory of the process).
+`grpc-integration-host` is the core process that serves all of
 them on one port, except `LedgerWriteService`, which only the process
 itself reaches; its catalog compiles every transform it stores with
 `CelTransformCompiler`. Both connectors serve `ConnectorService`. Connector payloads travel in it as
