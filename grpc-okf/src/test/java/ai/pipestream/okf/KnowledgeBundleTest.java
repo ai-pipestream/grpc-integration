@@ -29,7 +29,9 @@ class KnowledgeBundleTest {
         WrittenBundle written = new WrittenBundle();
         KnowledgeBundle bundle = bundle(new ListedEntries(List.of(page("pages/200.md", "Doc"))));
         bundle.writeTree(written, "conf/run");
-        bundle.writeArchives(written, "conf/run");
+        bundle.writeArchive(KnowledgeBundle.Archive.ZIP, written, "conf/run");
+        assertThat(written.files()).containsKey("conf/run/bundle.zip").doesNotContainKey("conf/run/bundle.warc.gz");
+        bundle.writeArchive(KnowledgeBundle.Archive.WARC, written, "conf/run");
 
         assertThat(written.files()).containsKeys("conf/run/okf/index.md", "conf/run/okf/pages/200.md",
                 "conf/run/okf/collection.html", "conf/run/bundle.zip", "conf/run/bundle.warc.gz");
@@ -248,7 +250,8 @@ class KnowledgeBundleTest {
         KnowledgeBundle bundle = bundle(new ExpiringEntries(count, 10_000));
 
         bundle.writeTree(store, "");
-        bundle.writeArchives(store, "");
+        bundle.writeArchive(KnowledgeBundle.Archive.ZIP, store, "");
+        bundle.writeArchive(KnowledgeBundle.Archive.WARC, store, "");
 
         assertThat(store.sizes).hasSize(count + 9);
         assertThat(store.sizes.get("okf/index.md")).isGreaterThan(5L * ChunkCheckingStore.LARGEST_WRITE);

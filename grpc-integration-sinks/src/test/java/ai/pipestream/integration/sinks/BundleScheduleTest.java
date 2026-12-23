@@ -15,7 +15,7 @@ import org.junit.jupiter.api.Test;
 class BundleScheduleTest {
 
     private static final BundleSchedule.Timing TIMING = new BundleSchedule.Timing(Duration.ofSeconds(30),
-            Duration.ofSeconds(300), Duration.ofSeconds(10), Duration.ofSeconds(60));
+            Duration.ofSeconds(300), Duration.ofSeconds(10), Duration.ofSeconds(60), Duration.ZERO);
     private static final OkfBundleId ONE = new OkfBundleId("b", "c", "1");
     private static final OkfBundleId TWO = new OkfBundleId("b", "c", "2");
     private static final OkfBinding BINDING = new OkfBinding(OkfSinkSettings.getDefaultInstance(),
@@ -60,10 +60,10 @@ class BundleScheduleTest {
         changed(ONE);
         assertThat(after(1000)).isEmpty();
 
-        schedule.written(ONE);
+        schedule.written(ONE, null);
 
         assertThat(after(0)).containsExactly(ONE);
-        schedule.written(ONE);
+        schedule.written(ONE, null);
         assertThat(after(1000)).isEmpty();
     }
 
@@ -91,7 +91,7 @@ class BundleScheduleTest {
         after(10);
         assertThat(schedule.failed(ONE, now)).hasSeconds(20);
         assertThat(after(20)).containsExactly(ONE);
-        schedule.written(ONE);
+        schedule.written(ONE, null);
 
         changed(ONE);
         assertThat(after(30)).containsExactly(ONE);
@@ -131,7 +131,49 @@ class BundleScheduleTest {
         schedule.found(ONE, BINDING, TIMING, now);
 
         assertThat(after(0)).containsExactly(ONE);
-        schedule.written(ONE);
+        schedule.written(ONE, null);
         assertThat(after(1000)).isEmpty();
+    }
+
+    @Test
+    void aBundleWhoseArchivesWaitIsDueOnceTheyMayBeWritten() {
+        changed(ONE);
+        assertThat(after(30)).containsExactly(ONE);
+        schedule.written(ONE, now.plusSeconds(100));
+
+        assertThat(after(99)).isEmpty();
+        assertThat(after(1)).containsExactly(ONE);
+        assertThat(after(1000)).as("being written").isEmpty();
+        schedule.written(ONE, null);
+        assertThat(after(1000)).isEmpty();
+    }
+
+    @Test
+    void changesOfABundleWhoseArchivesWaitAreDueAsAnyOther() {
+        changed(ONE);
+        after(30);
+        schedule.written(ONE, now.plusSeconds(100));
+        changed(ONE);
+        assertThat(after(29)).isEmpty();
+        assertThat(after(1)).as("before the archives").containsExactly(ONE);
+        schedule.written(ONE, now.plusSeconds(70));
+        now = now.plusSeconds(60);
+        changed(ONE);
+
+        assertThat(after(29)).as("the archives may be written, the changes are not quiet").isEmpty();
+        assertThat(after(1)).containsExactly(ONE);
+    }
+
+    @Test
+    void archivesThatFailWaitAsAnyFailedWrite() {
+        changed(ONE);
+        after(30);
+        schedule.written(ONE, now.plusSeconds(100));
+        assertThat(after(100)).containsExactly(ONE);
+
+        assertThat(schedule.failed(ONE, now)).hasSeconds(10);
+        assertThat(after(9)).isEmpty();
+        assertThat(after(1)).containsExactly(ONE);
+        assertThat(schedule.failed(ONE, now)).hasSeconds(20);
     }
 }

@@ -10,6 +10,7 @@ import ai.pipestream.integration.v1.Entity;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.SinkDescriptor;
 import ai.pipestream.okf.KnowledgeBundle;
+import ai.pipestream.okf.KnowledgeBundle.Archive;
 import ai.pipestream.okf.OkfEntries;
 import ai.pipestream.okf.OkfRules;
 import ai.pipestream.okf.v1.OkfContent;
@@ -42,9 +43,12 @@ import java.util.concurrent.TimeUnit;
  * <p>A delivery is acked once its entry is kept in the {@link OkfState}; an
  * entry the bundle could not hold, or whose path another entity has, is
  * refused with INVALID_ARGUMENT and nothing is kept of it. The bundle is
- * written from the state when the {@link BundleSchedule} says so, and what
- * the state holds unwritten when the sink starts is written then. The
- * receipt is where the bundle is written.
+ * written from the state when the {@link BundleSchedule} says so: first its
+ * tree, then the archives its binding names, or those once the binding's
+ * interval since their last write has ended. An archive the binding does not
+ * name is deleted. What the state holds unwritten when the sink starts is
+ * written then, its archives still held to their interval. The receipt is
+ * where the bundle is written.
  */
 final class OkfSink implements DeliverySink {
 
@@ -265,13 +269,14 @@ final class OkfSink implements DeliverySink {
     }
 
     private void write(OkfBundleId bundle) {
+        Instant archivesAt;
         try {
-            update(bundle);
+            archivesAt = update(bundle);
         } catch (SinkFailure | IOException | RuntimeException | Error e) {
             failed(bundle, e);
             return;
         }
-        schedule.written(bundle);
+        schedule.written(bundle, archivesAt);
     }
 
     private void failed(OkfBundleId bundle, Throwable failure) {
@@ -280,11 +285,15 @@ final class OkfSink implements DeliverySink {
                 + wait, failure);
     }
 
-    /** Brings the bundle up to what is kept of it now: first the tree, then the archives. */
-    private void update(OkfBundleId bundle) throws SinkFailure, IOException {
+    /**
+     * Brings the bundle up to what is kept of it now: first the tree, then the archives.
+     *
+     * @return when the archives may be written, or {@code null} when they are not left behind
+     */
+    private Instant update(OkfBundleId bundle) throws SinkFailure, IOException {
         try (OkfSnapshot snapshot = state.snapshot(bundle)) {
             if (!snapshot.behind()) {
-                return;
+                return null;
             }
             OkfRules connector = rules.get(bundle.connectorId());
             if (connector == null) {
@@ -299,10 +308,31 @@ final class OkfSink implements DeliverySink {
                     written.writeTree(target.store(), place);
                     state.treeWritten(snapshot);
                 }
-                written.writeArchives(target.store(), place);
-                state.written(snapshot);
+                return updateArchives(snapshot, written, target.store(), place);
             }
         }
+    }
+
+    /**
+     * Deletes the archives the binding does not name and writes those it names, unless its interval holds them back.
+     *
+     * @return when they may be written, or {@code null} when they are not left behind
+     */
+    private Instant updateArchives(OkfSnapshot snapshot, KnowledgeBundle written, OutputStore store, String place)
+            throws SinkFailure, IOException {
+        Instant wait = snapshot.archivesWait(clock.instant());
+        for (Archive dropped : snapshot.droppedArchives()) {
+            store.delete(dropped.key(place));
+        }
+        state.archivesLeft(snapshot, wait == null ? null : snapshot.archivesAt());
+        if (wait != null) {
+            return wait;
+        }
+        for (Archive archive : snapshot.binding().archives()) {
+            written.writeArchive(archive, store, place);
+        }
+        state.written(snapshot, clock.instant());
+        return null;
     }
 
     private static String place(OutputTarget target, OkfBundleId bundle) {

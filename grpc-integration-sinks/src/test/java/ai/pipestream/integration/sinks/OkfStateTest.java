@@ -7,11 +7,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import ai.pipestream.integration.catalog.AesGcmSeal;
 import ai.pipestream.integration.sinks.v1.FilesystemSinkSettings;
+import ai.pipestream.integration.sinks.v1.OkfArchives;
 import ai.pipestream.integration.sinks.v1.OkfSinkSecrets;
 import ai.pipestream.integration.sinks.v1.OkfSinkSettings;
 import ai.pipestream.integration.sinks.v1.S3SinkSecrets;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.okf.CatalogEntry;
+import ai.pipestream.okf.KnowledgeBundle.Archive;
 import ai.pipestream.okf.MeasuredContent;
 import ai.pipestream.okf.v1.OkfConcept;
 import ai.pipestream.okf.v1.OkfEntry;
@@ -26,6 +28,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -44,6 +47,7 @@ class OkfStateTest {
     private static final OkfBinding BINDING = new OkfBinding(OkfSinkSettings.newBuilder()
             .setFilesystem(FilesystemSinkSettings.newBuilder().setDirectory("/out")).build(),
             OkfSinkSecrets.newBuilder().setS3(S3SinkSecrets.newBuilder().setSecretAccessKey("open-sesame")).build());
+    private static final Instant AT = Instant.parse("2026-12-16T12:00:00.123456789Z");
     private static final EntityRef P1 = ref("page", "P1");
     private static final EntityRef P2 = ref("page", "P2");
 
@@ -128,7 +132,7 @@ class OkfStateTest {
             assertThat(state.unwritten()).containsOnlyKeys(BUNDLE);
             keep(P2, "pages/P2.md", "P2 again");
             assertThat(titles(snapshot)).as("as it was when it was taken").containsExactly("P1", "P2");
-            state.written(snapshot);
+            state.written(snapshot, AT);
         }
 
         assertThat(state.unwritten()).as("what changed after the snapshot").containsOnlyKeys(BUNDLE);
@@ -136,7 +140,7 @@ class OkfStateTest {
             assertThat(changed(snapshot)).containsExactly("pages/P2.md");
             assertThat(titles(snapshot)).containsExactly("P1", "P2 again");
             state.treeWritten(snapshot);
-            state.written(snapshot);
+            state.written(snapshot, AT);
         }
         assertThat(state.unwritten()).isEmpty();
         try (OkfSnapshot snapshot = state.snapshot(BUNDLE)) {
@@ -151,7 +155,7 @@ class OkfStateTest {
         keep(P2, "pages/P2.md", "P2");
         try (OkfSnapshot snapshot = state.snapshot(BUNDLE)) {
             state.treeWritten(snapshot);
-            state.written(snapshot);
+            state.written(snapshot, AT);
         }
         OkfBinding slower = new OkfBinding(BINDING.settings().toBuilder().setQuiet(
                 Duration.newBuilder().setSeconds(99)).build(), BINDING.secrets());
@@ -166,6 +170,78 @@ class OkfStateTest {
 
         try (OkfSnapshot snapshot = state.snapshot(BUNDLE)) {
             assertThat(changed(snapshot)).containsExactlyInAnyOrder("pages/P1.md", "pages/P2.md");
+        }
+    }
+
+    private static OkfBinding archives(OkfArchives archives, int directory) {
+        return new OkfBinding(OkfSinkSettings.newBuilder().setFilesystem(FilesystemSinkSettings.newBuilder()
+                .setDirectory("/out-" + directory)).setArchives(archives)
+                .setArchiveInterval(Duration.newBuilder().setSeconds(60)).build(), BINDING.secrets());
+    }
+
+    /** What is found of the bundle after a change delivered with a binding, by a process started again. */
+    private OkfSnapshot changedWith(OkfBinding binding) throws Exception {
+        state.keep(BUNDLE, binding, P1, entry("pages/P1.md", "P1"), false, null);
+        state.close();
+        state = OkfState.open(url(), seal());
+        return state.snapshot(BUNDLE);
+    }
+
+    @Test
+    void archivesWaitForTheIntervalSinceTheirLastWrite() throws Exception {
+        OkfBinding both = archives(OkfArchives.OKF_ARCHIVES_UNSPECIFIED, 1);
+        try (OkfSnapshot snapshot = changedWith(both)) {
+            assertThat(snapshot.archivesWait(AT)).as("never written").isNull();
+            state.treeWritten(snapshot);
+            state.written(snapshot, AT);
+        }
+
+        try (OkfSnapshot snapshot = changedWith(both)) {
+            assertThat(snapshot.archivesWait(AT)).isEqualTo(AT.plusSeconds(60));
+            assertThat(snapshot.archivesWait(AT.plusSeconds(60).minusNanos(1))).isEqualTo(AT.plusSeconds(60));
+            assertThat(snapshot.archivesWait(AT.plusSeconds(60))).isNull();
+            assertThat(snapshot.archivesWait(AT.minusSeconds(1))).as("a clock that was set back").isNull();
+            state.treeWritten(snapshot);
+        }
+        assertThat(state.unwritten()).as("the archives wait").containsOnlyKeys(BUNDLE);
+
+        try (OkfSnapshot snapshot = changedWith(both)) {
+            assertThat(snapshot.archivesWait(AT)).as("the tree written meanwhile").isEqualTo(AT.plusSeconds(60));
+            state.archivesLeft(snapshot, null);
+        }
+        try (OkfSnapshot snapshot = changedWith(both)) {
+            assertThat(snapshot.archivesWait(AT)).as("a write that did not end").isNull();
+        }
+        try (OkfSnapshot snapshot = changedWith(BINDING)) {
+            assertThat(snapshot.archivesWait(AT)).as("no interval").isNull();
+        }
+    }
+
+    @Test
+    void aBundleKnowsWhichArchivesToDropAtItsPlace() throws Exception {
+        try (OkfSnapshot snapshot = changedWith(archives(OkfArchives.OKF_ARCHIVES_WARC, 1))) {
+            assertThat(snapshot.droppedArchives()).as("a place nothing is known of").containsExactly(Archive.ZIP);
+            state.treeWritten(snapshot);
+            state.written(snapshot, AT);
+        }
+        try (OkfSnapshot snapshot = changedWith(archives(OkfArchives.OKF_ARCHIVES_NONE, 1))) {
+            assertThat(snapshot.droppedArchives()).containsExactly(Archive.WARC);
+            assertThat(snapshot.archivesWait(AT)).as("none is left to wait").isNull();
+            state.written(snapshot, AT);
+        }
+        assertThat(state.unwritten()).isEmpty();
+        try (OkfSnapshot snapshot = changedWith(archives(OkfArchives.OKF_ARCHIVES_ZIP, 1))) {
+            assertThat(snapshot.droppedArchives()).isEmpty();
+            assertThat(snapshot.archivesWait(AT)).as("the zip was not written yet").isNull();
+            state.written(snapshot, AT);
+        }
+
+        try (OkfSnapshot snapshot = changedWith(archives(OkfArchives.OKF_ARCHIVES_NONE, 2))) {
+            assertThat(snapshot.droppedArchives()).as("another place").containsExactly(Archive.ZIP, Archive.WARC);
+            state.treeWritten(snapshot);
+        }
+        try (OkfSnapshot snapshot = changedWith(archives(OkfArchives.OKF_ARCHIVES_NONE, 2))) {
+            assertThat(snapshot.droppedArchives()).as("not dropped yet").containsExactly(Archive.ZIP, Archive.WARC);
         }
     }
 

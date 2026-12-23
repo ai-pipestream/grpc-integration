@@ -40,7 +40,9 @@ public class WrittenBundle implements OutputStore {
         WrittenBundle written = new WrittenBundle();
         KnowledgeBundle bundle = new KnowledgeBundle(info, generatedBy, at, new ListedEntries(entries));
         bundle.writeTree(written, "");
-        bundle.writeArchives(written, "");
+        for (KnowledgeBundle.Archive archive : KnowledgeBundle.Archive.values()) {
+            bundle.writeArchive(archive, written, "");
+        }
         return written;
     }
 
@@ -85,7 +87,8 @@ public class WrittenBundle implements OutputStore {
     /** The files in {@code bundle.zip} by path. */
     public Map<String, byte[]> zip() throws IOException {
         Map<String, byte[]> found = new TreeMap<>();
-        try (ZipInputStream in = new ZipInputStream(new ByteArrayInputStream(files.get(KnowledgeBundle.ZIP)))) {
+        try (ZipInputStream in = new ZipInputStream(new ByteArrayInputStream(
+                files.get(KnowledgeBundle.Archive.ZIP.key(""))))) {
             for (ZipEntry entry = in.getNextEntry(); entry != null; entry = in.getNextEntry()) {
                 found.put(entry.getName(), in.readAllBytes());
             }
@@ -95,7 +98,8 @@ public class WrittenBundle implements OutputStore {
 
     /** The records in {@code bundle.warc.gz}. */
     public List<WarcParse.Record> warc() throws IOException {
-        try (GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(files.get(KnowledgeBundle.WARC)))) {
+        try (GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(
+                files.get(KnowledgeBundle.Archive.WARC.key(""))))) {
             return WarcParse.parse(in.readAllBytes());
         }
     }

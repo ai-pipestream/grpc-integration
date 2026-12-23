@@ -1,7 +1,9 @@
 package ai.pipestream.integration.sinks;
 
+import ai.pipestream.integration.sinks.v1.OkfArchives;
 import ai.pipestream.okf.BundleEntries;
 import ai.pipestream.okf.CatalogEntry;
+import ai.pipestream.okf.KnowledgeBundle.Archive;
 import ai.pipestream.okf.MeasuredContent;
 import ai.pipestream.okf.OkfEntries;
 import ai.pipestream.okf.v1.OkfEntry;
@@ -11,7 +13,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Instant;
 import java.util.Arrays;
+import java.util.Set;
 
 /**
  * The entries of a bundle as they were when the snapshot was taken, read
@@ -26,6 +30,8 @@ final class OkfSnapshot implements BundleEntries, AutoCloseable {
     private final long id;
     private final long version;
     private final long treeVersion;
+    private final OkfArchives archives;
+    private final Instant archivesAt;
     private final long writtenVersion;
     private final OkfBinding binding;
 
@@ -43,15 +49,20 @@ final class OkfSnapshot implements BundleEntries, AutoCloseable {
      * @param version the bundle's version
      * @param treeVersion the version its tree was brought up to
      * @param treePlace where that tree is, or {@code null} when there is none
+     * @param archives the archives that may be beside that tree
+     * @param archivesAt when they were written, or {@code null} when they are to be written at once
      * @param writtenVersion the version everything of it was written at
      * @param binding the binding last delivered to
      */
-    OkfSnapshot(Connection db, long id, long version, long treeVersion, byte[] treePlace, long writtenVersion,
-            OkfBinding binding) {
+    OkfSnapshot(Connection db, long id, long version, long treeVersion, byte[] treePlace, OkfArchives archives,
+            Instant archivesAt, long writtenVersion, OkfBinding binding) {
         this.db = db;
         this.id = id;
         this.version = version;
-        this.treeVersion = Arrays.equals(treePlace, binding.place()) ? treeVersion : 0;
+        boolean moved = !Arrays.equals(treePlace, binding.place());
+        this.treeVersion = moved ? 0 : treeVersion;
+        this.archives = moved ? OkfArchives.OKF_ARCHIVES_UNSPECIFIED : archives;
+        this.archivesAt = moved ? null : archivesAt;
         this.writtenVersion = writtenVersion;
         this.binding = binding;
     }
@@ -74,6 +85,40 @@ final class OkfSnapshot implements BundleEntries, AutoCloseable {
     /** Whether the tree at the binding's place lacks a change. */
     boolean treeBehind() {
         return treeVersion < version;
+    }
+
+    /** The archives that may be at the binding's place; both when nothing was written there yet. */
+    OkfArchives archives() {
+        return archives;
+    }
+
+    /** When the archives at the binding's place were written; null when they are to be written at once. */
+    Instant archivesAt() {
+        return archivesAt;
+    }
+
+    /** The archives that may be at the binding's place and that the binding does not name. */
+    Set<Archive> droppedArchives() {
+        Set<Archive> dropped = OkfBinding.archives(archives);
+        dropped.removeAll(binding.archives());
+        return dropped;
+    }
+
+    /**
+     * How long the archives wait for the binding's interval. None wait when
+     * one of them was not written yet.
+     *
+     * @param now the time
+     * @return when they may be written, or {@code null} when that is now
+     * @throws SinkFailure when the binding's times cannot be used
+     */
+    Instant archivesWait(Instant now) throws SinkFailure {
+        Set<Archive> named = binding.archives();
+        if (archivesAt == null || named.isEmpty() || !OkfBinding.archives(archives).containsAll(named)) {
+            return null;
+        }
+        Instant end = archivesAt.plus(binding.timing().archiveInterval());
+        return now.isBefore(archivesAt) || !now.isBefore(end) ? null : end;
     }
 
     /** Whether anything of the bundle lacks a change. */

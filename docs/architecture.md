@@ -156,8 +156,9 @@ on.
 
 The OKF sink keeps what it has accepted in its own SQLite database
 (`OkfState`): the latest entry of each entity, the bytes of its resource in
-1 MiB chunks, each binding's settings and sealed secrets, and the version
-each bundle was last written at. A delivery is acknowledged when its
+1 MiB chunks, each binding's settings and sealed secrets, the version each
+bundle was last written at, and which archives it may have in the store and
+when they were written. A delivery is acknowledged when its
 transaction has committed. Path rules are checked before it and collisions
 in it, so a kept entry can always be written.
 
@@ -165,7 +166,11 @@ A bundle's version grows with every change, and the entry that changed
 carries it. Bringing a bundle up to date reads one snapshot of the database:
 entries newer than the version of the tree are written, the indexes are
 written from the title, path and description columns, removed paths are
-deleted, and the zip and WARC are streamed from all entries. The version is
-recorded after each step, so a write that stops anywhere is taken up again
-from the database, at start as well. `BundleSchedule` decides when, with a
-wait per failing bundle that doubles up to a ceiling.
+deleted, and the archives the binding names (zip, WARC) are streamed from all
+entries, those it does not name deleted. The version is recorded after each
+step, so a write that stops anywhere is taken up again from the database, at
+start as well. A single object cannot be changed in place, so the archives
+are written whole; the binding's `archive_interval` keeps that from happening
+with every write of the tree. `BundleSchedule` decides when: after the quiet
+time of a bundle's changes, at the end of the interval when only its archives
+are behind, and with a wait per failing bundle that doubles up to a ceiling.

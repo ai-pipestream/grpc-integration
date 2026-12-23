@@ -157,7 +157,8 @@ FORGEJO_TOKEN=... ./gradlew publishAllPublicationsToRegistryRepository
 
 The OKF sink writes one bundle per connection at
 `{prefix}/{connector}/{connection}`: the OKF tree under `okf/` with
-`bundle.zip` and `bundle.warc.gz` beside it. WARC is a
+`bundle.zip` and `bundle.warc.gz` beside it, or only one of the two or none
+when `OkfSinkSettings.archives` says so. WARC is a
 per-URI archive (ISO 28500): one `resource` record per live `web_url` whose
 bytes were captured, a `conversion` record for the OKF markdown, and an
 HTML collection page whose links are those same URIs. An entry with no
@@ -215,13 +216,28 @@ deliveries have been quiet for `OkfSinkSettings.quiet` (30 s), or have kept
 coming for `max_delay` (10 min). In the tree only the concept files that
 changed are written, then the indexes, skills, collection page and log, and
 `index.md` last; files that belong to no entity any more are removed after
-that. The zip and the WARC follow, each written whole and replaced at once.
+that. The archives follow, each written whole and replaced at once.
 Everything is written again when the binding's store changes, with the next
-delivery of each connection; what is at the old place stays there. A bundle
-that fails to write is tried again after `first_retry` (10 s), then after
-twice the wait each time, up to `max_retry` (15 min), or at once with a
-delivery that brings other settings or secrets. Nothing is read or written
-for it meanwhile, and other connections are not held up.
+delivery of each connection; what is at the old place stays there.
+
+A zip or a WARC cannot be changed in part, so each write of the archives is a
+write of the whole connection. `OkfSinkSettings.archive_interval` sets the
+shortest time between two of them (unset = none: they are written each time
+the bundle is). The tree is not held up by it: archives that are behind their
+tree are written when the interval ends, without another delivery and after a
+restart too, or with the bundle's next write when a change is waiting for its
+quiet time then. `OkfSinkSettings.archives` names the archives that are
+written: both (unset), `OKF_ARCHIVES_ZIP`, `OKF_ARCHIVES_WARC` or
+`OKF_ARCHIVES_NONE`. A change of it takes effect when a connection's bundle
+is next written, so with its next delivery: an archive it does not name is
+deleted from the store, and when it names one more, all it names are written,
+whatever the interval is.
+
+A bundle whose tree or archives fail to write is tried again after
+`first_retry` (10 s), then after twice the wait each time, up to `max_retry`
+(15 min), or at once with a delivery that brings other settings or secrets.
+Nothing is read or written for it meanwhile, and other connections are not
+held up.
 
 **Memory and disk.** Bundles and files are streamed, and zip64 is used where
 the zip needs it, so memory does not grow with a connection or a file. A
