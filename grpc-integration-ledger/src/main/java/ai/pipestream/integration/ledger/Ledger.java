@@ -63,11 +63,11 @@ public final class Ledger implements AutoCloseable {
     private final LedgerStore store;
     private final int batchSize;
     private final ReentrantLock lock = new ReentrantLock(true);
-    private final CopyOnWriteArrayList<Consumer<Asset>> watchers = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<Runnable> watchers = new CopyOnWriteArrayList<>();
     private final Map<Long, Cascading> cascading = new TreeMap<>();
-    private final List<Asset> unpublished = new ArrayList<>();
     private final List<Runnable> onceStored = new ArrayList<>();
     private final List<Asset> withoutCursor = new ArrayList<>();
+    private boolean rowsWritten;
     private StatusRuntimeException refusal;
 
     /** Creates an empty in-memory ledger on the system clock. Nothing survives the process. */
@@ -169,7 +169,7 @@ public final class Ledger implements AutoCloseable {
 
     /**
      * Holds the lock for one write: its changes are stored together or not
-     * at all, and watchers hear of them only once they are stored.
+     * at all, and watchers are told of the rows written only once they are stored.
      */
     private <T> T write(Supplier<T> work) {
         lock.lock();
@@ -181,10 +181,8 @@ public final class Ledger implements AutoCloseable {
                 return done;
             });
             onceStored.forEach(Runnable::run);
-            for (Asset row : unpublished) {
-                for (Consumer<Asset> watcher : watchers) {
-                    watcher.accept(row);
-                }
+            if (rowsWritten) {
+                watchers.forEach(Runnable::run);
             }
             if (refusal != null) {
                 throw refusal;
@@ -198,7 +196,7 @@ public final class Ledger implements AutoCloseable {
 
     /** Clears what one write collects until it is stored. */
     private void forget() {
-        unpublished.clear();
+        rowsWritten = false;
         onceStored.clear();
         withoutCursor.clear();
         refusal = null;
@@ -272,9 +270,6 @@ public final class Ledger implements AutoCloseable {
             }
             if (staleSource) {
                 store.remember(incoming);
-                if (row != null) {
-                    publish(row);
-                }
                 return new Recorded(row == null ? incoming : row, false, false, false, true);
             }
             if (row == null) {
@@ -283,13 +278,11 @@ public final class Ledger implements AutoCloseable {
             }
             boolean deleted = row.getStatus() == AssetStatus.ASSET_STATUS_DELETED;
             if (!deleted && !row.getRevisionId().isEmpty() && otherSources(row, incoming)) {
-                publish(row);
                 refusal = LedgerErrors.lineageConflict(id, row.getLineage().getDerivedFromList());
                 return null;
             }
             if (isLate(incoming, row)) {
                 store.remember(incoming);
-                publish(row);
                 return new Recorded(row, false, false, true, false);
             }
             boolean sameRevision = !deleted && row.getRevisionId().equals(incoming.getRevisionId());
@@ -298,7 +291,6 @@ public final class Ledger implements AutoCloseable {
                 return stored(written);
             }
             if (!incoming.getPartial() && !row.getFingerprint().equals(incoming.getFingerprint())) {
-                publish(row);
                 refusal = LedgerErrors.revisionConflict(id, incoming.getRevisionId());
                 return null;
             }
@@ -309,7 +301,7 @@ public final class Ledger implements AutoCloseable {
             }
             AccessApplied applied = withAccess(replayed.build(), incoming, at);
             store.put(applied.asset());
-            publish(applied.asset());
+            rowsWritten |= applied.changed();
             return new Recorded(applied.asset(), false, applied.changed(), false, false);
         });
     }
@@ -324,7 +316,6 @@ public final class Ledger implements AutoCloseable {
             }
             Asset marked = seen(row, runId, store.nextPosition(), now());
             store.put(marked);
-            publish(marked);
             return true;
         });
     }
@@ -366,7 +357,7 @@ public final class Ledger implements AutoCloseable {
         long at = store.nextPosition();
         Asset next = row.toBuilder().setRowVersion(at).setAccessPosition(at).build();
         store.put(next);
-        publish(next);
+        rowsWritten = true;
         return next;
     }
 
@@ -547,7 +538,6 @@ public final class Ledger implements AutoCloseable {
             others.sort((a, b) -> a.getBindingId().compareTo(b.getBindingId()));
             Asset next = settle(row.toBuilder().clearDeliveries().addAllDeliveries(others));
             store.put(next);
-            publish(next);
             return next;
         });
     }
@@ -605,7 +595,6 @@ public final class Ledger implements AutoCloseable {
             runs.sort((a, b) -> a.getHookId().compareTo(b.getHookId()));
             Asset next = row.toBuilder().clearHookRuns().addAllHookRuns(runs).build();
             store.put(next);
-            publish(next);
             return new HookRecorded(next, true);
         });
     }
@@ -723,40 +712,36 @@ public final class Ledger implements AutoCloseable {
     }
 
     /**
-     * Registers a callback for every row mutation from now on.
+     * Registers a callback that runs after every call that gave a row a
+     * row_version. It runs while the ledger is held, so it must not wait.
      *
      * @return the way to end it
      */
-    Runnable watch(Consumer<Asset> watcher) {
-        return read(() -> {
-            watchers.add(watcher);
-            return () -> watchers.remove(watcher);
-        });
+    Runnable watch(Runnable watcher) {
+        watchers.add(watcher);
+        return () -> watchers.remove(watcher);
     }
 
-    /** A part of a snapshot: its rows that hold a revision, and where the next part starts. */
-    record SnapshotPage(List<Asset> rows, String reached, boolean last) {
+    /** A part of the rows written: those that hold a revision, and the row_version the next part starts after. */
+    record Written(List<Asset> rows, long reached, boolean last) {
     }
 
     /**
-     * Reads the next rows of a snapshot in asset_id order and hands them to
-     * {@code taker} before any later mutation reaches a watcher.
+     * Reads the next batch of the rows written after a position, as they are now, in row_version order.
      */
-    void snapshot(String after, ListAssetsRequest filter, int limit, Consumer<SnapshotPage> taker) {
-        Set<String> kinds = Set.copyOf(filter.getKindsList());
-        read(() -> {
-            List<LedgerStore.Listed> batch = store.after(after, filter, limit);
+    Written written(String connectorId, String connectionId, long afterPosition) {
+        return read(() -> {
+            List<LedgerStore.Versioned> batch = store.versions(connectionId, afterPosition, Set.of(), batchSize);
             List<Asset> rows = new ArrayList<>();
-            for (LedgerStore.Listed entry : batch) {
+            for (LedgerStore.Versioned entry : batch) {
                 Asset row = entry.row();
-                if (row != null && !row.getRevisionId().isEmpty() && matches(row, filter, kinds, "")) {
+                if (!row.getRevisionId().isEmpty()
+                        && (connectorId.isEmpty() || connectorId.equals(row.getRef().getConnectorId()))) {
                     rows.add(row);
                 }
             }
-            taker.accept(new SnapshotPage(rows,
-                    batch.isEmpty() ? after : batch.get(batch.size() - 1).assetId(),
-                    batch.size() < limit));
-            return null;
+            return new Written(rows, batch.isEmpty() ? afterPosition : batch.getLast().rowVersion(),
+                    batch.size() < batchSize);
         });
     }
 
@@ -768,7 +753,7 @@ public final class Ledger implements AutoCloseable {
     private Recorded stored(Asset asset) {
         store.put(asset);
         store.remember(asset);
-        publish(asset);
+        rowsWritten = true;
         return new Recorded(asset, true, false, false, false);
     }
 
@@ -795,13 +780,6 @@ public final class Ledger implements AutoCloseable {
                 .clearLastWriteBindingId()
                 .clearSelfWrite()
                 .build();
-    }
-
-    /** Queues a row for the watchers; a row that never held a revision is not streamed. */
-    private void publish(Asset row) {
-        if (!row.getRevisionId().isEmpty()) {
-            unpublished.add(row);
-        }
     }
 
     private static Asset seen(Asset row, String runId, long at, Timestamp now) {
@@ -1203,7 +1181,7 @@ public final class Ledger implements AutoCloseable {
         Asset deleted = next.build();
         store.put(deleted);
         store.remember(deleted);
-        publish(deleted);
+        rowsWritten = true;
         withoutCursor.add(deleted);
         return deleted;
     }

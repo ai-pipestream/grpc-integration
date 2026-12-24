@@ -120,7 +120,7 @@ have, the last failure and the time of the next try.
 `EntityService.ListSinkBindingStates` answers it; a restart clears it.
 
 One call at a time has the ledger. A call with many rows to read or to
-change (`ListAssets`, the snapshot of `Watch`, `DeleteAsset`, `Reconcile`,
+change (`ListAssets`, `Watch`, `DeleteAsset`, `Reconcile`,
 `ReconcileScope`) works in batches of at most `INTEGRATION_LEDGER_BATCH_SIZE`
 rows, each stored together or not at all, and the calls that wait are served
 between two batches in the order they came. `ListUndelivered` and

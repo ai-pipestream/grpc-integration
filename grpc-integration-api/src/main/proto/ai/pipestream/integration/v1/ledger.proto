@@ -272,13 +272,15 @@ service LedgerService {
   // Revisions recorded for one asset, newest first, paginated.
   rpc ListAssetRevisions(ListAssetRevisionsRequest) returns (ListAssetRevisionsResponse);
 
-  // Live stream of row mutations, with an optional snapshot of the current
-  // rows. Every mutation of a row is sent in order, and after the row's
-  // snapshot entry; mutations of other rows may come between snapshot
-  // entries. A row that never held a revision (see DeleteAsset) is not
-  // sent. A watcher that reads slower than the ledger changes is ended
-  // with RESOURCE_EXHAUSTED once its backlog is full; it watches again
-  // with a snapshot.
+  // Stream of the rows written, in row_version order: every row whose
+  // row_version is greater than after_position, as it is when the stream
+  // reaches it, and then every row as it is written. A row written again
+  // before the stream reaches it is sent once, as it is then, so every
+  // write of a row is followed by the row at that row_version or a later
+  // one. What takes no row_version is not sent: a sighting, a delivery
+  // outcome, a hook run, a write receipt. A row that never held a revision
+  // (see DeleteAsset) is not sent. A stream that ended is taken up again
+  // after the largest row_version it sent.
   rpc Watch(WatchRequest) returns (stream WatchResponse);
 
   // The stored checkpoint of a connection.
@@ -553,20 +555,23 @@ message ListAssetRevisionsResponse {
   string next_page_token = 2;
 }
 
-// Request to watch mutations.
+// Request to watch the rows written.
 message WatchRequest {
   // Connector filter; empty = every connector.
   string connector_id = 1;
   // Connection filter; empty = every connection.
   string connection_id = 2;
-  // When true, emit each current matching row once, in asset_id order,
-  // before any later mutation of it.
-  bool include_snapshot = 3;
+  // The rows whose row_version is greater than this are sent; 0 = every
+  // row.
+  int64 after_position = 3;
+  // When true, after_position is ignored and no row written before the
+  // call is sent: the stream starts with the next write.
+  bool live_only = 4;
 }
 
-// One mutation (or snapshot row).
+// One row as it is after a write.
 message WatchResponse {
-  // The row after the mutation.
+  // The row. Its row_version is the position to watch again after.
   Asset asset = 1;
 }
 

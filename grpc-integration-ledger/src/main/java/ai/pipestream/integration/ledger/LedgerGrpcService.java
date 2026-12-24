@@ -14,55 +14,24 @@ import ai.pipestream.integration.v1.ListUndeliveredRequest;
 import ai.pipestream.integration.v1.ListUndeliveredResponse;
 import ai.pipestream.integration.v1.WatchRequest;
 import ai.pipestream.integration.v1.WatchResponse;
-import io.grpc.Status;
 import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 
-import java.util.ArrayDeque;
 import java.util.Objects;
-import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.Consumer;
+import java.util.concurrent.Semaphore;
 
 /** Serves {@code LedgerService}, the public reads, over a {@link Ledger}. */
 public final class LedgerGrpcService extends LedgerServiceGrpc.LedgerServiceImplBase {
 
-    /** Mutations held for one watcher when the constructor names no bound. */
-    public static final int DEFAULT_WATCH_BACKLOG = 65_536;
-
     private final Ledger ledger;
-    private final int watchBacklog;
-    private final int snapshotPageSize;
-
-    /**
-     * Creates the service with {@link #DEFAULT_WATCH_BACKLOG}.
-     *
-     * @param ledger the ledger to read
-     */
-    public LedgerGrpcService(Ledger ledger) {
-        this(ledger, DEFAULT_WATCH_BACKLOG);
-    }
 
     /**
      * Creates the service.
      *
      * @param ledger the ledger to read
-     * @param watchBacklog mutations held for a watcher that reads slower than
-     *        the ledger changes; one more ends its stream with RESOURCE_EXHAUSTED
      */
-    public LedgerGrpcService(Ledger ledger, int watchBacklog) {
-        this(ledger, watchBacklog, ledger.batchSize());
-    }
-
-    LedgerGrpcService(Ledger ledger, int watchBacklog, int snapshotPageSize) {
+    public LedgerGrpcService(Ledger ledger) {
         this.ledger = Objects.requireNonNull(ledger, "ledger");
-        if (watchBacklog < 1) {
-            throw new IllegalArgumentException("watchBacklog must be positive");
-        }
-        if (snapshotPageSize < 1) {
-            throw new IllegalArgumentException("snapshotPageSize must be positive");
-        }
-        this.watchBacklog = watchBacklog;
-        this.snapshotPageSize = snapshotPageSize;
     }
 
     @Override
@@ -143,152 +112,66 @@ public final class LedgerGrpcService extends LedgerServiceGrpc.LedgerServiceImpl
     }
 
     /**
-     * One Watch call: the snapshot a page at a time and every mutation in
-     * order, sent as the client takes them. While the snapshot runs, a
-     * mutation of a row it has not reached is left to the snapshot, and one
-     * of a row it has passed is sent after that row.
+     * One Watch call. Its thread reads the rows written after the position
+     * the stream has reached, a batch at a time, sends them as the client
+     * takes them, and waits for the next write once it has read them all.
      */
-    private final class WatchStream implements Consumer<Asset> {
+    private final class WatchStream {
 
         private final ServerCallStreamObserver<WatchResponse> call;
-        private final ListAssetsRequest filter;
-        private final ReentrantLock lock = new ReentrantLock();
-        private final ArrayDeque<Asset> page = new ArrayDeque<>();
-        private final ArrayDeque<Asset> pending = new ArrayDeque<>();
-        private Runnable cancel = () -> { };
-        private String reached = "";
-        private boolean snapshotDone;
-        private boolean fetching;
-        private boolean closed;
+        private final WatchRequest request;
+        private final Semaphore wake = new Semaphore(0);
+        private volatile boolean written;
+        private long reached;
 
         WatchStream(ServerCallStreamObserver<WatchResponse> call, WatchRequest request) {
             this.call = call;
-            this.filter = ListAssetsRequest.newBuilder()
-                    .setConnectorId(request.getConnectorId())
-                    .setConnectionId(request.getConnectionId())
-                    .build();
-            this.snapshotDone = !request.getIncludeSnapshot();
+            this.request = request;
         }
 
         void start() {
-            call.setOnCancelHandler(this::close);
-            call.setOnReadyHandler(this::drain);
-            Runnable registered = ledger.watch(this);
-            lock.lock();
-            try {
-                cancel = registered;
-                if (closed) {
-                    registered.run();
-                }
-            } finally {
-                lock.unlock();
+            if (request.getAfterPosition() < 0) {
+                throw LedgerErrors.invalid("after_position is negative");
             }
-            drain();
-        }
-
-        @Override
-        public void accept(Asset row) {
-            if (!wanted(row)) {
-                return;
-            }
-            lock.lock();
-            try {
-                if (closed || (!snapshotDone
-                        && AssetIds.ORDER.compare(row.getAssetId(), reached) > 0)) {
-                    return;
-                }
-                if (pending.size() == watchBacklog) {
-                    closed = true;
-                    cancel.run();
-                    call.onError(Status.RESOURCE_EXHAUSTED
-                            .withDescription("the watcher fell " + watchBacklog
-                                    + " mutations behind; watch again with include_snapshot")
-                            .asRuntimeException());
-                    return;
-                }
-                pending.add(row);
-                sendHeld();
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        private boolean wanted(Asset row) {
-            return (filter.getConnectorId().isEmpty()
-                    || filter.getConnectorId().equals(row.getRef().getConnectorId()))
-                    && (filter.getConnectionId().isEmpty()
-                    || filter.getConnectionId().equals(row.getRef().getConnectionId()));
-        }
-
-        /** Sends what is held while the client is ready. */
-        private void sendHeld() {
-            while (!closed && call.isReady()) {
-                Asset next = page.isEmpty() ? pending.poll() : page.poll();
-                if (next == null) {
-                    return;
-                }
-                call.onNext(WatchResponse.newBuilder().setAsset(next).build());
-            }
-        }
-
-        /** Sends what is held while the client is ready, reading the next snapshot page as needed. */
-        private void drain() {
-            while (true) {
-                String after;
-                lock.lock();
+            call.setOnCancelHandler(wake::release);
+            call.setOnReadyHandler(wake::release);
+            reached = request.getLiveOnly() ? ledger.takePosition() : request.getAfterPosition();
+            Runnable unwatch = ledger.watch(() -> {
+                written = true;
+                wake.release();
+            });
+            Thread.ofVirtual().name("ledger-watch").start(() -> {
                 try {
-                    sendHeld();
-                    if (closed || snapshotDone || fetching || !page.isEmpty() || !call.isReady()) {
-                        return;
+                    send();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } catch (RuntimeException e) {
+                    if (!call.isCancelled()) {
+                        LedgerErrors.fail(call, e);
                     }
-                    fetching = true;
-                    after = reached;
                 } finally {
-                    lock.unlock();
+                    unwatch.run();
                 }
-                try {
-                    ledger.snapshot(after, filter, snapshotPageSize, this::take);
-                } catch (RuntimeException | Error failure) {
-                    fail(failure);
-                    return;
-                }
-            }
+            });
         }
 
-        private void take(Ledger.SnapshotPage part) {
-            lock.lock();
-            try {
-                page.addAll(part.rows());
-                reached = part.reached();
-                snapshotDone = part.last();
-                fetching = false;
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        private void fail(Throwable failure) {
-            lock.lock();
-            try {
-                if (!closed) {
-                    closed = true;
-                    cancel.run();
-                    LedgerErrors.fail(call, failure);
+        private void send() throws InterruptedException {
+            while (!call.isCancelled()) {
+                written = false;
+                Ledger.Written next = ledger.written(request.getConnectorId(), request.getConnectionId(), reached);
+                for (Asset row : next.rows()) {
+                    while (!call.isReady()) {
+                        if (call.isCancelled()) {
+                            return;
+                        }
+                        wake.acquire();
+                    }
+                    call.onNext(WatchResponse.newBuilder().setAsset(row).build());
                 }
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        private void close() {
-            lock.lock();
-            try {
-                closed = true;
-                page.clear();
-                pending.clear();
-                cancel.run();
-            } finally {
-                lock.unlock();
+                reached = next.reached();
+                while (next.last() && !written && !call.isCancelled()) {
+                    wake.acquire();
+                }
             }
         }
     }

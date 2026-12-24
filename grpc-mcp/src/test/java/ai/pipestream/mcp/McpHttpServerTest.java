@@ -107,7 +107,7 @@ class McpHttpServerTest {
             assertThat(row.isError()).isFalse();
             assertThat(text(row)).contains("\"title\": \"Notes\"", "\"revisionId\": \"r1\"");
 
-            McpSchema.CallToolResult watched = call(client, "ledger_watch", Map.of("includeSnapshot", true,
+            McpSchema.CallToolResult watched = call(client, "ledger_watch", Map.of("afterPosition", 0,
                     "maxFrames", 1));
             assertThat(watched.isError()).isFalse();
             assertThat(text(watched)).contains("\"nativeId\": \"P1\"", "\"complete\":false");

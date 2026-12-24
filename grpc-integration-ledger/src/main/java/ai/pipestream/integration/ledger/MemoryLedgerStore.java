@@ -71,6 +71,7 @@ final class MemoryLedgerStore implements LedgerStore {
     private final TreeMap<String, Asset> rows = new TreeMap<>(AssetIds.ORDER);
     private final Map<String, List<Asset>> history = new HashMap<>();
     private final Map<String, Checkpoint> checkpoints = new HashMap<>();
+    /** The rows by row_version, under their connection and under the empty key. */
     private final Map<String, TreeMap<Long, String>> versions = new HashMap<>();
     private final Index<String> selected = new Index<>(AssetIds.ORDER);
     private final Index<Placed> placed = new Index<>(Placed.ORDER);
@@ -126,15 +127,18 @@ final class MemoryLedgerStore implements LedgerStore {
             places(to, placed::add);
         }
         if (from != null && from.getRowVersion() > 0) {
-            TreeMap<Long, String> ordered = versions.get(from.getRef().getConnectionId());
-            ordered.remove(from.getRowVersion());
-            if (ordered.isEmpty()) {
-                versions.remove(from.getRef().getConnectionId());
+            for (String key : List.of("", from.getRef().getConnectionId())) {
+                TreeMap<Long, String> ordered = versions.get(key);
+                ordered.remove(from.getRowVersion());
+                if (ordered.isEmpty()) {
+                    versions.remove(key);
+                }
             }
         }
         if (to != null && to.getRowVersion() > 0) {
-            versions.computeIfAbsent(to.getRef().getConnectionId(), key -> new TreeMap<>())
-                    .put(to.getRowVersion(), to.getAssetId());
+            for (String key : List.of("", to.getRef().getConnectionId())) {
+                versions.computeIfAbsent(key, added -> new TreeMap<>()).put(to.getRowVersion(), to.getAssetId());
+            }
         }
     }
 

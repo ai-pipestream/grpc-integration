@@ -20,6 +20,7 @@ import java.time.InstantSource;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static ai.pipestream.integration.ledger.LedgerFixtures.access;
 import static ai.pipestream.integration.ledger.LedgerFixtures.asset;
@@ -565,43 +566,45 @@ class LedgerDeliveryTest {
     }
 
     @Test
-    void aWatcherReceivesEveryRowMutationUntilItIsCancelled() {
-        List<Asset> streamed = new ArrayList<>();
+    void aWatcherIsToldOfTheCallsThatWriteARowAndOfNoOther() {
+        AtomicInteger told = new AtomicInteger();
 
-        Runnable cancel = ledger.watch(streamed::add);
+        Runnable cancel = ledger.watch(told::incrementAndGet);
         Asset written = record(asset(PAGE, "1"));
-        Asset replayed = record(asset(PAGE, "1"));
+        assertThat(told).hasValue(1);
+        record(asset(PAGE, "1"));
         ledger.markSeen(PAGE, "run-2");
-        Asset marked = row(PAGE);
-        Asset delivered = acked(PAGE, "b1", written.getRowVersion());
-        Asset hooked = ledger.recordHookRun(PAGE, run("parse", "1", "1"), 0).asset();
-        Asset deleted = delete(ledger, PAGE, "run-3", "", Optional.empty()).get(0).asset();
+        acked(PAGE, "b1", written.getRowVersion());
+        ledger.recordHookRun(PAGE, run("parse", "1", "1"), 0);
+        ledger.takePosition();
+        assertThat(told).hasValue(1);
+        record(asset(PAGE, "1").setAccess(access(ref("space-acl", "S1"))));
+        assertThat(told).hasValue(2);
+        delete(ledger, PAGE, "run-3", "", Optional.empty());
+        assertThat(told).hasValue(3);
         cancel.run();
         record(asset(PAGE, "2"));
 
-        assertThat(streamed).containsExactly(written, replayed, marked, delivered, hooked, deleted);
+        assertThat(told).hasValue(3);
     }
 
     @Test
-    void aSnapshotIsReadAPageAtATimeInAssetIdOrder() {
+    void theRowsWrittenAreReadInRowVersionOrderAsTheyAreNow() {
+        EntityRef other = ref("c2", "page", "z");
         for (String id : List.of("c", "a", "b")) {
             record(asset(ref("page", id), "1"));
         }
-        record(asset(ref("c2", "page", "z"), "1"));
-        ListAssetsRequest filter = ListAssetsRequest.newBuilder().setConnectionId("c1").build();
-        List<Ledger.SnapshotPage> pages = new ArrayList<>();
+        Asset elsewhere = record(asset(other, "1"));
+        Asset again = record(asset(ref("page", "a"), "2"));
 
-        ledger.snapshot("", filter, 2, pages::add);
-        while (!pages.get(pages.size() - 1).last()) {
-            ledger.snapshot(pages.get(pages.size() - 1).reached(), filter, 2, pages::add);
-        }
-
-        assertThat(pages.get(0).rows()).extracting(asset -> asset.getRef().getNativeId())
-                .containsExactly("a", "b");
-        assertThat(pages.get(0).last()).isFalse();
-        assertThat(pages.stream().flatMap(page -> page.rows().stream()))
-                .extracting(asset -> asset.getRef().getNativeId())
-                .containsExactly("a", "b", "c");
+        assertThat(ledger.written("", "c1", 0).rows()).extracting(asset -> asset.getRef().getNativeId())
+                .containsExactly("c", "b", "a");
+        assertThat(ledger.written("", "", elsewhere.getRowVersion() - 1).rows()).containsExactly(elsewhere, again);
+        assertThat(ledger.written("jira", "", 0).rows()).isEmpty();
+        Ledger.Written none = ledger.written("", "", again.getRowVersion());
+        assertThat(none.rows()).isEmpty();
+        assertThat(none.reached()).isEqualTo(again.getRowVersion());
+        assertThat(none.last()).isTrue();
     }
 
     @Test

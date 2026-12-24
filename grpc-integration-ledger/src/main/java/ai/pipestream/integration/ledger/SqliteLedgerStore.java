@@ -63,6 +63,7 @@ final class SqliteLedgerStore implements LedgerStore {
             "CREATE INDEX IF NOT EXISTS ledger_rows_unseen ON ledger_rows"
                     + " (connection_id, scope_id, kind, seen_position) WHERE " + UNDERIVED,
             "CREATE INDEX IF NOT EXISTS ledger_rows_version ON ledger_rows (connection_id, row_version, kind)",
+            "CREATE INDEX IF NOT EXISTS ledger_rows_written ON ledger_rows (row_version)",
             """
             CREATE TABLE IF NOT EXISTS ledger_delivery_marks (
               binding_id TEXT NOT NULL,
@@ -448,11 +449,13 @@ final class SqliteLedgerStore implements LedgerStore {
             payload = "CASE WHEN kind IN (" + marks(kinds.size()) + ") THEN payload END";
             parameters.addAll(kinds);
         }
-        parameters.add(connectionId);
+        if (!connectionId.isEmpty()) {
+            parameters.add(connectionId);
+        }
         parameters.add(rowVersion);
         parameters.add(limit);
-        return read("SELECT row_version, " + payload + " FROM ledger_rows"
-                + " WHERE connection_id = ? AND row_version > ? ORDER BY row_version LIMIT ?", parameters,
+        return read("SELECT row_version, " + payload + " FROM ledger_rows WHERE "
+                + (connectionId.isEmpty() ? "" : "connection_id = ? AND ") + "row_version > ? ORDER BY row_version LIMIT ?", parameters,
                 result -> new Versioned(result.getLong(1), asset(result.getBytes(2))));
     }
 

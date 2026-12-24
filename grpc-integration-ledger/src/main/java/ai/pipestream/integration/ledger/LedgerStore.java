@@ -229,7 +229,7 @@ interface LedgerStore extends AutoCloseable {
     SortedMap<Long, String> cascades();
 
     /**
-     * One row of a connection, at its row version.
+     * One row at its row version.
      *
      * @param rowVersion the row's row_version
      * @param row the row, or null when its kind was not among those asked for
@@ -251,11 +251,11 @@ interface LedgerStore extends AutoCloseable {
      * Reads the rows of a connection that hold a row version, in row_version
      * order.
      *
-     * @param connectionId the connection
+     * @param connectionId the connection; empty for any
      * @param rowVersion rows whose row_version is larger than this
      * @param kinds the kinds whose rows are read; empty reads every kind
      * @param limit the most entries to return; fewer means no rows remain
-     * @return one entry per row of the connection, of any kind
+     * @return one entry per row, of any kind
      */
     List<Versioned> versions(String connectionId, long rowVersion, Set<String> kinds, int limit);
 

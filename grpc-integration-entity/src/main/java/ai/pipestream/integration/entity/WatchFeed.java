@@ -138,6 +138,7 @@ final class WatchFeed {
         StartWatchRequest request = current.getWatchRequest();
         Connectors.Resolved connection = connectors.saved(current.getConnectionId());
         PassSteps.Pass pass = begin(run, connection, current, current.getPasses() + 1);
+        long began = pass.begin();
         List<ScopeCursor> since = since(current);
         Stream stream = new Stream();
         request.getScopeList().forEach(scope -> stream.covered.add(key(scope)));
@@ -146,8 +147,8 @@ final class WatchFeed {
         Context.CancellableContext streamContext = run.context.withCancellation();
         try {
             streamContext.run(() -> {
-                ledger.watch(WatchRequest.newBuilder().setConnectionId(current.getConnectionId()).build(),
-                        scopeWatcher(stream, streamContext));
+                ledger.watch(WatchRequest.newBuilder().setConnectionId(current.getConnectionId())
+                        .setAfterPosition(began).build(), scopeWatcher(stream, began, streamContext));
                 ConnectorServiceGrpc.newStub(connection.channel()).watchChanges(connectorObserver(stream));
             });
             stream.requests.onNext(WatchChangesRequest.newBuilder().setOpen(open(connection, current, since,
@@ -308,13 +309,14 @@ final class WatchFeed {
                 && stream.covered.contains(key(change.getEntity().getRef()));
     }
 
-    /** Asks for the stream to be opened again when the row of a covered scope is deleted. */
-    private static StreamObserver<WatchResponse> scopeWatcher(Stream stream, Context.CancellableContext context) {
+    /** Asks for the stream to be opened again when the row of a covered scope was deleted after a position. */
+    private static StreamObserver<WatchResponse> scopeWatcher(Stream stream, long position,
+            Context.CancellableContext context) {
         return new StreamObserver<>() {
             @Override
             public void onNext(WatchResponse response) {
                 Asset asset = response.getAsset();
-                if (asset.hasDeletedAt() && stream.covered.contains(key(asset.getRef()))) {
+                if (asset.getDeletedPosition() > position && stream.covered.contains(key(asset.getRef()))) {
                     stream.items.add(new Reopen());
                 }
             }

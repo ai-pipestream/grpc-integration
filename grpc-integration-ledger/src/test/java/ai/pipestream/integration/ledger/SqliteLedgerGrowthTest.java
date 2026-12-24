@@ -111,7 +111,8 @@ class SqliteLedgerGrowthTest {
             calls.put("list by " + name + " from a token", ledger -> ledger.list(request.clone()
                     .setPageToken(AssetIds.of(page(500))).build()));
         });
-        calls.put("snapshot", ledger -> ledger.snapshot("", list().setConnectionId("c1").build(), BATCH, part -> { }));
+        calls.put("written", ledger -> ledger.written("", "", 0));
+        calls.put("written of a connection", ledger -> ledger.written("", "c1", 0));
         calls.put("undelivered", ledger -> ledger.undelivered("c1", "b1", List.of(), 0, false, 0, ""));
         calls.put("refresh with nothing stale", ledger -> ledger.refreshAccess(Optional.of(ACL), "", 0, ""));
         calls.put("refresh of a connection with nothing stale",

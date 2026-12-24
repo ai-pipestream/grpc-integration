@@ -9,9 +9,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static ai.pipestream.integration.ledger.LedgerFixtures.asset;
 import static ai.pipestream.integration.ledger.LedgerFixtures.delete;
@@ -72,8 +72,8 @@ class LedgerAtomicTest {
                 ledger.takePosition()).checkpoint();
         long before = ledger.takePosition();
         List<Asset> due = ledger.undelivered("c1", "b1", List.of(), 0, false, 0, "").assets();
-        List<Asset> streamed = new ArrayList<>();
-        ledger.watch(streamed::add);
+        AtomicInteger told = new AtomicInteger();
+        ledger.watch(told::incrementAndGet);
 
         store.putsUntilFailure = 1;
         assertThatThrownBy(() -> delete(ledger, SPACE, "run-2", "", Optional.empty()))
@@ -87,7 +87,7 @@ class LedgerAtomicTest {
         assertThat(ledger.checkpoint("c1")).isEqualTo(checkpoint);
         assertThat(due).containsExactly(space, page);
         assertThat(ledger.undelivered("c1", "b1", List.of(), 0, false, 0, "").assets()).isEqualTo(due);
-        assertThat(streamed).isEmpty();
+        assertThat(told).hasValue(0);
         assertThat(ledger.takePosition()).isEqualTo(before + 1);
     }
 

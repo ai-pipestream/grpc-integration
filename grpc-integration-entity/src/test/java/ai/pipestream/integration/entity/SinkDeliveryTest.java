@@ -320,6 +320,22 @@ class SinkDeliveryTest {
         assertThat(missing.getErrorMessage()).contains("no envelope of derived revision d-D2");
     }
 
+    @Test
+    void aStartedDelivererSendsADerivedRowAsSoonAsTheSourceItWaitedForIsDelivered() throws InterruptedException {
+        bind("b1", false);
+        derived("D1", EntityRevision.newBuilder().setRef(ref("page", "P1")).setRevisionId("r1").build(), true);
+        recorder.record(source, upsert("c1", page("P1", "r1", 5)));
+
+        core.service.startDeliveries();
+
+        long deadline = System.nanoTime() + java.time.Duration.ofSeconds(10).toNanos();
+        while (received("digest").isEmpty() && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+        assertThat(sink.received).extracting(request -> request.getChange().getEntity().getRef().getNativeId())
+                .containsExactly("P1", "D1");
+    }
+
     /** Records a derived digest of a page on the ledger, with its envelope when asked. */
     private void derived(String nativeId, EntityRevision subject, boolean withEnvelope) {
         Lineage lineage = Lineage.newBuilder().addDerivedFrom(subject).setProducedBy(Action.ACTION_EXTRACT)

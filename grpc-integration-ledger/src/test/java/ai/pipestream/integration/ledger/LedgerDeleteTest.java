@@ -16,7 +16,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.InstantSource;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
@@ -224,15 +223,12 @@ class LedgerDeleteTest {
 
     @Test
     void aDatedDeleteOfAnUnknownEntityLeavesARowThatMakesOlderObservationsLate() {
-        List<Asset> streamed = new ArrayList<>();
-        ledger.watch(streamed::add);
 
         List<Ledger.Deleted> marked = delete(ledger, SITE, "run-2", "", Optional.of(time(200)));
         Ledger.Recorded older = ledger.record(asset(SITE, "1").setObservedAt(time(100)).build(),
                 Optional.empty());
 
         assertThat(marked).isEmpty();
-        assertThat(streamed).isEmpty();
         assertThat(older.late()).isTrue();
         Asset row = row(SITE);
         assertThat(row.getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_DELETED);
@@ -240,11 +236,9 @@ class LedgerDeleteTest {
         assertThat(row.getObservedAt()).isEqualTo(time(200));
         assertThat(ledger.undelivered(SITE.getConnectionId(), "b", List.of(), 0, false, 0, "").assets())
                 .isEmpty();
-        List<Ledger.SnapshotPage> snapshot = new ArrayList<>();
-        ledger.snapshot("", ListAssetsRequest.getDefaultInstance(), 10, snapshot::add);
-        assertThat(snapshot).hasSize(1);
-        assertThat(snapshot.get(0).rows()).isEmpty();
-        assertThat(snapshot.get(0).last()).isTrue();
+        Ledger.Written written = ledger.written("", "", 0);
+        assertThat(written.rows()).isEmpty();
+        assertThat(written.reached()).isEqualTo(row.getRowVersion());
     }
 
     @Test

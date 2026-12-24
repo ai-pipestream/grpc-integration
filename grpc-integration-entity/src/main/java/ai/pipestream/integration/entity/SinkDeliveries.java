@@ -74,7 +74,7 @@ import java.util.stream.Collectors;
  * delete), and that is delivered; a Fetch that does not end within the
  * binding's delivery_timeout pauses the binding too, and a derived row
  * without its envelope fails. The bindings are read again and their
- * workers woken on every ledger mutation, and at least once per poll
+ * workers woken on every row the ledger writes, and at least once per poll
  * interval. How each binding stands ({@link #state}) is kept in memory,
  * for as long as its worker lives.
  */
@@ -139,7 +139,7 @@ final class SinkDeliveries implements AutoCloseable {
      * @param postHooks runs the POST hooks on what was fetched
      * @param payloads holds the recorded envelopes
      * @param ledger the ledger's read stub
-     * @param ledgerWatch the ledger's async stub, watched for mutations
+     * @param ledgerWatch the ledger's async stub, watched for the rows written
      * @param ledgerWrite records the outcomes
      * @param accessRefresh refreshes the connections of bindings with resolve_access after a restart
      * @param poll the longest time between two rounds
@@ -192,7 +192,7 @@ final class SinkDeliveries implements AutoCloseable {
         }
     }
 
-    /** Reads the bindings and wakes their workers on every ledger mutation and once per poll interval. */
+    /** Reads the bindings and wakes their workers on every row the ledger writes and once per poll interval. */
     private void loop() {
         while (!closed) {
             wake.drainPermits();
@@ -210,8 +210,8 @@ final class SinkDeliveries implements AutoCloseable {
     }
 
     /**
-     * Wakes the loop on every ledger mutation, and once a second after the
-     * watch opens for the mutations made while the ledger registered it;
+     * Wakes the loop on every row the ledger writes, and once a second after
+     * the watch opens for the rows written while the call was on its way;
      * opens the watch again a second after it fails.
      */
     private void watchLedger() {
@@ -227,9 +227,10 @@ final class SinkDeliveries implements AutoCloseable {
             }
             wake.release();
         });
-        context.run(() -> ledgerWatch.watch(WatchRequest.getDefaultInstance(), new StreamObserver<WatchResponse>() {
+        context.run(() -> ledgerWatch.watch(WatchRequest.newBuilder().setLiveOnly(true).build(),
+                new StreamObserver<WatchResponse>() {
             @Override
-            public void onNext(WatchResponse mutation) {
+            public void onNext(WatchResponse written) {
                 wake.release();
             }
 
@@ -475,11 +476,17 @@ final class SinkDeliveries implements AutoCloseable {
                 .setMessage(message == null ? "" : message).build();
     }
 
-    /** Delivers the due rows of the connections to one binding, on one stream opened at the first. */
+    /**
+     * Delivers the due rows of the connections to one binding, on one stream
+     * opened at the first. A round that settled a row after it held one back
+     * wakes the worker again, since no write of the ledger tells of it.
+     */
     private void deliver(Worker worker, Assignment assignment) {
         SinkBinding binding = assignment.binding();
         Any secrets = null;
         DeliverStream stream = null;
+        boolean held = false;
+        boolean settled = false;
         try {
             for (String connectionId : assignment.connections()) {
                 String token = "";
@@ -490,6 +497,7 @@ final class SinkDeliveries implements AutoCloseable {
                             return;
                         }
                         if (requests.held(row, binding, assignment.connections())) {
+                            held = true;
                             continue;
                         }
                         if (secrets == null) {
@@ -502,6 +510,7 @@ final class SinkDeliveries implements AutoCloseable {
                             stream = new DeliverStream(assignment.sink().getEndpoint(), timeout(binding));
                         }
                         deliverRow(worker, stream, row, binding, secrets);
+                        settled |= held;
                     }
                     token = page.getNextPageToken();
                 } while (!token.isEmpty() && !worker.superseded(assignment));
@@ -509,6 +518,9 @@ final class SinkDeliveries implements AutoCloseable {
         } finally {
             if (stream != null) {
                 stream.close();
+            }
+            if (settled) {
+                worker.due.release();
             }
         }
     }
