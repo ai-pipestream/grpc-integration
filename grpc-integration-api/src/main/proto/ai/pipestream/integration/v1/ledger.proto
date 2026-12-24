@@ -34,9 +34,9 @@ option java_package = "ai.pipestream.integration.v1";
 //
 // The payload of a recorded revision comes from the core's payload store
 // when it holds it, otherwise from the connector's Fetch. The core always
-// holds the current payload of ACCESS_CONTROL, PRINCIPAL and MEMBERSHIP
-// rows, and of every row a binding with resolve_access receives: resolving
-// access and delivering an access change need them.
+// holds the current payload of ACCESS_CONTROL rows: resolving access needs
+// them. Which other payloads it keeps, and for how long, is implementation
+// configuration.
 //
 // Reads are public (LedgerService). Writes are core-internal
 // (LedgerWriteService): the core serves them inside its own process and on

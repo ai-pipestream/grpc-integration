@@ -509,7 +509,7 @@ final class SinkDeliveries implements AutoCloseable {
                             }
                             stream = new DeliverStream(assignment.sink().getEndpoint(), timeout(binding));
                         }
-                        deliverRow(worker, stream, row, binding, secrets);
+                        deliverRow(worker, stream, row, assignment, secrets);
                         settled |= held;
                     }
                     token = page.getNextPageToken();
@@ -544,8 +544,9 @@ final class SinkDeliveries implements AutoCloseable {
     }
 
     /** Sends one row and records the outcome; a failure that is not the row's ends the binding's round. */
-    private void deliverRow(Worker worker, DeliverStream stream, Asset row, SinkBinding binding, Any secrets) {
-        Optional<Delivery> delivery = withPayload(stream.nextId(), row, binding, secrets);
+    private void deliverRow(Worker worker, DeliverStream stream, Asset row, Assignment assignment, Any secrets) {
+        SinkBinding binding = assignment.binding();
+        Optional<Delivery> delivery = built(stream.nextId(), row, assignment, secrets);
         if (delivery.isEmpty()) {
             return;
         }
@@ -607,17 +608,20 @@ final class SinkDeliveries implements AutoCloseable {
     }
 
     /**
-     * Builds the delivery of a row; when the payload store holds no envelope
-     * of its revision, fetches the entity again first.
+     * Builds the delivery of a row; when it needs the envelope of the row's
+     * revision and the payload store holds none, fetches the entity again
+     * first.
      *
      * @return the delivery, or empty when the row failed or is no longer due
      */
-    private Optional<Delivery> withPayload(String deliveryId, Asset row, SinkBinding binding, Any secrets) {
+    private Optional<Delivery> built(String deliveryId, Asset row, Assignment assignment, Any secrets) {
+        SinkBinding binding = assignment.binding();
+        boolean refreshesAccess = assignment.sink().getSink().getRefreshesAccess();
         // A recorder may have written this row and not yet kept its envelope;
         // read the store once that write is done, or the row would look like
         // one whose envelope is lost.
         Optional<DeliverRequest> request = recorder.settled(row.getRef(),
-                () -> requests.request(deliveryId, row, binding, secrets));
+                () -> requests.request(deliveryId, row, binding, secrets, refreshesAccess));
         if (request.isPresent()) {
             return Optional.of(new Delivery(request.get(), row));
         }
@@ -629,7 +633,7 @@ final class SinkDeliveries implements AutoCloseable {
         if (current.isEmpty() || !DeliveryRequests.due(current.get(), binding)) {
             return Optional.empty();
         }
-        request = requests.request(deliveryId, current.get(), binding, secrets);
+        request = requests.request(deliveryId, current.get(), binding, secrets, refreshesAccess);
         if (request.isEmpty()) {
             fail(current.get(), binding, "the payload store holds no envelope of revision "
                     + current.get().getRevisionId() + " and Fetch did not return it");

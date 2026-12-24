@@ -438,7 +438,8 @@ message Change {
   // equals the recorded one (the envelope may be full or partial) and its
   // access differs, or when an entity in its access controls got a new
   // revision or was deleted. The row's access is updated and the change is
-  // delivered to sinks as the recorded envelope with the new access; POST
+  // delivered to sinks as the recorded envelope with the new access; an
+  // access refresh may be delivered without the payload (sink.proto). POST
   // hooks and the supersede rule skip it.
   bool access_only = 9;
   // Core-set wherever the core hands out a recorded change (a delivery, a

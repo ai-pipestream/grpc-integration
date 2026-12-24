@@ -78,6 +78,8 @@ class SinkDeliveryTest {
         volatile boolean silent;
         /** When set, the next delivery ends its stream with it. */
         final AtomicReference<Status> refusal = new AtomicReference<>();
+        /** SinkDescriptor.refreshes_access, read when the sink is registered. */
+        volatile boolean refreshesAccess;
         private final String sinkId;
 
         /** A sink registered as "fake-sink". */
@@ -99,7 +101,7 @@ class SinkDeliveryTest {
             observer.onNext(DescribeSinkResponse.newBuilder().setSink(SinkDescriptor.newBuilder()
                     .setSinkId(sinkId).setDisplayName("Fake sink").setVersion("1")
                     .setSettingsType("google.protobuf.Duration").setSecretsType("google.protobuf.Timestamp")
-                    .setTypes(WritingConnector.TYPES)).build());
+                    .setTypes(WritingConnector.TYPES).setRefreshesAccess(refreshesAccess)).build());
             observer.onCompleted();
         }
 
@@ -422,6 +424,50 @@ class SinkDeliveryTest {
         assertThat(refreshed.getChange().getAccessOnly()).isTrue();
         assertThat(refreshed.getChange().getEntity().getRevisionId()).isEqualTo("r1");
         assertThat(refreshed.getAccessControlsList()).extracting(Entity::getRevisionId).containsExactly("g-r2");
+        assertThat(refreshed.getChange().getEntity().getPayload()).as("the sink did not say it needs none")
+                .isEqualTo(page("P1", "r1", 5).getPayload());
+    }
+
+    @Test
+    void aSinkThatRefreshesAccessGetsARefreshWithoutPayloadAndAnyOtherChangeWithIt() {
+        sink.refreshesAccess = true;
+        core.catalog.registerSink(RegisterSinkRequest.newBuilder()
+                .setEndpoint(core.catalog.listSinks().getSinks(0).getEndpoint()).build());
+        bind("b1", true);
+        recorder.record(source, upsert("g1", group("G1", "g-r1")));
+        EntityAccess access = EntityAccess.newBuilder().addControls(ref("group", "G1"))
+                .setCompleteness(AclCompleteness.ACL_COMPLETENESS_COMPLETE).build();
+        Entity page = page("P1", "r1", 5).toBuilder().setAccess(access).setContentRevisionId("content-1").build();
+        recorder.record(source, upsert("c1", page));
+        deliveries.deliverDue();
+        Asset first = row(ref("page", "P1"));
+
+        recorder.record(source, upsert("g2", group("G1", "g-r2")));
+        core.payloads.remove(first.getAssetId());
+        deliveries.deliverDue();
+
+        DeliverRequest refresh = received("page").getLast();
+        assertThat(received("page")).hasSize(2);
+        assertThat(refresh.getChange().getAccessOnly()).isTrue();
+        assertThat(refresh.getChange().getOperation()).isEqualTo(ChangeOperation.CHANGE_OPERATION_UPSERT);
+        assertThat(refresh.getChange().getRowVersion()).isGreaterThan(first.getRowVersion());
+        assertThat(refresh.getChange().getEntity()).isEqualTo(Entity.newBuilder().setRef(ref("page", "P1"))
+                .setRevisionId("r1").setContentRevisionId("content-1").setScope(page.getScope()).setAccess(access)
+                .build());
+        assertThat(refresh.getBase()).isEqualTo(entry(first, "b1").orElseThrow().getAccession());
+        assertThat(refresh.getAccessControlsList()).extracting(Entity::getRevisionId).containsExactly("g-r2");
+        assertThat(connector.calls).as("no payload was read again").noneMatch(FetchRequest.class::isInstance);
+        Asset row = row(ref("page", "P1"));
+        assertThat(entry(row, "b1").orElseThrow().getDeliveredRowVersion()).isEqualTo(row.getRowVersion());
+
+        recorder.record(source, upsert("c2", page.toBuilder().setAccess(access.toBuilder()
+                .addControls(ref("group", "G2"))).build()));
+        deliveries.deliverDue();
+
+        DeliverRequest changed = received("page").getLast();
+        assertThat(received("page")).hasSize(3);
+        assertThat(changed.getChange().getAccessOnly()).isTrue();
+        assertThat(changed.getChange().getEntity().getPayload()).isEqualTo(page.getPayload());
     }
 
     private static Entity group(String nativeId, String revisionId) {

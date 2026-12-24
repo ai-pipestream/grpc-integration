@@ -36,18 +36,28 @@ option java_package = "ai.pipestream.integration.v1";
 //   writes. So a core that stops between recording a change and
 //   delivering it delivers it after it starts again.
 // - A delivery carries the row as recorded, at its current row_version
-//   (Change.row_version), payload included. Row versions in between that
-//   the binding never received are not sent one by one. The payload comes
-//   from the core's payload store; when it is not there, the core fetches
-//   the entity again, records what it reads (a NOT_FOUND as a delete) and
-//   delivers that.
+//   (Change.row_version), payload included; an access refresh may
+//   carry none (below). Row versions in between that the binding never received
+//   are not sent one by one. The payload comes from the core's payload
+//   store; when it is not there, the core fetches the entity again,
+//   records what it reads (a NOT_FOUND as a delete) and delivers that.
 // - A derived row follows its sources: it is held for a binding while a
 //   row it derives from is due for that binding.
-// - An access_only change is delivered like any other, to every binding,
-//   whether it was seen on a full or a partial envelope: the entity is the
-//   recorded envelope with the new access. An access refresh (a control
-//   changed, the entity did not) is due only for bindings with
-//   resolve_access.
+// - An access_only change of the entity itself (its Entity.access changed)
+//   is delivered like any other, to every binding, whether it was seen on
+//   a full or a partial envelope: the entity is the recorded envelope with
+//   the new access.
+// - An access refresh (a control changed, the entity did not) is due only
+//   for bindings with resolve_access. A row is delivered as a refresh
+//   when the binding acknowledged a row_version not less than the row's
+//   change_position: the sink holds everything but the new access. The
+//   change is access_only. To a sink that declares
+//   SinkDescriptor.refreshes_access its entity carries ref, revision_id,
+//   content_revision_id, scope, lineage and access and no payload; the
+//   delivery carries `base` and the access controls as any other. The
+//   sink changes the security of what it stored and nothing else, and the
+//   core needs no payload of the row for it. To any other sink the entity
+//   is the recorded envelope.
 // - At-least-once. Per binding and asset_id, deliveries go in row_version
 //   order across runs: a later one is held until the earlier one is acked
 //   or has failed for good. The idempotency key is (asset_id,
@@ -112,6 +122,10 @@ message SinkDescriptor {
   string secrets_type = 5;
   // Descriptor set holding settings_type, secrets_type and imports.
   google.protobuf.FileDescriptorSet types = 6;
+  // True when the sink can change the access of an entity it stored from a
+  // delivery that carries no payload. An access refresh then reaches it
+  // without one; to any other sink it carries the recorded envelope.
+  bool refreshes_access = 7;
 }
 
 // The protomolt document the sink saved: NodeAddress plus revision, in the
