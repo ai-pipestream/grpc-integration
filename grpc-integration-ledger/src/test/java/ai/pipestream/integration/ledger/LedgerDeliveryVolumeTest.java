@@ -26,8 +26,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Delivery over a connection of 100,000 delivered rows: a binding's rounds
- * read only the rows written since, a bounded page at a time, so recording
- * is not held up by them.
+ * read only the rows written since, a bounded page at a time, also beside
+ * recording. The times are logged and not compared, because they follow the
+ * load of the disk. That a write waits for one page of a round at most is
+ * for {@link LedgerHoldTest} to show, and that a round, a write and an ack
+ * cost the same however many rows there are for
+ * {@link SqliteLedgerGrowthTest}.
  */
 class LedgerDeliveryVolumeTest {
 
@@ -64,7 +68,7 @@ class LedgerDeliveryVolumeTest {
     }
 
     @Test
-    void deliveryRoundsOverAHundredThousandDeliveredRowsReadOnlyWhatIsNewAndDoNotHoldUpRecording()
+    void deliveryRoundsOverAHundredThousandDeliveredRowsReadOnlyWhatIsNew()
             throws Exception {
         seed();
 
@@ -124,7 +128,6 @@ class LedgerDeliveryVolumeTest {
         assertThat(store.examined).isLessThanOrEqualTo(2 * writes());
         assertThat(store.largestPage).isLessThanOrEqualTo(PAGE);
         assertThat(store.listed).isZero();
-        assertThat(together).isLessThan(alone.multipliedBy(3).plusMillis(500));
     }
 
     /**

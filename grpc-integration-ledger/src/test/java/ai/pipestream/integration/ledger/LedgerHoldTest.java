@@ -2,6 +2,7 @@ package ai.pipestream.integration.ledger;
 
 import ai.pipestream.integration.v1.Asset;
 import ai.pipestream.integration.v1.AssetStatus;
+import ai.pipestream.integration.v1.DeliveryAck;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import org.junit.jupiter.api.AfterEach;
@@ -156,6 +157,40 @@ class LedgerHoldTest {
             } while (!token.isEmpty());
             assertThat(refreshed).isEqualTo(ROWS);
         });
+    }
+
+    @Test
+    void aWriteWaitsForOnePageOfADeliveryRoundWhateverSizeIsAskedFor() throws Exception {
+        besideAWrite(() -> {
+            String token = "";
+            int due = 0;
+            do {
+                Ledger.Page page = ledger.undelivered("c1", "b1", List.of("page"), 0, false, Integer.MAX_VALUE, token);
+                assertThat(page.assets()).hasSizeLessThanOrEqualTo(BATCH);
+                due += page.assets().size();
+                token = page.nextPageToken();
+            } while (!token.isEmpty());
+            // The write beside the round is due as well.
+            assertThat(due).isEqualTo(ROWS + 1);
+        });
+    }
+
+    @Test
+    void aWriteWaitsForOneAckOfADeliveryRound() throws Exception {
+        List<Asset> due = ledger.undelivered("c1", "b1", List.of("page"), 0, false, 0, "").assets();
+        assertThat(due).hasSizeGreaterThan(BATCH / 2);
+        store.reset();
+        store.queueDuring(1, () -> ledger.record(asset(ref("page", "beside"), "1").build(), Optional.empty()));
+
+        for (Asset row : due) {
+            ledger.recordDelivery(row.getRef(), "b1", row.getRowVersion(),
+                    Optional.of(DeliveryAck.getDefaultInstance()), "");
+        }
+
+        store.joinQueued();
+        assertThat(store.holdsOfQueued()).containsExactly(2);
+        assertThat(store.holds()).hasSize(due.size() + 1)
+                .allSatisfy(hold -> assertThat(hold.rows()).isEqualTo(1));
     }
 
     @Test

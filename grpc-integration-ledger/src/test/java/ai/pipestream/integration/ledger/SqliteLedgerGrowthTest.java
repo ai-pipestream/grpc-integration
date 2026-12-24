@@ -2,6 +2,7 @@ package ai.pipestream.integration.ledger;
 
 import ai.pipestream.integration.v1.Asset;
 import ai.pipestream.integration.v1.AssetStatus;
+import ai.pipestream.integration.v1.DeliveryAck;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import org.junit.jupiter.api.Test;
@@ -85,6 +86,11 @@ class SqliteLedgerGrowthTest {
         return ref("page", "p%06d".formatted(number));
     }
 
+    private static void deliver(Ledger ledger, EntityRef ref) {
+        ledger.recordDelivery(ref, "b1", ledger.get(ref).orElseThrow().getRowVersion(),
+                Optional.of(DeliveryAck.getDefaultInstance()), "");
+    }
+
     private static ListAssetsRequest.Builder list() {
         return ListAssetsRequest.newBuilder().setPageSize(BATCH);
     }
@@ -114,6 +120,13 @@ class SqliteLedgerGrowthTest {
         calls.put("written", ledger -> ledger.written("", "", 0));
         calls.put("written of a connection", ledger -> ledger.written("", "c1", 0));
         calls.put("undelivered", ledger -> ledger.undelivered("c1", "b1", List.of(), 0, false, 0, ""));
+        calls.put("acknowledge a delivery", ledger -> deliver(ledger, page(0)));
+        calls.put("record a page", ledger -> ledger.record(asset(page(0), "2").setScope(SPACE)
+                .setAccess(access(ACL)).build(), Optional.empty()));
+        calls.put("undelivered with one row due", ledger -> {
+            long last = ledger.get(page(0)).orElseThrow().getRowVersion();
+            assertThat(ledger.undelivered("c1", "b1", List.of(), last - 1, false, 0, "").assets()).hasSize(1);
+        });
         calls.put("refresh with nothing stale", ledger -> ledger.refreshAccess(Optional.of(ACL), "", 0, ""));
         calls.put("refresh of a connection with nothing stale",
                 ledger -> ledger.refreshAccess(Optional.empty(), "c1", 0, ""));
