@@ -307,11 +307,6 @@ public final class Ledger implements AutoCloseable {
             if (incoming.hasObservedAt() && later(incoming.getObservedAt(), row)) {
                 replayed.setObservedAt(incoming.getObservedAt());
             }
-            boolean replay = incoming.getPartial() == row.getPartial()
-                    && incoming.getFingerprint().equals(row.getFingerprint());
-            if (!replay) {
-                store.remember(incoming);
-            }
             AccessApplied applied = withAccess(replayed.build(), incoming, at);
             store.put(applied.asset());
             publish(applied.asset());

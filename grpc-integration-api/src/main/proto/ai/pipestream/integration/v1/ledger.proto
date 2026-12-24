@@ -317,9 +317,10 @@ service LedgerWriteService {
   // 4. On a DELETED row any other observation is a write: the row lives
   //    again (phase UPDATE) with a new row_version and empty hook_runs,
   //    whatever revision, fingerprint and lineage it was deleted with.
-  // 5. A partial envelope of the row's current revision: history only. It
-  //    is never compared by fingerprint and never overwrites a full row;
-  //    it moves the row's observed_at forward as a replay does.
+  // 5. A partial envelope of the row's current revision writes nothing
+  //    and appends nothing. It is never compared by fingerprint and never
+  //    overwrites a full row; it moves the row's observed_at forward as a
+  //    replay does.
   // 6. A full envelope of the current revision of a row held only as
   //    partial is a write.
   // 7. A replay: the row's current revision with the same fingerprint. It
@@ -545,8 +546,8 @@ message ListAssetRevisionsRequest {
 // Recorded revisions, newest first.
 message ListAssetRevisionsResponse {
   // Each entry is the row as it was recorded at that revision. An entry
-  // that was not a write (late, stale source, a partial envelope of the
-  // current revision) is the envelope as it was offered, with row_version 0.
+  // that was not a write (late, stale source) is the envelope as it was
+  // offered, with row_version 0.
   repeated Asset revisions = 1;
   // Token for the next page; empty when this is the last.
   string next_page_token = 2;

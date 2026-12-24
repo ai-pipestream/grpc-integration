@@ -459,7 +459,7 @@ class LedgerRecordTest {
     // ---- rules 5 and 6 -------------------------------------------------------
 
     @Test
-    void aPartialEnvelopeOfTheCurrentRevisionIsHistoryOnlyAndNeverAConflict() {
+    void aPartialEnvelopeOfTheCurrentRevisionWritesNothingAndIsNeverAConflict() {
         Asset full = record(asset(PAGE, "1").setTitle("Full").setObservedAt(time(100))).asset();
 
         Ledger.Recorded partial = record(asset(PAGE, "1").setPartial(true).setFingerprint("other")
@@ -472,7 +472,7 @@ class LedgerRecordTest {
         assertThat(partial.asset().getTitle()).isEqualTo("Full");
         assertThat(partial.asset().getRowVersion()).isEqualTo(full.getRowVersion());
         assertThat(partial.asset().getObservedAt()).isEqualTo(time(200));
-        assertThat(history(PAGE)).extracting(Asset::getPartial).containsExactly(true, false);
+        assertThat(history(PAGE)).containsExactly(full);
     }
 
     @Test
