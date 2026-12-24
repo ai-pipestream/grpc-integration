@@ -85,7 +85,8 @@ final class CoreFixture implements AutoCloseable {
     CoreFixture(BindableService connectorService, Message secrets, java.time.Duration hookTimeout)
             throws IOException, SQLException {
         this(connectorService, secrets, hookTimeout, null, Ledger.DEFAULT_BATCH_SIZE,
-                EntityGrpcService.DEFAULT_RUN_LOG_FRAMES);
+                EntityGrpcService.DEFAULT_RUN_LOG_FRAMES,
+                EntityGrpcService.DEFAULT_DELIVERIES_IN_FLIGHT);
     }
 
     /**
@@ -96,7 +97,8 @@ final class CoreFixture implements AutoCloseable {
      */
     CoreFixture(BindableService connectorService, int ledgerBatchSize) throws IOException, SQLException {
         this(connectorService, Timestamp.getDefaultInstance(), java.time.Duration.ofSeconds(5), null,
-                ledgerBatchSize, EntityGrpcService.DEFAULT_RUN_LOG_FRAMES);
+                ledgerBatchSize, EntityGrpcService.DEFAULT_RUN_LOG_FRAMES,
+                EntityGrpcService.DEFAULT_DELIVERIES_IN_FLIGHT);
     }
 
     /**
@@ -109,7 +111,21 @@ final class CoreFixture implements AutoCloseable {
     static CoreFixture pruning(BindableService connectorService, int runLogFrames)
             throws IOException, SQLException {
         return new CoreFixture(connectorService, Timestamp.getDefaultInstance(), java.time.Duration.ofSeconds(5),
-                null, Ledger.DEFAULT_BATCH_SIZE, runLogFrames);
+                null, Ledger.DEFAULT_BATCH_SIZE, runLogFrames, EntityGrpcService.DEFAULT_DELIVERIES_IN_FLIGHT);
+    }
+
+    /**
+     * Starts the core around a connector with a number of deliveries in flight.
+     *
+     * @param connectorService the connector under test
+     * @param ledgerBatchSize the ledger's batch size
+     * @param deliveriesInFlight the most deliveries of a binding in flight at once
+     * @return the core
+     */
+    static CoreFixture delivering(BindableService connectorService, int ledgerBatchSize, int deliveriesInFlight)
+            throws IOException, SQLException {
+        return new CoreFixture(connectorService, Timestamp.getDefaultInstance(), java.time.Duration.ofSeconds(5),
+                null, ledgerBatchSize, EntityGrpcService.DEFAULT_RUN_LOG_FRAMES, deliveriesInFlight);
     }
 
     /**
@@ -120,11 +136,12 @@ final class CoreFixture implements AutoCloseable {
      */
     CoreFixture(BindableService connectorService, GrpcTransport transport) throws IOException, SQLException {
         this(connectorService, Timestamp.getDefaultInstance(), java.time.Duration.ofSeconds(5), transport,
-                Ledger.DEFAULT_BATCH_SIZE, EntityGrpcService.DEFAULT_RUN_LOG_FRAMES);
+                Ledger.DEFAULT_BATCH_SIZE, EntityGrpcService.DEFAULT_RUN_LOG_FRAMES,
+                EntityGrpcService.DEFAULT_DELIVERIES_IN_FLIGHT);
     }
 
     private CoreFixture(BindableService connectorService, Message secrets, java.time.Duration hookTimeout,
-            GrpcTransport transport, int ledgerBatchSize, int runLogFrames) throws IOException, SQLException {
+            GrpcTransport transport, int ledgerBatchSize, int runLogFrames, int deliveriesInFlight) throws IOException, SQLException {
         String ledgerName = InProcessServerBuilder.generateName();
         store = new Ledger(ledgerBatchSize);
         ledgerServer = InProcessServerBuilder.forName(ledgerName).executor(executor)
@@ -153,7 +170,8 @@ final class CoreFixture implements AutoCloseable {
                 .setConnectionId(CONNECTION).setConnectorId("fake").setDisplayName("One")
                 .setSettings(Any.pack(Duration.newBuilder().setSeconds(30).build()))
                 .setSecrets(Any.pack(secrets))).build());
-        service = new EntityGrpcService(catalog, ledgerChannel, runs, runLogFrames, payloads, endpoints, hookTimeout);
+        service = new EntityGrpcService(catalog, ledgerChannel, runs, runLogFrames, payloads, endpoints, hookTimeout,
+                deliveriesInFlight);
         String name = InProcessServerBuilder.generateName();
         server = InProcessServerBuilder.forName(name).executor(executor)
                 .addService(ServerInterceptors.intercept(service, new HookChain())).build().start();

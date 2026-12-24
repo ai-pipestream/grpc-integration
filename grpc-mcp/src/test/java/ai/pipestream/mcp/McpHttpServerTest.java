@@ -79,7 +79,8 @@ class McpHttpServerTest {
                 .setTitle("Notes").build());
         GrpcTransport transport = GrpcTransport.from(Map.of(GrpcTransport.ENV_SECURITY, "plaintext"));
         host = IntegrationHost.start(new HostSettings(0, ledger, Ledger.DEFAULT_BATCH_SIZE, "", "",
-                HostSettings.DEFAULT_RUN_LOG_FRAMES, "", Base64.getEncoder().encodeToString(key), transport));
+                HostSettings.DEFAULT_RUN_LOG_FRAMES, HostSettings.DEFAULT_DELIVERIES_IN_FLIGHT, "",
+                Base64.getEncoder().encodeToString(key), transport));
         channel = transport.channel("127.0.0.1:" + host.port()).build();
 
         mcp = PlaintextMcp.start("test-mcp", ContractTools.of(channel));

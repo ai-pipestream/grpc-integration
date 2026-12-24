@@ -167,7 +167,8 @@ class LineageAndReconcileTest {
 
     private void startHost() throws Exception {
         host = IntegrationHost.start(new HostSettings(0, store("ledger"), 2, store("catalog"), store("runs"),
-                HostSettings.DEFAULT_RUN_LOG_FRAMES, store("payloads"), key, TRANSPORT));
+                HostSettings.DEFAULT_RUN_LOG_FRAMES, HostSettings.DEFAULT_DELIVERIES_IN_FLIGHT, store("payloads"), key,
+                TRANSPORT));
         channel = TRANSPORT.channel("localhost:" + host.port()).build();
     }
 
