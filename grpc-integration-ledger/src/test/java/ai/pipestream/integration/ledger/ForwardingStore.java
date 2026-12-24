@@ -141,18 +141,23 @@ class ForwardingStore implements LedgerStore {
     }
 
     @Override
-    public List<Versioned> versions(String connectionId, long rowVersion, Set<String> kinds, int limit) {
+    public List<Positioned> versions(String connectionId, long rowVersion, Set<String> kinds, int limit) {
         return store.versions(connectionId, rowVersion, kinds, limit);
     }
 
     @Override
-    public DeliveryMark deliveryMark(String bindingId, String connectionId) {
-        return store.deliveryMark(bindingId, connectionId);
+    public List<Positioned> changes(String connectionId, long changePosition, Set<String> kinds, int limit) {
+        return store.changes(connectionId, changePosition, kinds, limit);
     }
 
     @Override
-    public void putDeliveryMark(String bindingId, String connectionId, DeliveryMark mark) {
-        store.putDeliveryMark(bindingId, connectionId, mark);
+    public Mark mark(String reader, String connectionId) {
+        return store.mark(reader, connectionId);
+    }
+
+    @Override
+    public void putMark(String reader, String connectionId, Mark mark) {
+        store.putMark(reader, connectionId, mark);
     }
 
     @Override

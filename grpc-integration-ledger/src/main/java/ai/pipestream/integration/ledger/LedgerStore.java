@@ -277,22 +277,23 @@ interface LedgerStore extends AutoCloseable {
     SortedMap<Long, String> cascades();
 
     /**
-     * One row at its row version.
+     * One row at the position it was read in the order of.
      *
-     * @param rowVersion the row's row_version
-     * @param row the row, or null when its kind was not among those asked for
+     * @param position the row's row_version, or its change_position
+     * @param row the row, or null when it was not among those asked for
      */
-    record Versioned(long rowVersion, Asset row) {
+    record Positioned(long position, Asset row) {
     }
 
     /**
-     * How far a sink binding has nothing left to receive of a connection.
+     * How far a sink binding or a POST hook has nothing left to do for a
+     * connection.
      *
-     * @param filter what the binding selected when the position was stored
-     * @param position no row of the connection with this row_version or a
-     *     smaller one is due for the binding under that filter
+     * @param filter what the reader selected when the position was stored
+     * @param position no row of the connection at this position or a smaller
+     *     one is due for the reader under that filter
      */
-    record DeliveryMark(String filter, long position) {
+    record Mark(String filter, long position) {
     }
 
     /**
@@ -305,26 +306,38 @@ interface LedgerStore extends AutoCloseable {
      * @param limit the most entries to return; fewer means no rows remain
      * @return one entry per row, of any kind
      */
-    List<Versioned> versions(String connectionId, long rowVersion, Set<String> kinds, int limit);
+    List<Positioned> versions(String connectionId, long rowVersion, Set<String> kinds, int limit);
 
     /**
-     * Reads the delivery mark of a binding for a connection.
+     * Reads the rows of a connection that hold a change position, in
+     * change_position order.
      *
-     * @param bindingId the binding
+     * @param connectionId the connection
+     * @param changePosition rows whose change_position is larger than this
+     * @param kinds the kinds whose rows are read; empty reads every kind
+     * @param limit the most entries to return; fewer means no rows remain
+     * @return one entry per row; the row is read only when it is live, not
+     *     derived, and of one of the kinds
+     */
+    List<Positioned> changes(String connectionId, long changePosition, Set<String> kinds, int limit);
+
+    /**
+     * Reads the mark of a reader for a connection.
+     *
+     * @param reader what reads the rows: a binding or a hook, as the ledger names it
      * @param connectionId the connection
      * @return the mark, or null when none is stored
      */
-    DeliveryMark deliveryMark(String bindingId, String connectionId);
+    Mark mark(String reader, String connectionId);
 
     /**
-     * Stores the delivery mark of a binding for a connection, replacing the
-     * one held.
+     * Stores the mark of a reader for a connection, replacing the one held.
      *
-     * @param bindingId the binding
+     * @param reader what reads the rows
      * @param connectionId the connection
      * @param mark the mark
      */
-    void putDeliveryMark(String bindingId, String connectionId, DeliveryMark mark);
+    void putMark(String reader, String connectionId, Mark mark);
 
     /** Releases what the store holds open. */
     @Override

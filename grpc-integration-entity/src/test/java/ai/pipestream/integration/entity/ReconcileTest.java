@@ -455,7 +455,7 @@ class ReconcileTest {
     /** The deliveries of one round. */
     private List<DeliverRequest> delivered() {
         int before = sink.received.size();
-        core.service.deliveries().deliverDue();
+        core.service.deliveries().runDue();
         return List.copyOf(sink.received.subList(before, sink.received.size()));
     }
 

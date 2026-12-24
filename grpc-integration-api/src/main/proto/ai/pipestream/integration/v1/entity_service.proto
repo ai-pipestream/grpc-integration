@@ -23,8 +23,9 @@ option java_package = "ai.pipestream.integration.v1";
 // kinds too), pick an entity, see the actions available on it, run one.
 // Every action rpc resolves the connection from the catalog (callers never
 // hold secrets), runs PRE hooks, delegates to the connector or the core,
-// records the ledger, runs POST hooks per output, delivers to sinks, and
-// reports hook outcomes on the same stream.
+// records the ledger, and reports the PRE hook outcomes on the same
+// stream. POST hooks and sink deliveries are read from the ledger and run
+// apart from the action (hook.proto, sink.proto).
 //
 // Extract is a run resource (StartExtract / GetRun / WatchRun / CancelRun)
 // because crawls outlive a single call. A change feed is the same resource
@@ -33,9 +34,8 @@ option java_package = "ai.pipestream.integration.v1";
 // overlaps a RUNNING run's is FAILED_PRECONDITION / RUN_ACTIVE.
 //
 // A cursor is merged into the checkpoint only after every change before it
-// on the stream was recorded, every POST hook invocation on those changes
-// has ended and every FAIL_ACTION one succeeded: the cursor a scope marker
-// carries (ScopeCompleted.cursor) at the marker, the others
+// on the stream was recorded: the cursor a scope marker carries
+// (ScopeCompleted.cursor) at the marker, the others
 // (PassCompleted.cursors) once the pass has ended. So a run that fails or
 // is cancelled keeps the cursors of the scopes it finished, and a start
 // with resume goes on from them; the other scopes are read from their older
@@ -54,8 +54,8 @@ option java_package = "ai.pipestream.integration.v1";
 // stream it opens, and a stream that goes on with a full sweep dates the
 // scopes it sweeps with the time of those swept before. A scope whose
 // markers carry no cursor has an entry with an empty cursor and that time.
-// Any other stream failure fails the run, and so do a FAIL_ACTION POST
-// hook that failed and a frame larger than the core accepts.
+// Any other stream failure fails the run, and so does a frame larger than
+// the core accepts.
 //
 // Reconcile covers only what a sweep listed in full. For every
 // ScopeCompleted of a pass that is reconciled, the core reconciles the
@@ -82,15 +82,15 @@ option java_package = "ai.pipestream.integration.v1";
 // a row any run saw since is left alone. A change between two passes is
 // recorded after the next pass's position, so that pass never deletes it.
 //
-// POST hooks run on each change as it is recorded, and end before the next
-// frame is handled. At a marker the core reconciles the marker, when it is
+// At a marker the core reconciles the marker, when it is
 // one of those above, and then merges the cursor the marker carries and
 // the time it dates its scope with. Once the pass has ended it merges the
 // cursors of its pass_completed, then (watch runs) sends PassRecorded. A
 // reconcile that fails ends the pass, and no cursor is merged after it. A
 // core that stops in between reads the pass again from the cursors stored
 // before; what was recorded and not yet delivered is delivered from the
-// ledger (sink.proto).
+// ledger (sink.proto), and the POST hooks that had not ended run from the
+// ledger (hook.proto).
 //
 // A scope deleted under a watch run: an open WatchChanges stream holds its
 // cursors itself and would go on reading the container from a cursor that
@@ -199,8 +199,9 @@ enum RunState {
   RUN_STATE_UNSPECIFIED = 0;
   // A pass is in progress, or a watch run is waiting for its next one.
   RUN_STATE_RUNNING = 1;
-  // EXTRACT only: the pass, its hooks and Reconcile finished; checkpoint
-  // stored. A watch run never completes.
+  // EXTRACT only: the pass and its reconciles finished; checkpoint stored.
+  // POST hooks and deliveries of its rows may still be due. A watch run
+  // never completes.
   RUN_STATE_COMPLETED = 2;
   // The run failed; see error. The checkpoint keeps the cursors merged
   // before that: those of the scopes the failed pass had finished
@@ -259,8 +260,8 @@ message Run {
 }
 
 // WATCH runs: one pass was recorded. Sent after the connector's
-// pass_completed, once the hooks on the pass's changes completed, the pass
-// was reconciled and its checkpoint was merged.
+// pass_completed, once the pass's changes were recorded, its markers were
+// reconciled and its checkpoint was merged.
 message PassRecorded {
   // Pass number within the run, from 1.
   int64 pass = 1;
@@ -431,8 +432,9 @@ service EntityService {
   // Run one of a connector's custom actions through a saved connection:
   // PRE hooks registered on CUSTOM, then ConnectorService.InvokeAction.
   // Every receipt is stored like a Write receipt, and every change is
-  // recorded like an Extract change (POST hooks on EXTRACT, sinks), with
-  // Change.self_write set by the usual rule against the stored receipt.
+  // recorded like an Extract change (due for POST hooks on EXTRACT and for
+  // sinks), with Change.self_write set by the usual rule against the stored
+  // receipt.
   rpc InvokeEntityAction(InvokeEntityActionRequest) returns (stream InvokeEntityActionResponse);
 
   // How deliveries to the sink bindings stand, in binding_id order,
@@ -641,20 +643,18 @@ message WatchRunRequest {
 
 // One frame of a run stream.
 message WatchRunResponse {
-  // Exactly one of a connector event, a derived change, a hook outcome, a
-  // recorded pass, or the terminal marker.
+  // Exactly one of a connector event, a PRE hook outcome, a recorded pass,
+  // or the terminal marker.
   oneof event {
     // Connector event (change, entity error, scope or pass marker, source
     // event).
     ExtractEvent connector = 1;
-    // Change emitted by a POST hook or by the supersede rule, lineage filled.
-    Change derived = 2;
-    // A hook finished.
-    HookOutcome hook = 3;
+    // A PRE hook finished.
+    HookOutcome hook = 2;
     // Last frame.
-    ExtractCompleted completed = 4;
+    ExtractCompleted completed = 3;
     // WATCH runs: a pass was recorded.
-    PassRecorded pass_recorded = 6;
+    PassRecorded pass_recorded = 4;
   }
   // Position in the run's event log, starting at 1 and gapless; pass the
   // last one seen as after_sequence to resume.

@@ -140,7 +140,7 @@ class MessageTooLargeTest {
         record(large("P2"));
         record(page("P3", "r1", 1));
 
-        core.service.deliveries().deliverDue();
+        core.service.deliveries().runDue();
 
         String message = "the delivery is larger than the sink accepts: RESOURCE_EXHAUSTED: "
                 + "gRPC message exceeds maximum size " + MIB + ": ";
@@ -151,7 +151,7 @@ class MessageTooLargeTest {
         assertThat(received()).containsExactly("P1", "P3");
 
         record(page("P4", "r1", 1));
-        core.service.deliveries().deliverDue();
+        core.service.deliveries().runDue();
 
         assertDelivered("P4");
         assertThat(received()).containsExactly("P1", "P3", "P4");
@@ -164,7 +164,7 @@ class MessageTooLargeTest {
         ByteString bytes = ByteString.copyFrom(new byte[2 * MIB]);
         record(page("P1", "r1", 1).toBuilder().setContent(Content.newBuilder().setInline(bytes)).build());
 
-        core.service.deliveries().deliverDue();
+        core.service.deliveries().runDue();
 
         assertDelivered("P1");
         Content delivered = sink.received.getFirst().getChange().getEntity().getContent();
@@ -191,7 +191,7 @@ class MessageTooLargeTest {
         connector.fetched = large("P1");
         record(page("P2", "r1", 1));
 
-        core.service.deliveries().deliverDue();
+        core.service.deliveries().runDue();
 
         assertFailed("P1", "the entity fetched again is larger than the core accepts: RESOURCE_EXHAUSTED: "
                 + "gRPC message exceeds maximum size " + MIB + ": ");

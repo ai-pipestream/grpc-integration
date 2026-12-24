@@ -1,6 +1,5 @@
 package ai.pipestream.integration.entity;
 
-import ai.pipestream.integration.v1.Action;
 import ai.pipestream.integration.v1.Asset;
 import ai.pipestream.integration.v1.Change;
 import ai.pipestream.integration.v1.ChangeOperation;
@@ -253,7 +252,7 @@ final class WatchFeed {
         return steps.begin(run, new EntityRecorder.Source(connection.registration(), current.getConnectionId(),
                 current.getRunId() + "-pass-" + number,
                 request.hasOptions() ? request.getOptions() : Any.getDefaultInstance()),
-                new PostHooks.Trigger(Action.ACTION_WATCH, request), reconciling);
+                reconciling);
     }
 
     private static WatchOpen open(Connectors.Resolved connection, Run run, List<ScopeCursor> since,

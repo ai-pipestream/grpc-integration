@@ -45,7 +45,7 @@ final class AccessRefresh {
         if (bindings.stream().noneMatch(SinkBinding::getResolveAccess)) {
             return;
         }
-        for (String connectionId : SinkBindings.connections(catalog)) {
+        for (String connectionId : SinkBindings.connections(catalog, "")) {
             if (resolved(connectionId, bindings)) {
                 refresh(connectionId);
             }

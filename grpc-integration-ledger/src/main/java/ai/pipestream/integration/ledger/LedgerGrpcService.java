@@ -10,6 +10,8 @@ import ai.pipestream.integration.v1.ListAssetRevisionsRequest;
 import ai.pipestream.integration.v1.ListAssetRevisionsResponse;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.ListAssetsResponse;
+import ai.pipestream.integration.v1.ListHookDueRequest;
+import ai.pipestream.integration.v1.ListHookDueResponse;
 import ai.pipestream.integration.v1.ListUndeliveredRequest;
 import ai.pipestream.integration.v1.ListUndeliveredResponse;
 import ai.pipestream.integration.v1.WatchRequest;
@@ -66,6 +68,18 @@ public final class LedgerGrpcService extends LedgerServiceGrpc.LedgerServiceImpl
                     request.getKindsList(), request.getAfterPosition(), request.getResolveAccess(),
                     request.getPageSize(), request.getPageToken());
             observer.onNext(ListUndeliveredResponse.newBuilder()
+                    .addAllAssets(page.assets()).setNextPageToken(page.nextPageToken()).build());
+            observer.onCompleted();
+        } catch (Throwable t) {
+            LedgerErrors.fail(observer, t);
+        }
+    }
+
+    @Override
+    public void listHookDue(ListHookDueRequest request, StreamObserver<ListHookDueResponse> observer) {
+        try {
+            Ledger.Page page = ledger.hookDue(request);
+            observer.onNext(ListHookDueResponse.newBuilder()
                     .addAllAssets(page.assets()).setNextPageToken(page.nextPageToken()).build());
             observer.onCompleted();
         } catch (Throwable t) {

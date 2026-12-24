@@ -16,7 +16,7 @@ final class EntityErrors {
     static final String DOMAIN = "integration.pipestream.ai";
     /** A PRE hook refused the action. */
     static final String HOOK_VETOED = "HOOK_VETOED";
-    /** A hook whose failure policy is FAIL_ACTION failed or timed out. */
+    /** A PRE hook whose failure policy is FAIL_ACTION failed or timed out. */
     static final String HOOK_FAILED = "HOOK_FAILED";
     /** A watch of a run from a frame its log no longer holds. */
     static final String RUN_LOG_PRUNED = "RUN_LOG_PRUNED";

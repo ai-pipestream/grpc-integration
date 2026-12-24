@@ -5,6 +5,7 @@ import ai.pipestream.integration.v1.AssetPhase;
 import ai.pipestream.integration.v1.AssetStatus;
 import ai.pipestream.integration.v1.Checkpoint;
 import ai.pipestream.integration.v1.EntityRef;
+import ai.pipestream.integration.v1.HookResult;
 import ai.pipestream.integration.v1.HookRun;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.ScopeCursor;
@@ -119,7 +120,8 @@ class LedgerDeleteTest {
     @Test
     void aDeleteMarksTheRowWithNewPositionsAndEmptiesItsHookRuns() {
         Asset live = record(asset(SITE, "1").setCursor("old"));
-        ledger.recordHookRun(SITE, HookRun.newBuilder().setHookId("h").setRevisionId("1").build(), 0);
+        ledger.recordHookRun(SITE, HookRun.newBuilder().setResult(HookResult.HOOK_RESULT_COMPLETED)
+                .setHookId("h").setRevisionId("1").build(), 0);
 
         List<Ledger.Deleted> marked = delete(ledger, SITE, "run-2", "new", Optional.empty());
 

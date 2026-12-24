@@ -24,6 +24,7 @@ import ai.pipestream.integration.v1.GetSchemaRequest;
 import ai.pipestream.integration.v1.GetSchemaResponse;
 import ai.pipestream.integration.v1.GetTransformRequest;
 import ai.pipestream.integration.v1.GetTransformResponse;
+import ai.pipestream.integration.v1.HookPhase;
 import ai.pipestream.integration.v1.HookRegistration;
 import ai.pipestream.integration.v1.ListConnectionsRequest;
 import ai.pipestream.integration.v1.ListConnectionsResponse;
@@ -65,7 +66,6 @@ import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.DynamicMessage;
 import com.google.protobuf.FieldMask;
 import com.google.protobuf.InvalidProtocolBufferException;
-import com.google.protobuf.Message;
 import com.google.protobuf.Parser;
 import com.google.protobuf.Timestamp;
 import com.google.protobuf.util.FieldMaskUtil;
@@ -316,6 +316,7 @@ public final class Catalog implements AutoCloseable {
                         .describe(DescribeRequest.getDefaultInstance()).getConnector());
         Types types = described(endpoint, () -> Rules.connector(described));
         String id = described.getConnectorId();
+        long position = startPosition(described.getHooksList());
         ConnectorRegistration registration = ConnectorRegistration.newBuilder()
                 .setEndpoint(endpoint)
                 .setConnector(described)
@@ -342,7 +343,7 @@ public final class Catalog implements AutoCloseable {
                 }
             }
             retain(described.getTypes());
-            declare(id, endpoint, described.getHooksList());
+            declare(id, endpoint, described.getHooksList(), position);
             store.put(CONNECTORS, id, registration.toByteArray());
             return RegisterConnectorResponse.newBuilder().setRegistration(registration).build();
         });
@@ -426,13 +427,16 @@ public final class Catalog implements AutoCloseable {
     // ------------------------------------------------------------------
 
     /**
-     * Registers a hook, or replaces one that was registered this way.
+     * Registers a hook, or replaces one that was registered this way. A
+     * POST hook gets its start_position when its id is first registered
+     * under its version.
      *
      * @param request the hook and whether it may replace one
      * @return the stored hook
      */
     public RegisterHookResponse registerHook(RegisterHookRequest request) {
         HookRegistration hook = request.getHook();
+        long position = startPosition(List.of(hook));
         return atomic(() -> {
             String id = checked(() -> Rules.id(hook.getHookId(), "hook.hook_id"));
             required(hook.getEndpoint(), "hook.endpoint");
@@ -449,8 +453,7 @@ public final class Catalog implements AutoCloseable {
             if (store.get(HOOKS, id) != null && !request.getReplace()) {
                 throw CatalogErrors.exists("hook " + id + " is registered; set replace to change it");
             }
-            putHook(hook);
-            return RegisterHookResponse.newBuilder().setHook(hook).build();
+            return RegisterHookResponse.newBuilder().setHook(putHook(hook, position)).build();
         });
     }
 
@@ -1199,7 +1202,7 @@ public final class Catalog implements AutoCloseable {
         return null;
     }
 
-    private void declare(String connectorId, String endpoint, List<HookRegistration> hooks) {
+    private void declare(String connectorId, String endpoint, List<HookRegistration> hooks, long position) {
         Set<String> kept = new HashSet<>();
         for (HookRegistration declared : hooks) {
             String id = declared.getHookId();
@@ -1209,7 +1212,8 @@ public final class Catalog implements AutoCloseable {
                         + " declares, is registered already");
             }
             claim(id, HOOK);
-            putHook(declared.getEndpoint().isEmpty() ? declared.toBuilder().setEndpoint(endpoint).build() : declared);
+            putHook(declared.getEndpoint().isEmpty() ? declared.toBuilder().setEndpoint(endpoint).build() : declared,
+                    position);
             store.put(HOOK_OWNERS, id, connectorId.getBytes(StandardCharsets.UTF_8));
             store.put(DECLARED_HOOKS, connectorId + ":" + id, NOTHING);
         }
@@ -1221,8 +1225,23 @@ public final class Catalog implements AutoCloseable {
         }
     }
 
-    private void putHook(HookRegistration hook) {
-        HookRegistration before = read(HOOKS, hook.getHookId(), HookRegistration.parser());
+    /** The ledger position POST hooks registered now start after; 0 when none of the hooks needs one. */
+    private long startPosition(List<HookRegistration> hooks) {
+        return hooks.stream().anyMatch(hook -> hook.getPhase() == HookPhase.HOOK_PHASE_POST && !hook.getBackfill())
+                ? ledger(ledger::take) : 0;
+    }
+
+    /**
+     * Stores a hook with its start_position: the stored one while a POST
+     * hook keeps its version, otherwise the position given, or 0 with backfill.
+     */
+    private HookRegistration putHook(HookRegistration sent, long position) {
+        HookRegistration before = read(HOOKS, sent.getHookId(), HookRegistration.parser());
+        boolean kept = before != null && before.getPhase() == sent.getPhase()
+                && before.getVersion().equals(sent.getVersion());
+        long start = kept ? before.getStartPosition() : sent.getBackfill() ? 0 : position;
+        HookRegistration hook = sent.toBuilder()
+                .setStartPosition(sent.getPhase() == HookPhase.HOOK_PHASE_POST ? start : 0).build();
         if (before != null) {
             store.delete(HOOK_ORDER, orderKey(before));
         }
@@ -1231,6 +1250,7 @@ public final class Catalog implements AutoCloseable {
         if (hook.getTypes().getFileCount() > 0) {
             retain(hook.getTypes());
         }
+        return hook;
     }
 
     private void dropHook(String id) {

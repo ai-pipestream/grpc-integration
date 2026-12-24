@@ -11,6 +11,7 @@ import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.GetAssetRequest;
 import ai.pipestream.integration.v1.GetCheckpointRequest;
 import ai.pipestream.integration.v1.GetCheckpointResponse;
+import ai.pipestream.integration.v1.HookResult;
 import ai.pipestream.integration.v1.HookRun;
 import ai.pipestream.integration.v1.LedgerServiceGrpc;
 import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
@@ -610,7 +611,8 @@ class LedgerGrpcServiceTest {
     @Test
     void aHookRunIsRecordedOnlyWhileTheRowIsWhereTheRunStarted() {
         record(asset(PAGE, "1"));
-        HookRun run = HookRun.newBuilder().setHookId("parse").setHookVersion("1").setRevisionId("1")
+        HookRun run = HookRun.newBuilder().setResult(HookResult.HOOK_RESULT_COMPLETED)
+                .setHookId("parse").setHookVersion("1").setRevisionId("1")
                 .build();
 
         RecordHookRunResponse recorded = writes.recordHookRun(RecordHookRunRequest.newBuilder()
@@ -720,7 +722,8 @@ class LedgerGrpcServiceTest {
         writes.recordDelivery(RecordDeliveryRequest.newBuilder().setRef(PAGE).setBindingId("b1")
                 .setRowVersion(written.getRowVersion()).setAck(DeliveryAck.getDefaultInstance()).build());
         writes.recordHookRun(RecordHookRunRequest.newBuilder().setRef(PAGE)
-                .setHookRun(HookRun.newBuilder().setHookId("parse").setRevisionId("1")).build());
+                .setHookRun(HookRun.newBuilder().setResult(HookResult.HOOK_RESULT_COMPLETED)
+                        .setHookId("parse").setRevisionId("1")).build());
         writes.recordWriteReceipt(RecordWriteReceiptRequest.newBuilder().setReceipt(
                 WriteReceipt.newBuilder().setEntity(PAGE).setRevisionId("2")).build());
         record(asset(ref("page", "2"), "1"));

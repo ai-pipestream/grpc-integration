@@ -3,6 +3,7 @@ syntax = "proto3";
 package ai.pipestream.integration.v1;
 
 import "ai/pipestream/integration/v1/entity.proto";
+import "ai/pipestream/integration/v1/hook.proto";
 import "ai/pipestream/integration/v1/sink.proto";
 import "ai/pipestream/integration/v1/write.proto";
 import "google/protobuf/timestamp.proto";
@@ -29,8 +30,9 @@ option java_package = "ai.pipestream.integration.v1";
 // Delivery state: for each sink binding a row keeps the row_version the
 // binding last acknowledged (Asset.deliveries). What a binding has still
 // to receive is read from there, so it survives a restart of the core.
-// The last completed run of each POST hook is kept the same way
-// (Asset.hook_runs).
+// The last outcome of each POST hook is kept the same way
+// (Asset.hook_runs), and what a hook has still to run on is read from
+// there (LedgerService.ListHookDue).
 //
 // The payload of a recorded revision comes from the core's payload store
 // when it holds it, otherwise from the connector's Fetch. The core always
@@ -99,7 +101,7 @@ message SinkDelivery {
   string revision_id = 7;
 }
 
-// The last completed run of one POST hook on a row.
+// How one POST hook last ended on a row: completed, or failed for good.
 message HookRun {
   // The hook.
   string hook_id = 1;
@@ -110,8 +112,16 @@ message HookRun {
   string revision_id = 3;
   // Asset.content_revision_id it ran on.
   string content_revision_id = 4;
-  // When it completed.
-  google.protobuf.Timestamp completed_at = 5;
+  // When it ended.
+  google.protobuf.Timestamp ended_at = 5;
+  // HOOK_RESULT_COMPLETED, or HOOK_RESULT_FAILED or HOOK_RESULT_TIMED_OUT
+  // for an invocation that failed for good.
+  HookResult result = 6;
+  // Failure detail when result is not COMPLETED. Never contains secrets.
+  string error_message = 7;
+  // The invocation that ended this way and those on the same revision that
+  // passed the timeout before it, counted since the core last started.
+  int32 attempts = 8;
 }
 
 // One entity as the ledger currently knows it.
@@ -222,8 +232,8 @@ message Asset {
   // (RefreshAccess). A binding without resolve_access has nothing to
   // receive once it acknowledged a row_version not less than this.
   int64 change_position = 38;
-  // The last completed run of each POST hook on the row. Emptied when the
-  // row is deleted, so a row that comes back runs its hooks again.
+  // How each POST hook last ended on the row. Emptied when the row is
+  // deleted, so a row that comes back runs its hooks again.
   repeated HookRun hook_runs = 39;
   // The ledger position of the row's last delete; 0 = never deleted.
   int64 deleted_position = 40;
@@ -242,8 +252,8 @@ message Checkpoint {
   string connection_id = 1;
   // Entries per scope, in order of the scope's asset_id, the
   // connection-wide entry first: a scope's cursor, from the last sweep of
-  // it that was recorded to its end and whose FAIL_ACTION POST hooks
-  // succeeded, and the time its last full sweep counts from. A stored entry
+  // it that was recorded to its end, and the time its last full sweep
+  // counts from. A stored entry
   // holds a cursor, a time or both; a scope that has no cursor holds an
   // empty one beside its time. On a read these are the entries of one page;
   // on a merge, the entries to merge and then those as stored.
@@ -273,6 +283,12 @@ service LedgerService {
 
   // Revisions recorded for one asset, newest first, paginated.
   rpc ListAssetRevisions(ListAssetRevisionsRequest) returns (ListAssetRevisionsResponse);
+
+  // The rows of one connection a POST hook has still to run on, in
+  // change_position order, paginated. A page examines a bounded number of
+  // the rows written since the ledger last found none due for the hook
+  // under that version.
+  rpc ListHookDue(ListHookDueRequest) returns (ListHookDueResponse);
 
   // Stream of the rows written, in row_version order: every row whose
   // row_version is greater than after_position, as it is when the stream
@@ -446,11 +462,11 @@ service LedgerWriteService {
   // reconciled until RecordAsset writes the entity's first revision.
   rpc RecordWriteReceipt(RecordWriteReceiptRequest) returns (RecordWriteReceiptResponse);
 
-  // Record that a POST hook completed on a row's current revision
-  // (Asset.hook_runs), replacing the hook's earlier entry. Ignored when
-  // the row has moved to another revision, is DELETED, or was deleted
-  // since the invocation started (deleted_position differs). An entity
-  // the ledger has no row for is NOT_FOUND.
+  // Record how a POST hook ended on a row's current revision
+  // (Asset.hook_runs), completed or failed for good, replacing the hook's
+  // earlier entry. Ignored when the row has moved to another revision, is
+  // DELETED, or was deleted since the invocation started (deleted_position
+  // differs). An entity the ledger has no row for is NOT_FOUND.
   rpc RecordHookRun(RecordHookRunRequest) returns (RecordHookRunResponse);
 }
 
@@ -555,6 +571,45 @@ message ListAssetRevisionsResponse {
   // offered, with row_version 0.
   repeated Asset revisions = 1;
   // Token for the next page; empty when this is the last.
+  string next_page_token = 2;
+}
+
+// Selects the rows of one connection a POST hook has still to run on: the
+// live depth-0 rows of the hook's kinds whose change_position is greater
+// than after_position and whose hook_runs holds no entry of the hook under
+// hook_version for the row's revision_id (content_revision_id with
+// content_keyed), whatever the entry's result. A row whose current
+// revision is the platform's own write echoed back (Asset.self_write) is
+// due only when its last_write_binding_id is one of
+// parse_published_binding_ids.
+message ListHookDueRequest {
+  // The connection whose rows are read. Required.
+  string connection_id = 1;
+  // HookRegistration.hook_id. Required.
+  string hook_id = 2;
+  // HookRegistration.version.
+  string hook_version = 3;
+  // HookRegistration.kinds; empty = every connector kind.
+  repeated string kinds = 4;
+  // HookRegistration.content_keyed.
+  bool content_keyed = 5;
+  // HookRegistration.start_position.
+  int64 after_position = 6;
+  // The publish bindings of the connection with parse_published.
+  repeated string parse_published_binding_ids = 7;
+  // Most rows one page examines; 0 = the server's batch size, which is also
+  // the most it can be.
+  int32 page_size = 8;
+  // Token from the previous page; empty = first page.
+  string page_token = 9;
+}
+
+// One page of the rows a POST hook has still to run on.
+message ListHookDueResponse {
+  // The due rows among those the page examined, in change_position order.
+  // May be empty while next_page_token is set.
+  repeated Asset assets = 1;
+  // Token for the next page; empty when no later row was left to examine.
   string next_page_token = 2;
 }
 
@@ -835,11 +890,11 @@ message RecordDeliveryResponse {
   Asset asset = 1;
 }
 
-// Request to record a completed POST hook run.
+// Request to record how a POST hook ended on a row.
 message RecordHookRunRequest {
   // The entity the hook ran on.
   EntityRef ref = 1;
-  // The run to record. hook_id and revision_id are required.
+  // The outcome to record. hook_id, revision_id and result are required.
   HookRun hook_run = 2;
   // Asset.deleted_position of the row when the invocation started.
   int64 deleted_position = 3;

@@ -82,9 +82,8 @@ import java.util.function.Function;
  * connector, so callers never hold secrets. Custom actions and writes store
  * their receipts on the ledger, and the changes a custom action answers are
  * recorded there. Extract and watch runs record their passes on the ledger
- * and log every frame in a {@link RunStore}. POST hooks run on every
- * recorded connector change of a run or a custom action. What a pass listed
- * in full can be reconciled after it, and the lineage of a recorded revision
+ * and log every frame in a {@link RunStore}. POST hooks run on the rows the
+ * ledger lists as due for them. What a pass listed in full can be reconciled after it, and the lineage of a recorded revision
  * is read from the ledger. The entities a discover or a fetch passes on are
  * not recorded and carry no Content.reference. {@code MapEntity} and
  * {@code ProjectEntity} apply a transform of the catalog to one recorded
@@ -130,6 +129,7 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     private final Runs runs;
     private final Reconciles reconciles;
     private final LineageWalk lineage;
+    private final PostHooks postHooks;
     private final SinkDeliveries deliveries;
     private final ContentReads contentReads;
     private final Transforms transforms;
@@ -152,17 +152,18 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         this.hooks = new PreHooks(catalog, connectors::channel, hookTimeout);
         EntityRecorder recorder = new EntityRecorder(catalog, LedgerWriteServiceGrpc.newBlockingStub(ledger),
                 payloads);
-        PostHooks postHooks = new PostHooks(catalog, recorder, LedgerWriteServiceGrpc.newBlockingStub(ledger),
-                LedgerServiceGrpc.newBlockingStub(ledger),
-                connectors::channel, hookTimeout);
-        this.customActions = new CustomActions(connectors, hooks, postHooks, recorder);
+        Refetches refetches = new Refetches(connectors, recorder, LedgerServiceGrpc.newBlockingStub(ledger));
+        this.postHooks = new PostHooks(catalog, connectors, recorder, refetches, payloads,
+                LedgerServiceGrpc.newBlockingStub(ledger), LedgerServiceGrpc.newStub(ledger),
+                LedgerWriteServiceGrpc.newBlockingStub(ledger), hookTimeout, LedgerWorkers.DEFAULT_POLL);
+        this.customActions = new CustomActions(connectors, hooks, recorder);
         this.writes = new WriteEntities(connectors, hooks, recorder, LedgerServiceGrpc.newBlockingStub(ledger));
         this.lineage = new LineageWalk(LedgerServiceGrpc.newBlockingStub(ledger));
         this.contentReads = new ContentReads(connectors, recorder, payloads,
                 LedgerServiceGrpc.newBlockingStub(ledger), lineage);
         this.runLog = new RunLog(runs, runLogFrames);
         AccessRefresh accessRefresh = new AccessRefresh(catalog, LedgerWriteServiceGrpc.newBlockingStub(ledger));
-        this.runs = new Runs(connectors, hooks, postHooks, recorder, LedgerWriteServiceGrpc.newBlockingStub(ledger),
+        this.runs = new Runs(connectors, hooks, recorder, LedgerWriteServiceGrpc.newBlockingStub(ledger),
                 LedgerServiceGrpc.newBlockingStub(ledger), LedgerServiceGrpc.newStub(ledger), runLog, accessRefresh);
         this.reconciles = new Reconciles(connectors, hooks, runs,
                 new MarkerReconciler(LedgerWriteServiceGrpc.newBlockingStub(ledger), recorder));
@@ -170,9 +171,9 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
                 new TransformInputs(connectors, recorder, payloads, LedgerServiceGrpc.newBlockingStub(ledger),
                         lineage),
                 new Supersedes(LedgerServiceGrpc.newBlockingStub(ledger), recorder));
-        this.deliveries = new SinkDeliveries(catalog, connectors, recorder, postHooks, payloads,
+        this.deliveries = new SinkDeliveries(catalog, connectors, recorder, refetches, payloads,
                 LedgerServiceGrpc.newBlockingStub(ledger), LedgerServiceGrpc.newStub(ledger),
-                LedgerWriteServiceGrpc.newBlockingStub(ledger), accessRefresh, SinkDeliveries.DEFAULT_POLL);
+                LedgerWriteServiceGrpc.newBlockingStub(ledger), accessRefresh, LedgerWorkers.DEFAULT_POLL);
     }
 
     /** Runs again the pass of every run the store holds as RUNNING: runs a stopped process left behind. */
@@ -188,6 +189,20 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         deliveries.start();
     }
 
+    /** Starts running the POST hooks on the recorded rows that are due for them. */
+    public void startPostHooks() {
+        postHooks.start();
+    }
+
+    /**
+     * The runner of the POST hooks, for tests that run a round themselves.
+     *
+     * @return the runner
+     */
+    PostHooks postHooks() {
+        return postHooks;
+    }
+
     /**
      * The sink deliverer, for tests that run a round themselves.
      *
@@ -197,9 +212,10 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         return deliveries;
     }
 
-    /** Stops the deliveries and the passes in progress, leaving their runs RUNNING, and shuts down the channels. */
+    /** Stops the hooks, the deliveries and the passes in progress, leaving their runs RUNNING, and shuts down the channels. */
     @Override
     public void close() {
+        postHooks.close();
         deliveries.close();
         runs.close();
         connectors.close();

@@ -6,6 +6,7 @@ import ai.pipestream.integration.v1.AssetStatus;
 import ai.pipestream.integration.v1.EntityAccess;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.EntityRevision;
+import ai.pipestream.integration.v1.HookResult;
 import ai.pipestream.integration.v1.HookRun;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.SinkDelivery;
@@ -441,7 +442,8 @@ class LedgerRecordTest {
     @Test
     void aDeletedRowLivesAgainOnTheRevisionAndFingerprintItWasDeletedWith() {
         record(asset(PAGE, "1"));
-        ledger.recordHookRun(PAGE, HookRun.newBuilder().setHookId("h").setRevisionId("1").build(), 0);
+        ledger.recordHookRun(PAGE, HookRun.newBuilder().setResult(HookResult.HOOK_RESULT_COMPLETED)
+                .setHookId("h").setRevisionId("1").build(), 0);
         Asset deleted = delete(ledger, PAGE, "run-1", "", Optional.empty()).get(0).asset();
 
         Ledger.Recorded revived = record(asset(PAGE, "1"));

@@ -210,7 +210,7 @@ class SinkDeliveryTest {
         bind("b1", false);
         recorder.record(source, upsert("c1", page("P1", "r1", 5)));
 
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         Asset row = row(ref("page", "P1"));
         assertThat(sink.received).hasSize(1);
@@ -230,11 +230,11 @@ class SinkDeliveryTest {
         assertThat(delivered.getDeliveredRowVersion()).isEqualTo(row.getRowVersion());
         assertThat(delivered.getAccession().getDocId()).isEqualTo("P1");
 
-        deliveries.deliverDue();
+        deliveries.runDue();
         assertThat(sink.received).hasSize(1);
 
         recorder.record(source, upsert("c2", page("P1", "r2", 6)));
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         assertThat(sink.received).hasSize(2);
         assertThat(sink.received.get(1).getBase()).isEqualTo(delivered.getAccession());
@@ -247,18 +247,18 @@ class SinkDeliveryTest {
         recorder.record(source, upsert("c1", page("P1", "r1", 5)));
         sink.answers.add(error(Code.UNAVAILABLE, true));
 
-        deliveries.deliverDue();
+        deliveries.runDue();
         assertThat(sink.received).hasSize(1);
         assertThat(entry(row(ref("page", "P1")), "b1")).isEmpty();
 
-        deliveries.deliverDue();
+        deliveries.runDue();
         assertThat(sink.received).hasSize(2);
         long delivered = entry(row(ref("page", "P1")), "b1").orElseThrow().getDeliveredRowVersion();
         assertThat(delivered).isEqualTo(row(ref("page", "P1")).getRowVersion());
 
         recorder.record(source, upsert("c2", page("P1", "r2", 6)));
         sink.answers.add(error(Code.INVALID_ARGUMENT, false));
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         Asset row = row(ref("page", "P1"));
         SinkDelivery failed = entry(row, "b1").orElseThrow();
@@ -266,7 +266,7 @@ class SinkDeliveryTest {
         assertThat(failed.getDeliveredRowVersion()).isEqualTo(delivered);
         assertThat(failed.getErrorMessage()).isEqualTo("INVALID_ARGUMENT: sink says INVALID_ARGUMENT");
 
-        deliveries.deliverDue();
+        deliveries.runDue();
         assertThat(sink.received).hasSize(3);
     }
 
@@ -281,8 +281,8 @@ class SinkDeliveryTest {
         recorder.record(source, upsert("c2", page("P2", "r1", 6)));
         sink.refusal.set(Status.RESOURCE_EXHAUSTED.withDescription(text));
 
-        deliveries.deliverDue();
-        deliveries.deliverDue();
+        deliveries.runDue();
+        deliveries.runDue();
 
         assertThat(sink.received).extracting(request -> request.getChange().getEntity().getRef().getNativeId())
                 .containsExactly("P1", "P2");
@@ -304,11 +304,11 @@ class SinkDeliveryTest {
         derived("D2", subject, false);
         recorder.record(source, upsert("c1", page("P1", "r1", 5)));
 
-        deliveries.deliverDue();
+        deliveries.runDue();
         assertThat(sink.received).extracting(request -> request.getChange().getEntity().getRef().getNativeId())
                 .containsExactly("P1");
 
-        deliveries.deliverDue();
+        deliveries.runDue();
         List<DeliverRequest> digests = received("digest");
         assertThat(digests).hasSize(1);
         DeliverRequest digest = digests.getFirst();
@@ -362,7 +362,7 @@ class SinkDeliveryTest {
         core.payloads.remove(assetId);
         connector.fetched = past(upsert("c1", page("P1", "r1", 5)), 0).getEntity();
 
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         assertThat(connector.calls).filteredOn(FetchRequest.class::isInstance).hasSize(1);
         FetchRequest fetch = (FetchRequest) connector.calls.stream().filter(FetchRequest.class::isInstance)
@@ -377,7 +377,7 @@ class SinkDeliveryTest {
         recorder.record(source, past(upsert("c2", page("P1", "r2", 6)), 1));
         core.payloads.remove(assetId);
         connector.fetched = null;
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         Asset row = row(ref("page", "P1"));
         assertThat(row.hasDeletedAt()).isTrue();
@@ -404,7 +404,7 @@ class SinkDeliveryTest {
                 .addControls(ref("group", "G9")).setCompleteness(AclCompleteness.ACL_COMPLETENESS_COMPLETE).build();
         recorder.record(source, upsert("c1", page("P1", "r1", 5).toBuilder().setAccess(access).build()));
 
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         List<DeliverRequest> pages = received("page");
         assertThat(pages).hasSize(1);
@@ -416,7 +416,7 @@ class SinkDeliveryTest {
                 .containsExactly(ref("group", "G1"), ref("group", "G9"));
 
         recorder.record(source, upsert("g2", group("G1", "g-r2")));
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         pages = received("page");
         assertThat(pages).hasSize(2);
@@ -439,12 +439,12 @@ class SinkDeliveryTest {
                 .setCompleteness(AclCompleteness.ACL_COMPLETENESS_COMPLETE).build();
         Entity page = page("P1", "r1", 5).toBuilder().setAccess(access).setContentRevisionId("content-1").build();
         recorder.record(source, upsert("c1", page));
-        deliveries.deliverDue();
+        deliveries.runDue();
         Asset first = row(ref("page", "P1"));
 
         recorder.record(source, upsert("g2", group("G1", "g-r2")));
         core.payloads.remove(first.getAssetId());
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         DeliverRequest refresh = received("page").getLast();
         assertThat(received("page")).hasSize(2);
@@ -462,7 +462,7 @@ class SinkDeliveryTest {
 
         recorder.record(source, upsert("c2", page.toBuilder().setAccess(access.toBuilder()
                 .addControls(ref("group", "G2"))).build()));
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         DeliverRequest changed = received("page").getLast();
         assertThat(received("page")).hasSize(3);

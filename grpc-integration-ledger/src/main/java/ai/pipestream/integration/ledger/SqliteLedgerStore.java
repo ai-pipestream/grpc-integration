@@ -65,13 +65,14 @@ final class SqliteLedgerStore implements LedgerStore {
                     + " (connection_id, scope_id, kind, seen_position) WHERE " + UNDERIVED,
             "CREATE INDEX IF NOT EXISTS ledger_rows_version ON ledger_rows (connection_id, row_version, kind)",
             "CREATE INDEX IF NOT EXISTS ledger_rows_written ON ledger_rows (row_version)",
+            "CREATE INDEX IF NOT EXISTS ledger_rows_change ON ledger_rows (connection_id, change_position, kind)",
             """
-            CREATE TABLE IF NOT EXISTS ledger_delivery_marks (
-              binding_id TEXT NOT NULL,
+            CREATE TABLE IF NOT EXISTS ledger_marks (
+              reader TEXT NOT NULL,
               connection_id TEXT NOT NULL,
               filter TEXT NOT NULL,
               position INTEGER NOT NULL,
-              PRIMARY KEY (binding_id, connection_id)
+              PRIMARY KEY (reader, connection_id)
             )
             """,
             """
@@ -485,7 +486,7 @@ final class SqliteLedgerStore implements LedgerStore {
     }
 
     @Override
-    public List<Versioned> versions(String connectionId, long rowVersion, Set<String> kinds, int limit) {
+    public List<Positioned> versions(String connectionId, long rowVersion, Set<String> kinds, int limit) {
         List<Object> parameters = new ArrayList<>();
         String payload = "payload";
         if (!kinds.isEmpty()) {
@@ -500,29 +501,35 @@ final class SqliteLedgerStore implements LedgerStore {
         return read("SELECT row_version, " + payload + " FROM ledger_rows WHERE "
                 + (connectionId.isEmpty() ? "" : "connection_id = ? AND ")
                 + "row_version > ? ORDER BY row_version LIMIT ?", parameters,
-                result -> new Versioned(result.getLong(1), asset(result.getBytes(2))));
+                result -> new Positioned(result.getLong(1), asset(result.getBytes(2))));
     }
 
     @Override
-    public DeliveryMark deliveryMark(String bindingId, String connectionId) {
-        try (PreparedStatement statement = prepare(
-                "SELECT filter, position FROM ledger_delivery_marks WHERE binding_id = ? AND connection_id = ?",
-                List.of(bindingId, connectionId));
-                ResultSet result = statement.executeQuery()) {
-            return result.next() ? new DeliveryMark(result.getString(1), result.getLong(2)) : null;
-        } catch (SQLException e) {
-            throw failed("read a delivery mark", e);
-        }
+    public List<Positioned> changes(String connectionId, long changePosition, Set<String> kinds, int limit) {
+        List<Object> parameters = new ArrayList<>(kinds);
+        parameters.addAll(List.of(connectionId, changePosition, limit));
+        return read("SELECT change_position, CASE WHEN " + UNDERIVED
+                + (kinds.isEmpty() ? "" : " AND kind IN (" + marks(kinds.size()) + ")") + " THEN payload END"
+                + " FROM ledger_rows WHERE connection_id = ? AND change_position > ?"
+                + " ORDER BY change_position LIMIT ?", parameters,
+                result -> new Positioned(result.getLong(1), asset(result.getBytes(2))));
     }
 
     @Override
-    public void putDeliveryMark(String bindingId, String connectionId, DeliveryMark mark) {
+    public Mark mark(String reader, String connectionId) {
+        List<Mark> held = read("SELECT filter, position FROM ledger_marks WHERE reader = ? AND connection_id = ?",
+                List.of(reader, connectionId), result -> new Mark(result.getString(1), result.getLong(2)));
+        return held.isEmpty() ? null : held.getFirst();
+    }
+
+    @Override
+    public void putMark(String reader, String connectionId, Mark mark) {
         update("""
-                INSERT INTO ledger_delivery_marks (binding_id, connection_id, filter, position)
+                INSERT INTO ledger_marks (reader, connection_id, filter, position)
                 VALUES (?, ?, ?, ?)
-                ON CONFLICT (binding_id, connection_id) DO UPDATE SET
+                ON CONFLICT (reader, connection_id) DO UPDATE SET
                   filter = excluded.filter, position = excluded.position
-                """, List.of(bindingId, connectionId, mark.filter(), mark.position()));
+                """, List.of(reader, connectionId, mark.filter(), mark.position()));
     }
 
     @Override

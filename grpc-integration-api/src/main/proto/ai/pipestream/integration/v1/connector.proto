@@ -319,7 +319,7 @@ message ScopeCompleted {
   // Position the next pass resumes this scope from: the same kind of value
   // as ScopeCursor.cursor, for `scope` (unset = the connection-wide
   // cursor). It covers only what the stream sent before this marker. Once
-  // that is recorded and its POST hooks have ended, the core reconciles the
+  // that is recorded, the core reconciles the
   // marker when it is one it reconciles (the run's `reconcile`, `reswept`,
   // `full_sweep_at`), then merges the cursor into the stored checkpoint, so
   // a pass that fails or is cancelled later keeps it. When the reconcile
@@ -538,8 +538,7 @@ message WatchOpen {
 }
 
 // The caller is done with every frame up to one sequence: each change is
-// recorded, every POST hook invocation on it has ended, and the
-// FAIL_ACTION ones completed.
+// recorded.
 message WatchAck {
   // WatchChangesResponse.sequence of the last such frame. The connector
   // may now acknowledge upstream the source events behind the frames up to

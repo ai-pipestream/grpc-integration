@@ -2,6 +2,7 @@ package ai.pipestream.integration.catalog;
 
 import ai.pipestream.integration.v1.Action;
 import ai.pipestream.integration.v1.GetSchemaRequest;
+import ai.pipestream.integration.v1.HookFailurePolicy;
 import ai.pipestream.integration.v1.HookPhase;
 import ai.pipestream.integration.v1.HookRegistration;
 import ai.pipestream.integration.v1.ListHooksRequest;
@@ -55,9 +56,10 @@ class CatalogHookTest extends CatalogTestBase {
 
         HookRegistration stored = put(parse);
 
-        assertThat(stored).isEqualTo(parse.build());
+        assertThat(stored.getStartPosition()).isPositive();
+        assertThat(stored).isEqualTo(parse.setStartPosition(stored.getStartPosition()).build());
         assertThat(catalog.listHooks(ListHooksRequest.getDefaultInstance()).getHooksList())
-                .containsExactly(parse.build());
+                .containsExactly(stored);
         assertThat(catalog.getSchema(GetSchemaRequest.newBuilder()
                 .setSchemaFingerprint(Schemas.fingerprint(parseTypes())).build()).getTypes())
                 .isEqualTo(parseTypes());
@@ -94,7 +96,7 @@ class CatalogHookTest extends CatalogTestBase {
     }
 
     @Test
-    void fieldsOfAPostOrACustomHookAreRefusedOnOthers() {
+    void fieldsOfAPreAPostOrACustomHookAreRefusedOnOthers() {
         assertThat(putCode(pre("a", Action.ACTION_EXTRACT).addEmits(kind("text", TEXT)).setTypes(parseTypes())))
                 .isEqualTo(Status.Code.INVALID_ARGUMENT);
         assertThat(putCode(pre("b", Action.ACTION_EXTRACT).setContentKeyed(true)))
@@ -104,7 +106,15 @@ class CatalogHookTest extends CatalogTestBase {
                 .isEqualTo(Status.Code.OK);
         assertThat(putCode(hook("e").setTimeout(Duration.getDefaultInstance())))
                 .isEqualTo(Status.Code.INVALID_ARGUMENT);
-        assertThat(putCode(hook("f").setFailurePolicyValue(99))).isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(putCode(pre("f", Action.ACTION_EXTRACT).setFailurePolicyValue(99)))
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(putCode(hook("f").setFailurePolicy(HookFailurePolicy.HOOK_FAILURE_POLICY_CONTINUE)))
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(putCode(pre("f", Action.ACTION_EXTRACT).setBackfill(true)))
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(putCode(pre("f", Action.ACTION_EXTRACT).setMaxAttempts(2)))
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(putCode(hook("f").setMaxAttempts(-1))).isEqualTo(Status.Code.INVALID_ARGUMENT);
         assertThat(putCode(hook("g").addKinds(""))).isEqualTo(Status.Code.INVALID_ARGUMENT);
     }
 
@@ -138,6 +148,50 @@ class CatalogHookTest extends CatalogTestBase {
         assertThat(hooks).hasSize(1);
         assertThat(hooks.get(0).getVersion()).isEqualTo("2");
         assertThat(hooks.get(0).getOrder()).isEqualTo(7);
+    }
+
+    @Test
+    void aPostHookStartsAtTheLedgerPositionOfTheFirstRegistrationUnderItsVersion() {
+        long first = put(hook("parse").setVersion("1").setStartPosition(9_000)).getStartPosition();
+        assertThat(first).isPositive().isLessThan(9_000);
+
+        assertThat(replaced(hook("parse").setVersion("1").setOrder(3).setBackfill(true))).isEqualTo(first);
+        long second = replaced(hook("parse").setVersion("2"));
+        assertThat(second).isGreaterThan(first);
+        assertThat(replaced(hook("parse").setVersion("3").setBackfill(true))).isZero();
+        assertThat(replaced(hook("parse").setVersion("3"))).isZero();
+        assertThat(replaced(pre("parse", Action.ACTION_EXTRACT).setVersion("3").setStartPosition(4))).isZero();
+        assertThat(replaced(hook("parse").setVersion("3"))).isGreaterThan(second);
+    }
+
+    private long replaced(HookRegistration.Builder hook) {
+        catalog.registerHook(RegisterHookRequest.newBuilder().setHook(hook).setReplace(true).build());
+        return catalog.listHooks(ListHooksRequest.getDefaultInstance()).getHooks(0).getStartPosition();
+    }
+
+    @Test
+    void aHookAConnectorDeclaresKeepsItsStartWhenTheConnectorIsRegisteredAgain() throws Exception {
+        register("confluence", confluence().addHooks(hook("confluence.parse").setVersion("1")));
+        long first = catalog.listHooks(ListHooksRequest.getDefaultInstance()).getHooks(0).getStartPosition();
+        assertThat(first).isPositive();
+
+        register("confluence", confluence().addHooks(hook("confluence.parse").setVersion("1")));
+        assertThat(catalog.listHooks(ListHooksRequest.getDefaultInstance()).getHooks(0).getStartPosition())
+                .isEqualTo(first);
+        register("confluence", confluence().addHooks(hook("confluence.parse").setVersion("2")));
+        assertThat(catalog.listHooks(ListHooksRequest.getDefaultInstance()).getHooks(0).getStartPosition())
+                .isGreaterThan(first);
+    }
+
+    @Test
+    void onlyAPostHookWithoutBackfillAsksTheLedgerForAPosition() throws Exception {
+        put(pre("guard", Action.ACTION_WRITE));
+        put(hook("all").setBackfill(true));
+        register("confluence", confluence());
+        assertThat(ledgerCalls).isEmpty();
+
+        put(hook("parse"));
+        assertThat(ledgerCalls).containsExactly("take");
     }
 
     @Test

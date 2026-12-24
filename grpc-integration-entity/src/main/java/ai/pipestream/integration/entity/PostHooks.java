@@ -11,8 +11,9 @@ import ai.pipestream.integration.v1.EntityAccess;
 import ai.pipestream.integration.v1.EntityKind;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.EntityRevision;
-import ai.pipestream.integration.v1.HookFailurePolicy;
-import ai.pipestream.integration.v1.HookOutcome;
+import ai.pipestream.integration.v1.GetAssetRequest;
+import ai.pipestream.integration.v1.ListHookDueRequest;
+import ai.pipestream.integration.v1.ListHookDueResponse;
 import ai.pipestream.integration.v1.HookPhase;
 import ai.pipestream.integration.v1.HookRegistration;
 import ai.pipestream.integration.v1.HookResult;
@@ -26,166 +27,278 @@ import ai.pipestream.integration.v1.Lineage;
 import ai.pipestream.integration.v1.ProducerKind;
 import ai.pipestream.integration.v1.RecordHookRunRequest;
 import ai.pipestream.integration.v1.SourceGuard;
-import com.google.protobuf.Any;
 import com.google.protobuf.Descriptors.Descriptor;
-import com.google.protobuf.Message;
-import com.google.protobuf.Timestamp;
 import io.grpc.Context;
-import io.grpc.ManagedChannel;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
- * Runs the POST hooks on a recorded connector change. A hook registered on
- * EXTRACT for the connector and the entity's kind runs on each upsert that
- * wrote or replayed the row's current revision, unless the change is a
- * self_write or access_only, or the hook's last completed run on the row
- * (Asset.hook_runs) was on the same revision under the same version (the
- * same content revision for a content_keyed hook). Each derived change is
+ * Runs the POST hooks registered on EXTRACT (hook.proto). Each hook has a
+ * worker of its own, which reads the rows of the connections the hook
+ * applies to that it has still to run on (LedgerService.ListHookDue),
+ * oldest change first, and invokes the hook on one at a time, with the
+ * envelope of the row's current revision; when the payload store holds none
+ * the entity is fetched again through its connector. Each derived change is
  * checked against the hook's emitted kinds, given its ref (the hook's id as
  * connector_id, the connection of the source), lineage, access,
  * fingerprints and revision, and recorded under a guard on the source as it
  * was when the hook started; its content is inline, or by the claim check
- * of the source. The completed run is then recorded on the
- * source row. A hook that fails stops the action unless its failure policy
- * is CONTINUE.
+ * of the source. How the invocation ended is then recorded on the source
+ * row (RecordHookRun), unless the row moved on meanwhile. An UNAVAILABLE or
+ * RESOURCE_EXHAUSTED answer, a hook that refuses the core's call token, and
+ * a timeout that is not the last the hook may have on the revision leave
+ * the row due and pause the hook.
  */
-final class PostHooks {
+final class PostHooks extends LedgerWorkers<PostHooks.Assignment> {
 
-    /**
-     * The action whose changes the hooks run on.
-     *
-     * @param action EXTRACT, WATCH or CUSTOM
-     * @param request the facade request that started it
-     */
-    record Trigger(Action action, Message request) {
+    /** How many invocations on one revision may time out, for a hook that names no max_attempts. */
+    static final int DEFAULT_MAX_ATTEMPTS = 3;
+
+    /** What a worker runs: the hook as registered and the connections whose rows it runs on. */
+    record Assignment(HookRegistration hook, List<String> connections) {
     }
 
-    /**
-     * What the hooks on one change produced.
-     *
-     * @param outcomes how each hook ended
-     * @param derived each derived change as recorded
-     */
-    record Results(Consumer<HookOutcome> outcomes, Consumer<Change> derived) {
+    /** The timeouts in a row of a hook on one revision. */
+    private record Timeouts(String assetId, String revisionId, int count) {
     }
+
+    private static final System.Logger LOG = System.getLogger(PostHooks.class.getName());
 
     private final Catalog catalog;
+    private final Connectors connectors;
     private final EntityRecorder recorder;
+    private final Refetches refetches;
+    private final PayloadStore payloads;
+    private final LedgerServiceGrpc.LedgerServiceBlockingStub ledger;
     private final LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite;
     private final Supersedes supersedes;
-    private final Function<String, ManagedChannel> channels;
     private final Duration defaultTimeout;
+    private final Map<String, Timeouts> timeouts = new ConcurrentHashMap<>();
 
     /**
-     * Creates the runner.
+     * Creates the runner; no hook runs until {@link #start}.
      *
      * @param catalog where the hooks are registered and their types kept
+     * @param connectors gives the connections and the channels to the hooks
      * @param recorder records the derived changes
-     * @param ledgerWrite records the completed runs
-     * @param ledger reads the source row and lists the outputs to supersede
-     * @param channels gives the channel to a hook's endpoint
+     * @param refetches fetches an entity again whose envelope is missing
+     * @param payloads holds the recorded envelopes
+     * @param ledger reads the rows due and lists the outputs to supersede
+     * @param ledgerWatch the ledger's async stub, watched for the rows written
+     * @param ledgerWrite records how the invocations ended
      * @param defaultTimeout the deadline of a hook that names none
+     * @param poll the longest time between two rounds
      */
-    PostHooks(Catalog catalog, EntityRecorder recorder,
-            LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite,
-            LedgerServiceGrpc.LedgerServiceBlockingStub ledger,
-            Function<String, ManagedChannel> channels, Duration defaultTimeout) {
+    PostHooks(Catalog catalog, Connectors connectors, EntityRecorder recorder, Refetches refetches,
+            PayloadStore payloads, LedgerServiceGrpc.LedgerServiceBlockingStub ledger,
+            LedgerServiceGrpc.LedgerServiceStub ledgerWatch,
+            LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite, Duration defaultTimeout,
+            Duration poll) {
+        super("hook", ledgerWatch, poll);
         this.catalog = catalog;
+        this.connectors = connectors;
         this.recorder = recorder;
+        this.refetches = refetches;
+        this.payloads = payloads;
+        this.ledger = ledger;
         this.ledgerWrite = ledgerWrite;
         this.supersedes = new Supersedes(ledger, recorder);
-        this.channels = channels;
         this.defaultTimeout = defaultTimeout;
     }
 
+    /** Every POST hook, with the connections of its connector, or all of them when it names none. */
+    @Override
+    Map<String, Assignment> assignments() {
+        Map<String, Assignment> assignments = new HashMap<>();
+        for (HookRegistration hook : PreHooks.registered(catalog, "", Action.ACTION_EXTRACT,
+                hook -> hook.getPhase() == HookPhase.HOOK_PHASE_POST)) {
+            assignments.put(hook.getHookId(),
+                    new Assignment(hook, SinkBindings.connections(catalog, hook.getConnectorId())));
+        }
+        timeouts.keySet().retainAll(assignments.keySet());
+        return assignments;
+    }
+
+    /** Runs one hook on the rows of its connections that are due for it. */
+    @Override
+    void round(Worker worker, Assignment assignment) {
+        HookRegistration hook = assignment.hook();
+        for (String connectionId : assignment.connections()) {
+            ListHookDueRequest.Builder due = ListHookDueRequest.newBuilder().setConnectionId(connectionId)
+                    .setHookId(hook.getHookId()).setHookVersion(hook.getVersion())
+                    .addAllKinds(hook.getKindsList()).setContentKeyed(hook.getContentKeyed())
+                    .setAfterPosition(hook.getStartPosition());
+            do {
+                ListHookDueResponse page = ledger.listHookDue(due.build());
+                for (Asset row : page.getAssetsList()) {
+                    if (worker.superseded(assignment)) {
+                        return;
+                    }
+                    run(hook, row);
+                    worker.done();
+                }
+                due.setPageToken(page.getNextPageToken());
+            } while (!due.getPageToken().isEmpty() && !worker.superseded(assignment));
+        }
+    }
+
+    /** A recorded entity a hook runs on: its row and the envelope of the row's revision. */
+    private record Subject(Asset row, Entity envelope) {
+    }
+
     /**
-     * Runs the POST hooks due on one recorded change.
+     * Runs a hook on one row and records how that ended; a row that moved on
+     * since it was listed is left to a later page.
      *
-     * @param trigger the action the change came from
-     * @param source what the change was recorded under; derived rows are recorded under its run
-     * @param recorded the change as recorded, with its row
-     * @param results takes each outcome and each derived change as recorded
-     * @throws StatusRuntimeException FAILED_PRECONDITION / HOOK_FAILED when a
-     *     hook that fails the action failed or timed out
+     * @throws RuntimeException when the row stays due and the hook is to pause
      */
-    void run(Trigger trigger, EntityRecorder.Source source, EntityRecorder.Recorded recorded, Results results) {
-        Change change = recorded.change();
-        if (change.getOperation() != ChangeOperation.CHANGE_OPERATION_UPSERT || recorded.late()
-                || change.getSelfWrite() || change.getAccessOnly() || recorded.row().hasDeletedAt()) {
+    private void run(HookRegistration hook, Asset row) {
+        Duration timeout = PreHooks.timeout(hook, defaultTimeout);
+        Optional<Subject> found;
+        try {
+            found = subject(hook, row, timeout);
+        } catch (Refetches.Unreadable e) {
+            if (closed()) {
+                throw e;
+            }
+            ended(hook, row, HookResult.HOOK_RESULT_FAILED, e.getMessage());
             return;
         }
-        String connectorId = source.registration().getConnector().getConnectorId();
-        String kind = change.getEntity().getRef().getKind();
-        for (HookRegistration hook : PreHooks.registered(catalog, connectorId, Action.ACTION_EXTRACT,
-                hook -> hook.getPhase() == HookPhase.HOOK_PHASE_POST
-                        && (hook.getKindsCount() == 0 || hook.getKindsList().contains(kind)))) {
-            if (ranOn(hook, recorded.row())) {
-                continue;
-            }
-            HookOutcome outcome = invoke(hook, trigger, source, recorded, results.derived());
-            results.outcomes().accept(outcome);
-            if (outcome.getResult() != HookResult.HOOK_RESULT_COMPLETED
-                    && hook.getFailurePolicy() != HookFailurePolicy.HOOK_FAILURE_POLICY_CONTINUE) {
-                throw EntityErrors.reasoned(Status.Code.FAILED_PRECONDITION, EntityErrors.HOOK_FAILED,
-                        "hook " + hook.getHookId() + " failed on " + kind + " "
-                                + change.getEntity().getRef().getNativeId() + ": " + outcome.getErrorMessage(),
-                        Map.of("hook_id", hook.getHookId()));
-            }
+        if (found.isEmpty()) {
+            return;
         }
-    }
-
-    /** True when the hook's last completed run on the row was on its current revision, under its version. */
-    private static boolean ranOn(HookRegistration hook, Asset row) {
-        for (HookRun run : row.getHookRunsList()) {
-            if (run.getHookId().equals(hook.getHookId()) && run.getHookVersion().equals(hook.getVersion())) {
-                return hook.getContentKeyed() && !row.getContentRevisionId().isEmpty()
-                        ? run.getContentRevisionId().equals(row.getContentRevisionId())
-                        : run.getRevisionId().equals(row.getRevisionId());
-            }
-        }
-        return false;
-    }
-
-    private HookOutcome invoke(HookRegistration hook, Trigger trigger, EntityRecorder.Source source,
-            EntityRecorder.Recorded recorded, Consumer<Change> derived) {
-        Entity subject = recorded.change().getEntity();
-        HookOutcome.Builder outcome = HookOutcome.newBuilder().setHookId(hook.getHookId())
-                .setPhase(HookPhase.HOOK_PHASE_POST).setSubject(EntityRevision.newBuilder()
-                        .setRef(subject.getRef()).setRevisionId(subject.getRevisionId()));
-        Duration timeout = PreHooks.timeout(hook, defaultTimeout);
-        InvokeRequest request = InvokeRequest.newBuilder().setHookId(hook.getHookId()).setAction(trigger.action())
-                .setPhase(HookPhase.HOOK_PHASE_POST).setConnectorId(subject.getRef().getConnectorId())
-                .setConnectionId(source.connectionId()).setRunId(source.runId())
-                .setActionRequest(Any.pack(trigger.request())).setSubject(subject)
-                .setChainToken(UUID.randomUUID().toString()).build();
-        Invocation invocation = new Invocation(hook, trigger, source, recorded, derived);
-        Context.CancellableContext scope = Context.current().withCancellation();
+        Subject subject = found.get();
         try {
-            return scope.call(() -> invocation.read(request, timeout, outcome));
-        } catch (StatusRuntimeException e) {
-            boolean late = e.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED;
-            return outcome.setEmitted(invocation.emitted)
-                    .setResult(late ? HookResult.HOOK_RESULT_TIMED_OUT : HookResult.HOOK_RESULT_FAILED)
-                    .setErrorMessage(late ? "no answer within " + timeout : e.getMessage()).build();
+            if (invoke(hook, subject, timeout)) {
+                ended(hook, subject.row(), HookResult.HOOK_RESULT_COMPLETED, "");
+            }
+        } catch (HookFailure e) {
+            StatusRuntimeException failure = e.failure;
+            if (closed() || waits(failure)) {
+                throw failure;
+            }
+            if (failure.getStatus().getCode() != Status.Code.DEADLINE_EXCEEDED) {
+                ended(hook, subject.row(), HookResult.HOOK_RESULT_FAILED, failure.getMessage());
+                return;
+            }
+            String late = "no answer within " + timeout;
+            int most = hook.getMaxAttempts() == 0 ? DEFAULT_MAX_ATTEMPTS : hook.getMaxAttempts();
+            if (attempts(hook, subject.row()) < most) {
+                timeouts.put(hook.getHookId(), new Timeouts(row.getAssetId(), row.getRevisionId(),
+                        attempts(hook, subject.row())));
+                throw new Overdue("hook " + hook.getHookId() + " gave " + late + " on " + row.getAssetId(), failure);
+            }
+            ended(hook, subject.row(), HookResult.HOOK_RESULT_TIMED_OUT, late);
         } catch (InvalidOutput e) {
-            return outcome.setEmitted(invocation.emitted).setResult(HookResult.HOOK_RESULT_FAILED)
-                    .setErrorMessage(e.getMessage()).build();
-        } catch (Exception e) {
-            throw new IllegalStateException("hook " + hook.getHookId() + " could not be called", e);
+            ended(hook, subject.row(), HookResult.HOOK_RESULT_FAILED, e.getMessage());
+        }
+    }
+
+    /** The number of the invocation of a hook on a row's revision: one more than those that timed out on it. */
+    private int attempts(HookRegistration hook, Asset row) {
+        Timeouts before = timeouts.get(hook.getHookId());
+        return before != null && before.assetId().equals(row.getAssetId())
+                && before.revisionId().equals(row.getRevisionId()) ? before.count() + 1 : 1;
+    }
+
+    /** Records how a hook ended on a row for good; the ledger leaves it out when the row moved on. */
+    private void ended(HookRegistration hook, Asset row, HookResult result, String error) {
+        HookRun run = HookRun.newBuilder().setHookId(hook.getHookId()).setHookVersion(hook.getVersion())
+                .setRevisionId(row.getRevisionId()).setContentRevisionId(row.getContentRevisionId())
+                .setEndedAt(timestamp(Instant.now())).setResult(result).setErrorMessage(error)
+                .setAttempts(attempts(hook, row)).build();
+        ledgerWrite.recordHookRun(RecordHookRunRequest.newBuilder().setRef(row.getRef()).setHookRun(run)
+                .setDeletedPosition(row.getDeletedPosition()).build());
+        timeouts.remove(hook.getHookId());
+        if (result != HookResult.HOOK_RESULT_COMPLETED) {
+            LOG.log(System.Logger.Level.WARNING, "hook {0} ended {1} on {2}: {3}", hook.getHookId(), result,
+                    row.getAssetId(), error);
+        }
+    }
+
+    /**
+     * Reads what a hook is given of a row that was listed due, fetching the
+     * entity again when the payload store holds no envelope of its revision.
+     *
+     * @return the subject, or empty when the row moved on
+     */
+    private Optional<Subject> subject(HookRegistration hook, Asset listed, Duration timeout) {
+        Optional<Subject> held = held(listed);
+        if (held.isEmpty() || held.get().envelope() != null) {
+            return held;
+        }
+        refetches.refetch(listed, timeout, "hook " + hook.getHookId());
+        held = held(listed);
+        if (held.isPresent() && held.get().envelope() == null) {
+            throw new Refetches.Unreadable("the payload store holds no envelope of revision "
+                    + listed.getRevisionId() + " and Fetch did not return it");
+        }
+        return held;
+    }
+
+    /** The row as it is now with the envelope of its revision, null for none; empty when it moved on. */
+    private Optional<Subject> held(Asset listed) {
+        return recorder.settled(listed.getRef(), () -> {
+            Asset row = ledger.getAsset(GetAssetRequest.newBuilder().setRef(listed.getRef()).build()).getAsset();
+            if (row.hasDeletedAt() || !row.getRevisionId().equals(listed.getRevisionId())
+                    || row.getDeletedPosition() != listed.getDeletedPosition()) {
+                return Optional.<Subject>empty();
+            }
+            return Optional.of(new Subject(row, payloads.get(row.getAssetId())
+                    .filter(envelope -> envelope.getRevisionId().equals(row.getRevisionId()))
+                    .map(ClaimChecks::byReference).orElse(null)));
+        });
+    }
+
+    /**
+     * Invokes a hook and records what it emits.
+     *
+     * @return true when it completed on the row as it still is
+     * @throws HookFailure when the call failed
+     * @throws InvalidOutput when the hook sent what it may not
+     */
+    private boolean invoke(HookRegistration hook, Subject subject, Duration timeout) {
+        EntityRef ref = subject.row().getRef();
+        InvokeRequest request = InvokeRequest.newBuilder().setHookId(hook.getHookId())
+                .setAction(Action.ACTION_EXTRACT).setPhase(HookPhase.HOOK_PHASE_POST)
+                .setConnectorId(ref.getConnectorId()).setConnectionId(ref.getConnectionId())
+                .setRunId(subject.row().getRunId()).setSubject(subject.envelope())
+                .setChainToken(UUID.randomUUID().toString()).build();
+        Invocation invocation = new Invocation(hook, subject);
+        Context.CancellableContext scope = call();
+        Context previous = scope.attach();
+        try {
+            return invocation.read(request, timeout);
         } finally {
+            scope.detach(previous);
             scope.cancel(null);
+        }
+    }
+
+    /** A call to a hook that failed. */
+    private static final class HookFailure extends RuntimeException {
+
+        private static final long serialVersionUID = 1L;
+
+        private final StatusRuntimeException failure;
+
+        private HookFailure(StatusRuntimeException failure) {
+            super(failure);
+            this.failure = failure;
         }
     }
 
@@ -203,39 +316,42 @@ final class PostHooks {
     private final class Invocation {
 
         private final HookRegistration hook;
-        private final Trigger trigger;
-        private final EntityRecorder.Source source;
+        private final String runId;
         private final Entity subject;
         private final SourceGuard guard;
-        private final Consumer<Change> derived;
         private final String nonce = UUID.randomUUID().toString();
         private final Set<String> emittedIds = new HashSet<>();
-        private int emitted;
         private boolean stale;
 
-        private Invocation(HookRegistration hook, Trigger trigger, EntityRecorder.Source source,
-                EntityRecorder.Recorded recorded, Consumer<Change> derived) {
+        private Invocation(HookRegistration hook, Subject subject) {
             this.hook = hook;
-            this.trigger = trigger;
-            this.source = source;
-            this.subject = recorded.change().getEntity();
-            this.guard = SourceGuard.newBuilder().setSource(subject.getRef())
-                    .setRevisionId(recorded.row().getRevisionId())
-                    .setDeletedPosition(recorded.row().getDeletedPosition()).build();
-            this.derived = derived;
+            this.runId = subject.row().getRunId();
+            this.subject = subject.envelope();
+            this.guard = SourceGuard.newBuilder().setSource(this.subject.getRef())
+                    .setRevisionId(subject.row().getRevisionId())
+                    .setDeletedPosition(subject.row().getDeletedPosition()).build();
         }
 
-        /** Reads the hook's stream to its completed frame, recording each derived change. */
-        private HookOutcome read(InvokeRequest request, Duration timeout, HookOutcome.Builder outcome) {
-            Iterator<InvokeResponse> frames = HookServiceGrpc.newBlockingStub(channels.apply(hook.getEndpoint()))
-                    .withDeadlineAfter(timeout.toNanos(), TimeUnit.NANOSECONDS).invoke(request);
-            while (frames.hasNext()) {
-                InvokeResponse frame = frames.next();
+        /**
+         * Reads the hook's stream to its completed frame, recording each
+         * derived change, and supersedes the hook's earlier outputs.
+         *
+         * @return false when the source moved on
+         */
+        private boolean read(InvokeRequest request, Duration timeout) {
+            Iterator<InvokeResponse> frames = answered(() -> HookServiceGrpc
+                    .newBlockingStub(connectors.channel(hook.getEndpoint()))
+                    .withDeadlineAfter(timeout.toNanos(), TimeUnit.NANOSECONDS).invoke(request));
+            while (answered(frames::hasNext)) {
+                InvokeResponse frame = answered(frames::next);
                 switch (frame.getOutputCase()) {
                     case CHANGE -> record(frame.getChange());
                     case COMPLETED -> {
-                        completed();
-                        return outcome.setResult(HookResult.HOOK_RESULT_COMPLETED).setEmitted(emitted).build();
+                        if (stale || !supersedes.current(guard)) {
+                            return false;
+                        }
+                        supersedes.run(runId, produced(), emittedIds, tombstone -> { });
+                        return true;
                     }
                     default -> throw new InvalidOutput("a POST hook sent " + frame.getOutputCase()
                             + "; it may send only changes and completed");
@@ -244,42 +360,33 @@ final class PostHooks {
             throw new InvalidOutput("the hook ended its stream without completed");
         }
 
-        private void record(Change emittedChange) {
-            Change complete = complete(emittedChange);
+        /** What the hook answers; a status of the hook is told apart from one of the ledger. */
+        private static <T> T answered(Supplier<T> call) {
+            try {
+                return call.get();
+            } catch (StatusRuntimeException e) {
+                throw new HookFailure(e);
+            }
+        }
+
+        private void record(Change emitted) {
+            Change complete = complete(emitted);
             EntityRecorder.Recorded recorded;
             try {
-                recorded = recorder.derived(source.runId(), complete, guard);
+                recorded = recorder.derived(runId, complete, guard);
             } catch (EntityRecorder.RefusedEntity e) {
                 throw new InvalidOutput("derived " + complete.getEntity().getRef().getKind() + " "
                         + complete.getEntity().getRef().getNativeId() + ": " + e.getMessage());
             }
-            emitted++;
             emittedIds.add(recorded.row().getAssetId());
             stale |= recorded.staleSource();
-            derived.accept(recorded.change());
-        }
-
-        /**
-         * Supersedes the hook's earlier outputs and records the completed run
-         * on the source row, unless the source moved on.
-         */
-        private void completed() {
-            if (stale || !supersedes.current(guard)) {
-                return;
-            }
-            supersedes.run(source.runId(), produced(), emittedIds, derived);
-            ledgerWrite.recordHookRun(RecordHookRunRequest.newBuilder().setRef(subject.getRef())
-                    .setHookRun(HookRun.newBuilder().setHookId(hook.getHookId()).setHookVersion(hook.getVersion())
-                            .setRevisionId(guard.getRevisionId())
-                            .setContentRevisionId(subject.getContentRevisionId()).setCompletedAt(now()))
-                    .setDeletedPosition(guard.getDeletedPosition()).build());
         }
 
         /** The lineage of what this invocation emits, without the time and the depth. */
         private Lineage produced() {
             return Lineage.newBuilder().addDerivedFrom(EntityRevision.newBuilder()
                             .setRef(subject.getRef()).setRevisionId(subject.getRevisionId()))
-                    .setProducedBy(trigger.action()).setProducerKind(ProducerKind.PRODUCER_KIND_HOOK)
+                    .setProducedBy(Action.ACTION_EXTRACT).setProducerKind(ProducerKind.PRODUCER_KIND_HOOK)
                     .setProducerId(hook.getHookId()).setProducerVersion(hook.getVersion()).build();
         }
 
@@ -308,11 +415,11 @@ final class PostHooks {
             }
             String schema = schemaFingerprint(kind.getPayloadType());
             Function<String, Descriptor> types = name -> catalog.messageType(schema, name)
-                    .or(() -> catalog.messageType(source.registration().getSchemaFingerprint(), name)).orElse(null);
+                    .or(() -> catalog.messageType(connectorSchema(), name)).orElse(null);
             Entity.Builder completed = entity.toBuilder()
                     .setRef(ref.toBuilder().setConnectorId(hook.getHookId())
                             .setConnectionId(subject.getRef().getConnectionId()))
-                    .setLineage(produced().toBuilder().setProducedAt(now()).setDepth(1))
+                    .setLineage(produced().toBuilder().setProducedAt(timestamp(Instant.now())).setDepth(1))
                     .setSchemaFingerprint(schema).clearFingerprint().clearOptionsFingerprint().clearAccess();
             if (subject.hasAccess()) {
                 completed.setAccess(EntityAccess.newBuilder().addAllOf(subject.getAccess()));
@@ -343,12 +450,11 @@ final class PostHooks {
                     return own;
                 }
             }
-            return source.registration().getSchemaFingerprint();
+            return connectorSchema();
         }
-    }
 
-    private static Timestamp now() {
-        Instant now = Instant.now();
-        return Timestamp.newBuilder().setSeconds(now.getEpochSecond()).setNanos(now.getNano()).build();
+        private String connectorSchema() {
+            return connectors.registration(subject.getRef().getConnectorId()).getSchemaFingerprint();
+        }
     }
 }

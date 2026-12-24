@@ -22,7 +22,6 @@ import ai.pipestream.integration.v1.GetAssetRequest;
 import ai.pipestream.integration.v1.GetLineageRequest;
 import ai.pipestream.integration.v1.GetLineageResponse;
 import ai.pipestream.integration.v1.HookCompleted;
-import ai.pipestream.integration.v1.HookOutcome;
 import ai.pipestream.integration.v1.HookPhase;
 import ai.pipestream.integration.v1.HookRegistration;
 import ai.pipestream.integration.v1.HookResult;
@@ -141,7 +140,7 @@ class LineageTest {
         assertThat(run(entities).getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
     }
 
-    /** Runs one Extract pass over the entities and returns its log. */
+    /** Runs one Extract pass over the entities, then the hooks on what is due, and returns the log of the pass. */
     private List<WatchRunResponse> run(Entity... entities) {
         List<ExtractEvent> frames = new ArrayList<>();
         for (Entity entity : entities) {
@@ -154,6 +153,7 @@ class LineageTest {
         List<WatchRunResponse> log = new ArrayList<>();
         core.stub.withDeadlineAfter(10, TimeUnit.SECONDS).watchRun(WatchRunRequest.newBuilder().setRunId(run)
                 .build()).forEachRemaining(log::add);
+        core.service.postHooks().runDue();
         return log;
     }
 
@@ -222,19 +222,16 @@ class LineageTest {
         extract(page("P1", "v1", 1));
         Asset owned = row("summary", "shared");
 
-        List<WatchRunResponse> log = run(page("P2", "v1", 1));
+        extract(page("P2", "v1", 1));
 
-        assertThat(log.getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_FAILED);
-        HookOutcome outcome = log.stream().filter(WatchRunResponse::hasHook).map(WatchRunResponse::getHook)
-                .findFirst().orElseThrow();
-        assertThat(outcome.getResult()).isEqualTo(HookResult.HOOK_RESULT_FAILED);
-        assertThat(outcome.getErrorMessage()).contains("summary shared").contains("fake:conn-1:page:P1");
-        assertThat(log.stream().filter(WatchRunResponse::hasDerived)).isEmpty();
+        assertThat(row("page", "P2").getHookRunsList()).singleElement().satisfies(run -> {
+            assertThat(run.getResult()).isEqualTo(HookResult.HOOK_RESULT_FAILED);
+            assertThat(run.getErrorMessage()).contains("summary shared").contains("fake:conn-1:page:P1");
+        });
         Asset kept = row("summary", "shared");
         assertThat(kept.getRevisionId()).isEqualTo(owned.getRevisionId());
         assertThat(kept.getLineage()).isEqualTo(owned.getLineage());
         assertThat(kept.getRowVersion()).isEqualTo(owned.getRowVersion());
-        assertThat(row("page", "P2").getHookRunsList()).isEmpty();
         assertThat(edges(lineage(downstream(revision("page", "P1", "v1")))))
                 .containsExactly("shared@" + owned.getRevisionId() + " <- P1@v1");
         assertThat(lineage(downstream(revision("page", "P2", "v1"))).getEdgesList()).isEmpty();

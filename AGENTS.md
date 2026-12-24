@@ -67,8 +67,10 @@ puts in `Content.reference` in place of the connector's locator, streamed
 from the connector's Fetch; the core stores no fetched bytes),
 `WriteEntity`, `InvokeEntityAction`,
 and Extract and watch runs through `StartExtract`, `StartWatch`, `GetRun`,
-`ListRuns`, `WatchRun` and `CancelRun`, with PRE hooks and POST hooks,
-whose outputs the next revision no longer emits are deleted;
+`ListRuns`, `WatchRun` and `CancelRun`, with PRE hooks; POST hooks, each
+on a worker of its own that reads its due rows from the ledger
+(`ListHookDue`) and records every outcome on the row, so no pass waits
+for them; the outputs the next revision no longer emits are deleted;
 `ReconcileEntities` and `ReconcileEntityScope` after what a run listed in
 full, and `GetLineage`; `MapEntity` and `ProjectEntity`, which apply a
 stored transform to one recorded revision through protomolt's CEL mapper

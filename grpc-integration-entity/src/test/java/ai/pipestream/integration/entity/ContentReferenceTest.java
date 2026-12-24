@@ -26,7 +26,6 @@ import ai.pipestream.integration.v1.FetchEntityRequest;
 import ai.pipestream.integration.v1.FetchEntityResponse;
 import ai.pipestream.integration.v1.GetAssetRequest;
 import ai.pipestream.integration.v1.HookCompleted;
-import ai.pipestream.integration.v1.HookOutcome;
 import ai.pipestream.integration.v1.HookPhase;
 import ai.pipestream.integration.v1.HookRegistration;
 import ai.pipestream.integration.v1.HookResult;
@@ -157,7 +156,7 @@ class ContentReferenceTest {
         return entity;
     }
 
-    /** Runs one Extract pass over the entities and returns its log. */
+    /** Runs one Extract pass over the entities, then the hooks on what is due, and returns the log of the pass. */
     private List<WatchRunResponse> extract(Entity... entities) {
         List<ExtractEvent> frames = new ArrayList<>();
         for (Entity entity : entities) {
@@ -170,6 +169,7 @@ class ContentReferenceTest {
         List<WatchRunResponse> log = new ArrayList<>();
         core.stub.withDeadlineAfter(20, TimeUnit.SECONDS).watchRun(WatchRunRequest.newBuilder().setRunId(runId)
                 .build()).forEachRemaining(log::add);
+        core.service.postHooks().runDue();
         return log;
     }
 
@@ -206,8 +206,8 @@ class ContentReferenceTest {
         Entity file = held(observed("file", "F1", "", bytes), bytes);
 
         List<WatchRunResponse> log = extract(file);
-        core.service.deliveries().deliverDue();
-        core.service.deliveries().deliverDue();
+        core.service.deliveries().runDue();
+        core.service.deliveries().runDue();
 
         assertThat(file.toByteString().toStringUtf8()).contains(TOKEN);
         assertThat(log.getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
@@ -243,7 +243,7 @@ class ContentReferenceTest {
         Asset row = row(ref("page", "P1"));
         core.payloads.remove(row.getAssetId());
 
-        core.service.deliveries().deliverDue();
+        core.service.deliveries().runDue();
 
         DeliverRequest delivery = sink.received.getFirst();
         assertThat(connector.fetches).hasSize(1);
@@ -313,19 +313,22 @@ class ContentReferenceTest {
         Entity file = held(observed("file", "F1", "", bytes), bytes);
         Entity withoutContent = observed("file", "F2", "", bytes).toBuilder().clearContent().build();
 
+        int revision = 0;
         for (Entity subject : List.of(file, withoutContent)) {
             for (String reference : List.of("", "https://parser.example/out/1?key=" + TOKEN,
                     ClaimChecks.mint(other.getRef(), "v1"),
                     ClaimChecks.mint(text(subject.getRef().getNativeId()), "r1"))) {
                 hook.emitted = Content.newBuilder().setMediaType("text/plain").setReference(reference).build();
 
-                List<WatchRunResponse> log = extract(subject);
+                Entity next = subject.toBuilder().setRevisionId("v" + ++revision).build();
 
-                assertThat(log.getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_FAILED);
-                HookOutcome outcome = log.stream().filter(WatchRunResponse::hasHook).map(WatchRunResponse::getHook)
-                        .findFirst().orElseThrow();
-                assertThat(outcome.getResult()).isEqualTo(HookResult.HOOK_RESULT_FAILED);
-                assertThat(outcome.getErrorMessage()).contains("content.reference");
+                List<WatchRunResponse> log = extract(next.hasContent() ? held(next, bytes) : next);
+
+                assertThat(row(subject.getRef()).getHookRunsList()).singleElement().satisfies(run -> {
+                    assertThat(run.getRevisionId()).isEqualTo(next.getRevisionId());
+                    assertThat(run.getResult()).isEqualTo(HookResult.HOOK_RESULT_FAILED);
+                    assertThat(run.getErrorMessage()).contains("content.reference");
+                });
                 log.forEach(ContentReferenceTest::holdsNoLocator);
                 assertThatThrownBy(() -> row(text(subject.getRef().getNativeId())))
                         .hasMessageContaining("NOT_FOUND");
@@ -351,8 +354,8 @@ class ContentReferenceTest {
         hook.emitted = Content.newBuilder().setMediaType("text/plain").setInline(words).build();
 
         List<WatchRunResponse> log = extract(file);
-        core.service.deliveries().deliverDue();
-        core.service.deliveries().deliverDue();
+        core.service.deliveries().runDue();
+        core.service.deliveries().runDue();
 
         assertThat(log.getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
         Asset text = row(text("F1"));
@@ -360,9 +363,6 @@ class ContentReferenceTest {
                 .setReference(ClaimChecks.mint(text.getRef(), text.getRevisionId())).build();
         assertThat(text.getContent()).isEqualTo(claimed);
         assertThat(core.payloads.get(text.getAssetId()).orElseThrow().getContent().getInline()).isEqualTo(words);
-        assertThat(log.stream().filter(WatchRunResponse::hasDerived).map(WatchRunResponse::getDerived))
-                .singleElement().satisfies(derived -> assertThat(derived.getEntity().getContent())
-                        .isEqualTo(claimed));
         assertThat(sink.received).filteredOn(delivery -> delivery.getChange().getEntity().getRef()
                 .equals(text.getRef())).singleElement().satisfies(delivery ->
                         assertThat(delivery.getChange().getEntity().getContent()).isEqualTo(claimed));
@@ -384,8 +384,8 @@ class ContentReferenceTest {
                 .setContent(Content.newBuilder().setMediaType("text/plain").setInline(words)).build();
 
         List<WatchRunResponse> log = extract(note);
-        core.service.deliveries().deliverDue();
-        core.service.deliveries().deliverDue();
+        core.service.deliveries().runDue();
+        core.service.deliveries().runDue();
 
         assertThat(log.getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
         Content claimed = Content.newBuilder().setMediaType("text/plain").setSizeBytes(words.size())

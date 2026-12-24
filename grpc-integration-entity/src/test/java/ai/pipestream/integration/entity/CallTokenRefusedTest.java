@@ -91,7 +91,7 @@ class CallTokenRefusedTest {
     void aSinkThatRefusesTheCoresTokenPausesItsBindingAndGetsTheRowOnceItAcceptsIt() throws Exception {
         serveSink(sinkServer.getPort(), "another-token");
 
-        core.service.deliveries().deliverDue();
+        core.service.deliveries().runDue();
 
         assertThat(core.service.deliveries().backoff("b1")).isPresent();
         SinkBindingState paused = state();
@@ -120,7 +120,7 @@ class CallTokenRefusedTest {
         core.payloads.remove(row().getAssetId());
         connector.fetchFailure = unauthenticated(GrpcTransport.CALLER_UNAUTHENTICATED);
 
-        core.service.deliveries().deliverDue();
+        core.service.deliveries().runDue();
 
         assertThat(core.service.deliveries().backoff("b1")).isPresent();
         assertThat(row().getDeliveriesList()).isEmpty();
@@ -131,7 +131,7 @@ class CallTokenRefusedTest {
         core.payloads.remove(row().getAssetId());
         connector.fetchFailure = unauthenticated("UPSTREAM_UNAUTHENTICATED");
 
-        core.service.deliveries().deliverDue();
+        core.service.deliveries().runDue();
 
         assertThat(core.service.deliveries().backoff("b1")).isEmpty();
         assertThat(row().getDeliveriesList()).singleElement().satisfies(entry -> {

@@ -22,44 +22,53 @@ option java_package = "ai.pipestream.integration.v1";
 //   only; bytes come from EntityService.ReadContent by claim check.
 // - PRE hooks may veto and emit nothing. A veto always aborts the action with
 //   FAILED_PRECONDITION / HOOK_VETOED. PRE hooks cannot rewrite the request.
-// - POST hooks run once per output entity of the primary action, only on
-//   depth-0 outputs, never on another hook's outputs, on each change as it
-//   is recorded (a pass does not wait for its end). A hook runs on the
-//   row's current revision as RecordAsset left it: an observation answered
-//   late, and one of a row that stays DELETED, runs none. The core skips a
-//   hook whose last completed run for the asset (Asset.hook_runs) was on
-//   the same revision_id under the same hook version. A revision the
-//   asset returns to after another one runs the hook again, and so does a
-//   row that was deleted and came back: a delete empties the record, since
-//   it took the derived rows with it. A replay is checked like any other
-//   observation.
+// - POST hooks are work the core reads from the ledger, as it reads sink
+//   deliveries, and runs apart from the action that recorded the row: no
+//   pass, cursor merge, WatchAck or action response waits for one. A live
+//   depth-0 row is due for a POST hook that applies to it (connector_id,
+//   kinds) while its change_position is greater than the hook's
+//   start_position and Asset.hook_runs holds no entry of the hook, under
+//   its registered version, for the row's revision_id. This is
+//   LedgerService.ListHookDue. A hook runs on the row's current revision
+//   and never on another hook's outputs. A revision the asset returns to
+//   after another one is due again, and so is a row that was deleted and
+//   came back: a delete empties the record, since it took the derived
+//   rows with it. A replay, a late observation and an access refresh move
+//   no change_position, so they make no row due.
+// - A POST invocation ends in one HookRun on the row (LedgerWriteService
+//   .RecordHookRun): COMPLETED, or FAILED or TIMED_OUT for good. An
+//   invocation that says nothing about the row (UNAVAILABLE,
+//   RESOURCE_EXHAUSTED, a caller token the endpoint does not accept) is
+//   made again with backoff (honouring RetryInfo) for as long as it takes,
+//   and the row stays due. One that passes its timeout is made again with
+//   backoff until HookRegistration.max_attempts of them did. Any other
+//   status, and an output the core refuses, is recorded as FAILED at once.
+//   After a recorded failure the hook does not run on the row again until
+//   the row is due for another revision or the hook is registered under
+//   another version. A core that stops during an invocation runs it again
+//   after it starts.
 // - An invocation is tied to the state of its subject when it started
 //   (ledger.proto SourceGuard). When the subject was deleted or moved to
 //   another revision meanwhile, the outputs go to the history only and
-//   the completion is not recorded, so a slow invocation never replaces
+//   the outcome is not recorded, so a slow invocation never replaces
 //   what a newer one made.
-// - A cursor's merge into the checkpoint and a WatchAck wait until every
-//   POST hook invocation on the changes before the cursor or the acked
-//   frame has ended, whatever its failure_policy. So a hook that had not
-//   ended when the core stopped runs when the scope or the event is read
-//   again. A CONTINUE hook that failed is tried again the next time the
-//   row is read.
 // - An invocation carries a chain token. Any call a hook makes back to the
 //   core must forward it as gRPC metadata "x-integration-hook-chain". The
 //   core refuses actions carrying one (FAILED_PRECONDITION / HOOK_REENTRANT)
 //   but allows EntityService.ReadContent, EntityService.GetLineage and every
 //   LedgerService read.
-// - Hooks run in `order`, then hook_id. failure_policy decides whether a
-//   failed or timed-out hook fails the action.
+// - PRE hooks run in `order`, then hook_id, and failure_policy decides
+//   whether a failed or timed-out one fails the action. POST hooks run
+//   independently of each other.
 // - DESCRIBE and PROBE accept no hooks. WRITE, WATCH and CUSTOM accept PRE
 //   hooks only. POST hooks are registered on EXTRACT and run on every
 //   recorded connector change, whichever action produced it.
-// - A change marked self_write (the platform's own write echoed back) or
-//   access_only (only who can read it changed) runs no POST hook. The one
-//   exception is a copy the publish sink wrote, read back under a binding
-//   with parse_published. A hook registered content_keyed runs only when
-//   Entity.content_revision_id differs from the value of its last
-//   completed run on that asset. See write.proto.
+// - A row whose current revision is the platform's own write echoed back
+//   (Asset.self_write) is due for no POST hook. The one exception is a
+//   copy the publish sink wrote, read back under a binding with
+//   parse_published. For a hook registered content_keyed a row is due
+//   only while Entity.content_revision_id differs from the value of the
+//   hook's entry on that asset. See write.proto.
 // - Hook outputs are Changes whose entities carry Lineage; native_id must be
 //   deterministic for the same input revision so re-runs supersede cleanly.
 //   A deterministic hook that re-emits the same derived revision with a
@@ -74,15 +83,16 @@ enum HookPhase {
   HOOK_PHASE_UNSPECIFIED = 0;
   // Before the action. The hook sees the action request and may veto it.
   HOOK_PHASE_PRE = 1;
-  // After the action, once per output entity.
+  // After the action: once per recorded entity revision, read from the
+  // ledger.
   HOOK_PHASE_POST = 2;
 }
 
-// What the core does when a hook fails or times out.
+// What the core does when a PRE hook fails or times out.
 enum HookFailurePolicy {
   // Zero value; treated as HOOK_FAILURE_POLICY_FAIL_ACTION.
   HOOK_FAILURE_POLICY_UNSPECIFIED = 0;
-  // The action fails. For Extract, no cursor is stored after the failure.
+  // The action fails before it starts.
   HOOK_FAILURE_POLICY_FAIL_ACTION = 1;
   // The action continues; the failure is reported as a HookOutcome.
   HOOK_FAILURE_POLICY_CONTINUE = 2;
@@ -108,13 +118,13 @@ message HookRegistration {
   string hook_id = 1;
   // Human description for a UI.
   string description = 2;
-  // Hook implementation version; part of derived revision ids. Under a
-  // new version the hook runs again on each row as it is next read.
+  // Hook implementation version; part of derived revision ids. A POST hook
+  // registered under another version takes a new start_position.
   string version = 3;
   // The action this hook wraps. DESCRIBE and PROBE accept no hooks. WRITE,
   // WATCH and CUSTOM accept PRE only: before the write, before the feed
   // starts, before the custom action runs. A POST hook on EXTRACT runs on
-  // every recorded change that came from a connector, whichever action
+  // every row a connector change was recorded on, whichever action
   // produced it: an Extract pass, a watch run's passes and events, or a
   // custom action. A PRE hook on EXTRACT runs before an Extract run only.
   // A hook on CUSTOM names its action in custom_action_id.
@@ -130,7 +140,8 @@ message HookRegistration {
   string endpoint = 8;
   // Run order within the same action and phase: lower first, ties by hook_id.
   int32 order = 9;
-  // What the core does when the call fails.
+  // PRE only: what the core does when the call fails. The failure of a
+  // POST hook fails no action; it is recorded on the row (HookRun).
   HookFailurePolicy failure_policy = 10;
   // Per-invocation deadline; unset = the core default.
   google.protobuf.Duration timeout = 11;
@@ -145,8 +156,8 @@ message HookRegistration {
   // derived revision_id and supersedes the hook's earlier outputs instead.
   bool non_deterministic = 14;
   // POST only. True: the hook's inputs are the entity's content bytes, so
-  // the core deduplicates it on (hook_id, asset_id, content_revision_id)
-  // instead of revision_id and skips it when a new revision carries the
+  // a row is due for it by (hook_id, asset_id, content_revision_id)
+  // instead of revision_id, and is not due when a new revision carries the
   // same content_revision_id (metadata-only edit, a person changing a
   // column, an echoed write). Its earlier outputs stay valid; their lineage
   // names the older revision of identical content, and a claim check they
@@ -157,6 +168,18 @@ message HookRegistration {
   // With action CUSTOM: the CustomAction this hook wraps; empty = every
   // custom action of the connector.
   string custom_action_id = 16;
+  // POST only, read when a hook_id is first registered under a version.
+  // True: the rows recorded before are due too. False (default): only the
+  // rows written afterwards.
+  bool backfill = 17;
+  // POST only. Core-set, output only: the ledger position the hook runs on
+  // rows written after. A position taken when the hook_id was first
+  // registered under its version (LedgerWriteService.TakePosition), or 0
+  // with backfill.
+  int64 start_position = 18;
+  // POST only. How many invocations on one revision may pass the timeout
+  // before the row is recorded as TIMED_OUT; 0 = the core default.
+  int32 max_attempts = 19;
 }
 
 // Implemented by a connector or any service that registers a hook.
@@ -170,9 +193,8 @@ service HookService {
 message InvokeRequest {
   // The registration being invoked (so one endpoint can serve many hooks).
   string hook_id = 1;
-  // The action that is running (for a POST hook registered on EXTRACT:
-  // ACTION_EXTRACT, ACTION_WATCH or ACTION_CUSTOM); repeated here so an
-  // endpoint needs no registry.
+  // PRE: the action that is about to run. POST: ACTION_EXTRACT. Repeated
+  // here so an endpoint needs no registry.
   Action action = 2;
   // PRE or POST.
   HookPhase phase = 3;
@@ -181,16 +203,19 @@ message InvokeRequest {
   // Connection the action runs under. The hook may read catalog metadata
   // for it; secrets are never returned to it.
   string connection_id = 5;
-  // Run id of the surrounding action, for correlation.
+  // For correlation. PRE: run id of the action. POST: Asset.run_id of the
+  // subject, the run that last touched the row.
   string run_id = 6;
-  // The facade request that started the action, packed as Any: a
+  // PRE only: the facade request that started the action, packed as Any: a
   // StartExtractRequest, StartWatchRequest, WriteEntityRequest,
   // InvokeEntityActionRequest, DiscoverEntitiesRequest, FetchEntityRequest,
   // ReconcileEntitiesRequest, ReconcileEntityScopeRequest, MapEntityRequest
   // or ProjectEntityRequest, as `action` says.
   google.protobuf.Any action_request = 7;
-  // POST only: the one output entity this invocation is about. Content bytes
-  // are never inlined; use Content.reference with EntityService.ReadContent.
+  // POST only: the recorded entity this invocation is about, at its current
+  // revision, payload included; the core reads the payload as it does for
+  // a delivery (sink.proto). Content bytes are never inlined; use
+  // Content.reference with EntityService.ReadContent.
   Entity subject = 8;
   // Opaque chain token to forward as gRPC metadata on any call to the core.
   string chain_token = 9;
@@ -206,7 +231,7 @@ message HookVeto {
 message HookCompleted {
   // Changes emitted on this invocation.
   int32 emitted = 1;
-  // Free-text note for the run log.
+  // Free-text note for logs.
   string note = 2;
 }
 
@@ -230,19 +255,14 @@ message InvokeResponse {
   }
 }
 
-// How one hook invocation ended, as reported on the surrounding action.
+// How one PRE hook invocation ended, as reported on the surrounding action.
+// The outcome of a POST hook is the HookRun on its row.
 message HookOutcome {
   // The hook.
   string hook_id = 1;
-  // PRE or POST.
-  HookPhase phase = 2;
   // How it ended.
-  HookResult result = 3;
-  // POST: the entity revision it ran on. Unset for PRE.
-  EntityRevision subject = 4;
-  // Changes the hook emitted.
-  int32 emitted = 5;
+  HookResult result = 2;
   // Failure or veto detail when result is not COMPLETED. Never contains
   // secrets.
-  string error_message = 6;
+  string error_message = 3;
 }

@@ -15,13 +15,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.function.Consumer;
 
 /**
  * Runs {@code InvokeEntityAction}: PRE hooks on CUSTOM, then the connector's
  * {@code InvokeAction}. Every receipt is stored on the ledger before it is
- * passed on, and every change is recorded and passed on as recorded, then
- * followed by the outcomes and derived changes of the POST hooks run on it.
+ * passed on, and every change is recorded and passed on as recorded.
  */
 final class CustomActions {
 
@@ -30,7 +28,6 @@ final class CustomActions {
 
     private final Connectors connectors;
     private final PreHooks hooks;
-    private final PostHooks postHooks;
     private final EntityRecorder recorder;
 
     /**
@@ -38,13 +35,11 @@ final class CustomActions {
      *
      * @param connectors resolves the saved connections
      * @param hooks runs the PRE hooks
-     * @param postHooks runs the POST hooks on each recorded change
      * @param recorder records receipts and changes on the ledger
      */
-    CustomActions(Connectors connectors, PreHooks hooks, PostHooks postHooks, EntityRecorder recorder) {
+    CustomActions(Connectors connectors, PreHooks hooks, EntityRecorder recorder) {
         this.connectors = connectors;
         this.hooks = hooks;
-        this.postHooks = postHooks;
         this.recorder = recorder;
     }
 
@@ -79,18 +74,14 @@ final class CustomActions {
         EntityRecorder.Source source = new EntityRecorder.Source(connection.registration(), connectionId, runId,
                 Any.getDefaultInstance());
         Iterator<InvokeActionResponse> frames = connection.connector().invokeAction(invoke.build());
-        PostHooks.Trigger trigger = new PostHooks.Trigger(Action.ACTION_CUSTOM, request);
-        PostHooks.Results results = new PostHooks.Results(
-                outcome -> observer.onNext(InvokeEntityActionResponse.newBuilder().setHook(outcome).build()),
-                derived -> observer.onNext(InvokeEntityActionResponse.newBuilder().setChange(derived).build()));
         while (frames.hasNext()) {
-            pass(source, frames.next(), observer, recorded -> postHooks.run(trigger, source, recorded, results));
+            pass(source, frames.next(), observer);
         }
     }
 
-    /** Stores, records and passes on one frame of the connector, then runs the hooks on each recorded change. */
+    /** Stores, records and passes on one frame of the connector. */
     private void pass(EntityRecorder.Source source, InvokeActionResponse frame,
-            StreamObserver<InvokeEntityActionResponse> observer, Consumer<EntityRecorder.Recorded> hooked) {
+            StreamObserver<InvokeEntityActionResponse> observer) {
         switch (frame.getOutputCase()) {
             case RESULT -> observer.onNext(InvokeEntityActionResponse.newBuilder().setResult(frame.getResult()).build());
             case RECEIPT -> {
@@ -108,7 +99,6 @@ final class CustomActions {
                 }
                 for (EntityRecorder.Recorded one : recorded) {
                     observer.onNext(InvokeEntityActionResponse.newBuilder().setChange(one.change()).build());
-                    hooked.accept(one);
                 }
             }
             default -> throw Status.INTERNAL.withDescription("connector " + source.registration().getConnector()

@@ -22,6 +22,7 @@ import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.BiConsumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /** A {@link LedgerStore} on the heap. Nothing survives the process. */
@@ -75,10 +76,12 @@ final class MemoryLedgerStore implements LedgerStore {
     private final Map<String, TreeMap<String, ScopeCursor>> entries = new HashMap<>();
     /** The rows by row_version, under their connection and under the empty key. */
     private final Map<String, TreeMap<Long, String>> versions = new HashMap<>();
+    /** The rows by change_position, under their connection. */
+    private final Map<String, TreeMap<Long, String>> changes = new HashMap<>();
     private final Index<String> selected = new Index<>(AssetIds.ORDER);
     private final Index<Placed> placed = new Index<>(Placed.ORDER);
     private final TreeMap<Long, LinkedHashMap<String, Cascade>> cascades = new TreeMap<>();
-    private final Map<String, DeliveryMark> marks = new HashMap<>();
+    private final Map<String, Mark> marks = new HashMap<>();
     private final ArrayDeque<Runnable> undo = new ArrayDeque<>();
     private long position;
 
@@ -128,18 +131,33 @@ final class MemoryLedgerStore implements LedgerStore {
             selectors(to).forEach(key -> selected.add(key, to.getAssetId()));
             places(to, placed::add);
         }
-        if (from != null && from.getRowVersion() > 0) {
+        if (from != null) {
             for (String key : List.of("", from.getRef().getConnectionId())) {
-                TreeMap<Long, String> ordered = versions.get(key);
-                ordered.remove(from.getRowVersion());
-                if (ordered.isEmpty()) {
-                    versions.remove(key);
-                }
+                unplace(versions, key, from.getRowVersion());
             }
+            unplace(changes, from.getRef().getConnectionId(), from.getChangePosition());
         }
-        if (to != null && to.getRowVersion() > 0) {
+        if (to != null) {
             for (String key : List.of("", to.getRef().getConnectionId())) {
-                versions.computeIfAbsent(key, added -> new TreeMap<>()).put(to.getRowVersion(), to.getAssetId());
+                place(versions, key, to.getRowVersion(), to.getAssetId());
+            }
+            place(changes, to.getRef().getConnectionId(), to.getChangePosition(), to.getAssetId());
+        }
+    }
+
+    /** Adds a row at a position; a row without one (0) is left out. */
+    private static void place(Map<String, TreeMap<Long, String>> index, String key, long position, String assetId) {
+        if (position > 0) {
+            index.computeIfAbsent(key, added -> new TreeMap<>()).put(position, assetId);
+        }
+    }
+
+    private static void unplace(Map<String, TreeMap<Long, String>> index, String key, long position) {
+        if (position > 0) {
+            TreeMap<Long, String> ordered = index.get(key);
+            ordered.remove(position);
+            if (ordered.isEmpty()) {
+                index.remove(key);
             }
         }
     }
@@ -396,37 +414,47 @@ final class MemoryLedgerStore implements LedgerStore {
     }
 
     @Override
-    public List<Versioned> versions(String connectionId, long rowVersion, Set<String> kinds, int limit) {
-        List<Versioned> page = new ArrayList<>();
-        TreeMap<Long, String> ordered = versions.get(connectionId);
+    public List<Positioned> versions(String connectionId, long rowVersion, Set<String> kinds, int limit) {
+        return positioned(versions.get(connectionId), rowVersion, limit,
+                row -> kinds.isEmpty() || kinds.contains(row.getRef().getKind()));
+    }
+
+    @Override
+    public List<Positioned> changes(String connectionId, long changePosition, Set<String> kinds, int limit) {
+        return positioned(changes.get(connectionId), changePosition, limit, row -> !row.hasLineage()
+                && row.getStatus() != AssetStatus.ASSET_STATUS_DELETED
+                && (kinds.isEmpty() || kinds.contains(row.getRef().getKind())));
+    }
+
+    private List<Positioned> positioned(TreeMap<Long, String> ordered, long after, int limit, Predicate<Asset> asked) {
+        List<Positioned> page = new ArrayList<>();
         if (ordered == null) {
             return page;
         }
-        for (Map.Entry<Long, String> entry : ordered.tailMap(rowVersion, false).entrySet()) {
+        for (Map.Entry<Long, String> entry : ordered.tailMap(after, false).entrySet()) {
             if (page.size() == limit) {
                 break;
             }
             Asset row = rows.get(entry.getValue());
-            page.add(new Versioned(entry.getKey(),
-                    kinds.isEmpty() || kinds.contains(row.getRef().getKind()) ? row : null));
+            page.add(new Positioned(entry.getKey(), asked.test(row) ? row : null));
         }
         return page;
     }
 
     @Override
-    public DeliveryMark deliveryMark(String bindingId, String connectionId) {
-        return marks.get(markKey(bindingId, connectionId));
+    public Mark mark(String reader, String connectionId) {
+        return marks.get(markKey(reader, connectionId));
     }
 
     @Override
-    public void putDeliveryMark(String bindingId, String connectionId, DeliveryMark mark) {
-        String key = markKey(bindingId, connectionId);
-        DeliveryMark before = marks.put(key, mark);
+    public void putMark(String reader, String connectionId, Mark mark) {
+        String key = markKey(reader, connectionId);
+        Mark before = marks.put(key, mark);
         undo.push(() -> restore(marks, key, before));
     }
 
-    private static String markKey(String bindingId, String connectionId) {
-        return bindingId + "\u0000" + connectionId;
+    private static String markKey(String reader, String connectionId) {
+        return reader + "\u0000" + connectionId;
     }
 
     @Override

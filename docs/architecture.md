@@ -93,7 +93,7 @@ be asked for later by the run's id. The checkpoint holds one entry
 per scope, each stored on its own and read in pages (`GetCheckpoint`), all of
 them or those of some scopes and of what is recorded under them. A run that
 names scopes is sent the entries of those. A scope marker ends its scope there and then: once every change
-before it is recorded and its POST hooks have ended, the scope is reconciled
+before it is recorded, the scope is reconciled
 if the pass reconciles the marker, and then the cursor the marker carries is
 stored. Cursors of the other scopes are stored at the end of the pass. A
 pass that fails or is cancelled therefore keeps the scopes it finished. An
@@ -120,6 +120,16 @@ worker keeps in memory how its binding stands: the time of the last row the
 sink acknowledged and, while paused, when the tries began to fail, how many
 have, the last failure and the time of the next try.
 `EntityService.ListSinkBindingStates` answers it; a restart clears it.
+
+POST hooks are read from the ledger in the same way (`ListHookDue`): each
+has a worker of its own, which takes the rows changed after the hook's
+`start_position` that it has not finished at their revision, calls the hook,
+records its outputs and then the outcome on the row (`RecordHookRun`). No
+pass, cursor or acknowledgement waits for a hook, and a failed hook is an
+entry of `Asset.hook_runs`, never a failed run. The work due is on the
+ledger, so a restart loses none of it; a hook the core stopped after its
+outputs were recorded is called again and emits the same revisions, which
+the ledger answers as replays.
 
 One call at a time has the ledger. A call with many rows to read or to
 change (`ListAssets`, `Watch`, `DeleteAsset`, `Reconcile`,

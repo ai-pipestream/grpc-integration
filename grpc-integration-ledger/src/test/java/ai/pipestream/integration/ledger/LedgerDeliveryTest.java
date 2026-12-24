@@ -7,6 +7,7 @@ import ai.pipestream.integration.v1.DeliveryAck;
 import ai.pipestream.integration.v1.DocumentAccession;
 import ai.pipestream.integration.v1.EntityAccess;
 import ai.pipestream.integration.v1.EntityRef;
+import ai.pipestream.integration.v1.HookResult;
 import ai.pipestream.integration.v1.HookRun;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.SinkDelivery;
@@ -420,7 +421,8 @@ class LedgerDeliveryTest {
     // ---- RecordHookRun ---------------------------------------------------------
 
     private static HookRun run(String hookId, String version, String revisionId) {
-        return HookRun.newBuilder().setHookId(hookId).setHookVersion(version)
+        return HookRun.newBuilder().setResult(HookResult.HOOK_RESULT_COMPLETED)
+                .setHookId(hookId).setHookVersion(version)
                 .setRevisionId(revisionId).build();
     }
 
@@ -433,7 +435,7 @@ class LedgerDeliveryTest {
         Ledger.HookRecorded second = ledger.recordHookRun(PAGE, run("parse", "2", "1"), 0);
 
         assertThat(first.recorded()).isTrue();
-        assertThat(first.asset().getHookRuns(0).hasCompletedAt()).isTrue();
+        assertThat(first.asset().getHookRuns(0).hasEndedAt()).isTrue();
         assertThat(second.recorded()).isTrue();
         assertThat(second.asset().getHookRunsList())
                 .extracting(HookRun::getHookId, HookRun::getHookVersion)
@@ -473,13 +475,17 @@ class LedgerDeliveryTest {
     }
 
     @Test
-    void aHookRunNeedsAKnownRowItsHookAndItsRevision() {
+    void aHookRunNeedsAKnownRowItsHookItsRevisionAndHowItEnded() {
         record(asset(PAGE, "1"));
 
         assertThat(hookStatus(ref("page", "unknown"), run("parse", "1", "1")))
                 .isEqualTo(Status.Code.NOT_FOUND);
         assertThat(hookStatus(PAGE, run("", "1", "1"))).isEqualTo(Status.Code.INVALID_ARGUMENT);
         assertThat(hookStatus(PAGE, run("parse", "1", ""))).isEqualTo(Status.Code.INVALID_ARGUMENT);
+        for (HookResult result : List.of(HookResult.HOOK_RESULT_UNSPECIFIED, HookResult.HOOK_RESULT_VETOED)) {
+            assertThat(hookStatus(PAGE, run("parse", "1", "1").toBuilder().setResult(result).build()))
+                    .isEqualTo(Status.Code.INVALID_ARGUMENT);
+        }
     }
 
     private Status.Code hookStatus(EntityRef ref, HookRun run) {

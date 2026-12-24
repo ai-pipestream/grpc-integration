@@ -36,6 +36,8 @@ import ai.pipestream.integration.v1.HookServiceGrpc;
 import ai.pipestream.integration.v1.InvokeRequest;
 import ai.pipestream.integration.v1.InvokeResponse;
 import ai.pipestream.integration.v1.LedgerServiceGrpc;
+import ai.pipestream.integration.v1.ListHooksRequest;
+import ai.pipestream.integration.v1.ListHookDueRequest;
 import ai.pipestream.integration.v1.PassCompleted;
 import ai.pipestream.integration.v1.ReadContentRequest;
 import ai.pipestream.integration.v1.ReadContentResponse;
@@ -69,6 +71,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -203,7 +206,7 @@ class ContentKeyedHookHostTest {
         return FetchResponse.newBuilder().setFrame(frame).build();
     }
 
-    /** Runs one Extract pass over the file as the source holds it, to its end. */
+    /** Runs one Extract pass over the file as the source holds it, and the hook on what is due after it. */
     private void extract(String revisionId, String contentRevisionId) {
         revision = revisionId;
         contentRevision = contentRevisionId;
@@ -214,6 +217,21 @@ class ContentKeyedHookHostTest {
         entities.withDeadlineAfter(30, TimeUnit.SECONDS).watchRun(WatchRunRequest.newBuilder().setRunId(run)
                 .build()).forEachRemaining(log::add);
         assertThat(log.getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+        awaitHooks();
+    }
+
+    /** Waits until no row is due for the hook {@code read-text}. */
+    private void awaitHooks() {
+        HookRegistration hook = CatalogServiceGrpc.newBlockingStub(channel)
+                .listHooks(ListHooksRequest.getDefaultInstance()).getHooks(0);
+        ListHookDueRequest due = ListHookDueRequest.newBuilder().setConnectionId("conn-1")
+                .setHookId(hook.getHookId()).setHookVersion(hook.getVersion()).addAllKinds(hook.getKindsList())
+                .setContentKeyed(hook.getContentKeyed()).setAfterPosition(hook.getStartPosition()).build();
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (LedgerServiceGrpc.newBlockingStub(channel).listHookDue(due).getAssetsCount() > 0) {
+            assertThat(System.nanoTime()).as("waited 20 seconds").isLessThan(end);
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(20));
+        }
     }
 
     private Asset row(EntityRef ref) {

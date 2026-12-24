@@ -13,7 +13,7 @@ import java.util.List;
  * Reconciles on the ledger what one scope marker of a pass listed in full,
  * at the marker and for a reconcile a caller asks for. The rows a
  * deleted access control guarded get their access refreshed. The deletes
- * reach the bound sinks from the ledger, and no POST hook runs on them.
+ * reach the bound sinks from the ledger.
  */
 final class MarkerReconciler {
 

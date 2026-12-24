@@ -76,7 +76,6 @@ final class Runs implements AutoCloseable {
      *
      * @param connectors resolves the saved connections
      * @param hooks runs the PRE hooks
-     * @param postHooks runs the POST hooks on each recorded change
      * @param recorder records the changes
      * @param ledgerWrite begins passes, marks rows seen, reconciles and stores checkpoints
      * @param ledger reads the checkpoint
@@ -84,14 +83,14 @@ final class Runs implements AutoCloseable {
      * @param log the store and log of the runs
      * @param accessRefresh refreshes the connection's access when a run starts or resumes
      */
-    Runs(Connectors connectors, PreHooks hooks, PostHooks postHooks, EntityRecorder recorder,
+    Runs(Connectors connectors, PreHooks hooks, EntityRecorder recorder,
             LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite,
             LedgerServiceGrpc.LedgerServiceBlockingStub ledger, LedgerServiceGrpc.LedgerServiceStub ledgerWatch,
             RunLog log, AccessRefresh accessRefresh) {
         this.accessRefresh = accessRefresh;
         this.connectors = connectors;
         this.hooks = hooks;
-        this.steps = new PassSteps(recorder, postHooks, ledgerWrite, ledger, log);
+        this.steps = new PassSteps(recorder, ledgerWrite, ledger, log);
         this.feeds = new WatchFeed(connectors, steps, log, ledgerWatch);
         this.store = log.store();
         this.log = log;
@@ -329,7 +328,7 @@ final class Runs implements AutoCloseable {
         PassSteps.Pass pass = steps.begin(run, new EntityRecorder.Source(connection.registration(),
                 started.getConnectionId(), started.getRunId(),
                 request.hasOptions() ? request.getOptions() : Any.getDefaultInstance()),
-                new PostHooks.Trigger(Action.ACTION_EXTRACT, request), request.getReconcile()
+                request.getReconcile()
                         ? PassSteps.Reconciling.EVERY_MARKER : PassSteps.Reconciling.RESWEPT_SCOPES_ONLY);
         ExtractRequest.Builder extract = ExtractRequest.newBuilder().setConnection(connection.context())
                 .addAllScope(request.getScopeList()).addAllKinds(request.getKindsList())

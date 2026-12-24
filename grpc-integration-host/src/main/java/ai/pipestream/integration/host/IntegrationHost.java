@@ -111,6 +111,7 @@ public final class IntegrationHost implements AutoCloseable {
                     .build().start();
             opened.push(() -> stop(server));
             entities.resumeRuns();
+            entities.startPostHooks();
             entities.startDeliveries();
             health.setStatus("", HealthCheckResponse.ServingStatus.SERVING);
             return new IntegrationHost(opened, server);

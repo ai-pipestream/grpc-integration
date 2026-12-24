@@ -10,6 +10,7 @@ import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.EntityRevision;
 import ai.pipestream.integration.v1.HookRun;
 import ai.pipestream.integration.v1.ListAssetsRequest;
+import ai.pipestream.integration.v1.ListHookDueRequest;
 import ai.pipestream.integration.v1.ScopeCursor;
 import ai.pipestream.integration.v1.SinkDelivery;
 import ai.pipestream.integration.v1.SourceGuard;
@@ -44,6 +45,7 @@ import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -236,7 +238,7 @@ public final class Ledger implements AutoCloseable {
     record Merged(Checkpoint checkpoint, List<EntityRef> skippedScopes) {
     }
 
-    /** A row after a hook run was offered. */
+    /** A row after the outcome of a hook was offered. */
     record HookRecorded(Asset asset, boolean recorded) {
     }
 
@@ -641,7 +643,7 @@ public final class Ledger implements AutoCloseable {
         return row.getRevisionId().isEmpty() && row.getStatus() != AssetStatus.ASSET_STATUS_DELETED;
     }
 
-    /** Records a completed hook run when the row still is where the run started. */
+    /** Records how a hook ended on a row when the row still is where the invocation started. */
     HookRecorded recordHookRun(EntityRef ref, HookRun run, long deletedPosition) {
         String id = AssetIds.of(ref);
         if (run.getHookId().isEmpty()) {
@@ -649,6 +651,11 @@ public final class Ledger implements AutoCloseable {
         }
         if (run.getRevisionId().isEmpty()) {
             throw LedgerErrors.invalid("hook_run.revision_id is required");
+        }
+        switch (run.getResult()) {
+            case HOOK_RESULT_COMPLETED, HOOK_RESULT_FAILED, HOOK_RESULT_TIMED_OUT -> {
+            }
+            default -> throw LedgerErrors.invalid("hook_run.result must be COMPLETED, FAILED or TIMED_OUT");
         }
         return write(() -> {
             Asset row = current(id);
@@ -666,7 +673,7 @@ public final class Ledger implements AutoCloseable {
                     runs.add(existing);
                 }
             }
-            runs.add(run.hasCompletedAt() ? run : run.toBuilder().setCompletedAt(now()).build());
+            runs.add(run.hasEndedAt() ? run : run.toBuilder().setEndedAt(now()).build());
             runs.sort((a, b) -> a.getHookId().compareTo(b.getHookId()));
             Asset next = row.toBuilder().clearHookRuns().addAllHookRuns(runs).build();
             store.put(next);
@@ -726,43 +733,87 @@ public final class Ledger implements AutoCloseable {
         if (bindingId.isEmpty()) {
             throw LedgerErrors.invalid("binding_id is required");
         }
-        if (afterPosition < 0) {
+        Set<String> kinds = Set.copyOf(kindList);
+        return unsettled("binding:" + bindingId, connectionId, new Paging(afterPosition, pageSize, pageToken),
+                filter(resolveAccess ? "access" : "change", afterPosition, List.of(), kinds),
+                (from, limit) -> store.versions(connectionId, from, kinds, limit),
+                row -> !receiptOnly(row) && due(row, bindingId, afterPosition, resolveAccess));
+    }
+
+    /**
+     * Lists the rows of a connection a POST hook has still to run on, in
+     * change_position order. One call examines at most a page of the rows
+     * written after the hook's mark, and moves the mark over the rows it
+     * finds not due before the first due one.
+     */
+    Page hookDue(ListHookDueRequest request) {
+        String connectionId = request.getConnectionId();
+        if (connectionId.isEmpty()) {
+            throw LedgerErrors.invalid("connection_id is required");
+        }
+        if (request.getHookId().isEmpty()) {
+            throw LedgerErrors.invalid("hook_id is required");
+        }
+        Set<String> kinds = Set.copyOf(request.getKindsList());
+        Set<String> parsed = Set.copyOf(request.getParsePublishedBindingIdsList());
+        return unsettled("hook:" + request.getHookId(), connectionId,
+                new Paging(request.getAfterPosition(), request.getPageSize(), request.getPageToken()),
+                filter(request.getContentKeyed() ? "content" : "revision", request.getAfterPosition(),
+                        List.of(Set.of(request.getHookVersion()), parsed), kinds),
+                (from, limit) -> store.changes(connectionId, from, kinds, limit),
+                row -> !receiptOnly(row) && hookDue(row, request, parsed));
+    }
+
+    /** Where a paged read of what a reader has still to do starts, and how much of it one page examines. */
+    private record Paging(long afterPosition, int pageSize, String pageToken) {
+    }
+
+    /** Reads the rows after a position, in the order of their positions. */
+    private interface Scan {
+        List<LedgerStore.Positioned> after(long position, int limit);
+    }
+
+    /**
+     * Reads one page of the rows that are due for a reader, from its mark
+     * on, and moves the mark over the rows found not due before the first
+     * due one.
+     */
+    private Page unsettled(String reader, String connectionId, Paging paging, String filter, Scan scan,
+            Predicate<Asset> due) {
+        if (paging.afterPosition() < 0) {
             throw LedgerErrors.invalid("after_position is negative");
         }
         long token;
         try {
-            token = pageToken.isEmpty() ? 0 : Long.parseLong(pageToken);
+            token = paging.pageToken().isEmpty() ? 0 : Long.parseLong(paging.pageToken());
         } catch (NumberFormatException e) {
             throw LedgerErrors.invalid("page_token is not one this ledger returned");
         }
         if (token < 0) {
             throw LedgerErrors.invalid("page_token is not one this ledger returned");
         }
-        int limit = inOneHold(pageSize);
-        Set<String> kinds = Set.copyOf(kindList);
-        String filter = deliveryFilter(kinds, afterPosition, resolveAccess);
+        int limit = inOneHold(paging.pageSize());
         return read(() -> {
-            LedgerStore.DeliveryMark mark = store.deliveryMark(bindingId, connectionId);
-            long settled = mark != null && mark.filter().equals(filter) ? mark.position() : afterPosition;
+            LedgerStore.Mark mark = store.mark(reader, connectionId);
+            long settled = mark != null && mark.filter().equals(filter) ? mark.position() : paging.afterPosition();
             long from = Math.max(token, settled);
             boolean settling = from == settled;
             long reached = from;
-            List<Asset> due = new ArrayList<>();
-            List<LedgerStore.Versioned> examined = store.versions(connectionId, from, kinds, limit);
-            for (LedgerStore.Versioned entry : examined) {
-                Asset row = entry.row();
-                if (row != null && !receiptOnly(row) && due(row, bindingId, afterPosition, resolveAccess)) {
-                    due.add(row);
+            List<Asset> found = new ArrayList<>();
+            List<LedgerStore.Positioned> examined = scan.after(from, limit);
+            for (LedgerStore.Positioned entry : examined) {
+                if (entry.row() != null && due.test(entry.row())) {
+                    found.add(entry.row());
                     settling = false;
                 } else if (settling) {
-                    settled = entry.rowVersion();
+                    settled = entry.position();
                 }
-                reached = entry.rowVersion();
+                reached = entry.position();
             }
             if (mark == null || !mark.filter().equals(filter) || mark.position() != settled) {
-                store.putDeliveryMark(bindingId, connectionId, new LedgerStore.DeliveryMark(filter, settled));
+                store.putMark(reader, connectionId, new LedgerStore.Mark(filter, settled));
             }
-            return new Page(due, examined.size() < limit ? "" : Long.toString(reached));
+            return new Page(found, examined.size() < limit ? "" : Long.toString(reached));
         });
     }
 
@@ -806,16 +857,16 @@ public final class Ledger implements AutoCloseable {
      */
     Written written(String connectorId, String connectionId, long afterPosition) {
         return read(() -> {
-            List<LedgerStore.Versioned> batch = store.versions(connectionId, afterPosition, Set.of(), batchSize);
+            List<LedgerStore.Positioned> batch = store.versions(connectionId, afterPosition, Set.of(), batchSize);
             List<Asset> rows = new ArrayList<>();
-            for (LedgerStore.Versioned entry : batch) {
+            for (LedgerStore.Positioned entry : batch) {
                 Asset row = entry.row();
                 if (!row.getRevisionId().isEmpty()
                         && (connectorId.isEmpty() || connectorId.equals(row.getRef().getConnectorId()))) {
                     rows.add(row);
                 }
             }
-            return new Written(rows, batch.isEmpty() ? afterPosition : batch.getLast().rowVersion(),
+            return new Written(rows, batch.isEmpty() ? afterPosition : batch.getLast().position(),
                     batch.size() < batchSize);
         });
     }
@@ -1392,14 +1443,34 @@ public final class Ledger implements AutoCloseable {
         return at > afterPosition && at > delivered && at > failed;
     }
 
-    /** Names what a binding selects, so a delivery mark is used only for the selection it was stored under. */
-    private static String deliveryFilter(Set<String> kinds, long afterPosition, boolean resolveAccess) {
+    /** Whether a POST hook has still to run on a live row that derives from nothing. */
+    private static boolean hookDue(Asset row, ListHookDueRequest hook, Set<String> parsePublished) {
+        if (row.getSelfWrite() && !parsePublished.contains(row.getLastWriteBindingId())) {
+            return false;
+        }
+        for (HookRun run : row.getHookRunsList()) {
+            if (run.getHookId().equals(hook.getHookId()) && run.getHookVersion().equals(hook.getHookVersion())) {
+                return hook.getContentKeyed() && !row.getContentRevisionId().isEmpty()
+                        ? !run.getContentRevisionId().equals(row.getContentRevisionId())
+                        : !run.getRevisionId().equals(row.getRevisionId());
+            }
+        }
+        return true;
+    }
+
+    /** Names what a reader selects, so a mark is used only for the selection it was stored under. */
+    private static String filter(String mode, long afterPosition, List<Set<String>> ids, Set<String> kinds) {
+        List<Set<String>> parts = new ArrayList<>(ids);
+        parts.add(kinds);
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            digest.update((afterPosition + (resolveAccess ? " access" : " change")).getBytes(StandardCharsets.UTF_8));
-            for (String kind : new TreeSet<>(kinds)) {
-                digest.update((byte) 0);
-                digest.update(kind.getBytes(StandardCharsets.UTF_8));
+            digest.update((afterPosition + " " + mode).getBytes(StandardCharsets.UTF_8));
+            for (Set<String> part : parts) {
+                digest.update((byte) 1);
+                for (String value : new TreeSet<>(part)) {
+                    digest.update((byte) 0);
+                    digest.update(value.getBytes(StandardCharsets.UTF_8));
+                }
             }
             return HexFormat.of().formatHex(digest.digest());
         } catch (NoSuchAlgorithmException e) {
