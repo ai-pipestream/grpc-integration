@@ -5,6 +5,7 @@ import ai.pipestream.integration.v1.AssetStatus;
 import ai.pipestream.integration.v1.Checkpoint;
 import ai.pipestream.integration.v1.EntityRevision;
 import ai.pipestream.integration.v1.ListAssetsRequest;
+import ai.pipestream.integration.v1.ScopeCursor;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -71,6 +72,7 @@ final class MemoryLedgerStore implements LedgerStore {
     private final TreeMap<String, Asset> rows = new TreeMap<>(AssetIds.ORDER);
     private final Map<String, List<Asset>> history = new HashMap<>();
     private final Map<String, Checkpoint> checkpoints = new HashMap<>();
+    private final Map<String, TreeMap<String, ScopeCursor>> entries = new HashMap<>();
     /** The rows by row_version, under their connection and under the empty key. */
     private final Map<String, TreeMap<Long, String>> versions = new HashMap<>();
     private final Index<String> selected = new Index<>(AssetIds.ORDER);
@@ -234,6 +236,37 @@ final class MemoryLedgerStore implements LedgerStore {
     public void putCheckpoint(Checkpoint checkpoint) {
         Checkpoint before = checkpoints.put(checkpoint.getConnectionId(), checkpoint);
         undo.push(() -> restore(checkpoints, checkpoint.getConnectionId(), before));
+    }
+
+    @Override
+    public List<CheckpointEntry> checkpointEntries(String connectionId, String scopeId, int limit) {
+        TreeMap<String, ScopeCursor> held = entriesOf(connectionId);
+        return (scopeId == null ? held : held.tailMap(scopeId, false)).entrySet().stream().limit(limit)
+                .map(entry -> new CheckpointEntry(entry.getKey(), entry.getValue())).toList();
+    }
+
+    @Override
+    public ScopeCursor checkpointEntry(String connectionId, String scopeId) {
+        return entriesOf(connectionId).get(scopeId);
+    }
+
+    @Override
+    public void putCheckpointEntry(String connectionId, CheckpointEntry entry) {
+        TreeMap<String, ScopeCursor> held = entriesOf(connectionId);
+        ScopeCursor before = held.put(entry.scopeId(), entry.cursor());
+        undo.push(() -> restore(held, entry.scopeId(), before));
+    }
+
+    @Override
+    public boolean removeCheckpointEntry(String connectionId, String scopeId) {
+        TreeMap<String, ScopeCursor> held = entriesOf(connectionId);
+        ScopeCursor before = held.remove(scopeId);
+        undo.push(() -> restore(held, scopeId, before));
+        return before != null;
+    }
+
+    private TreeMap<String, ScopeCursor> entriesOf(String connectionId) {
+        return entries.computeIfAbsent(connectionId, key -> new TreeMap<>(AssetIds.ORDER));
     }
 
     private static <V> void restore(Map<String, V> map, String key, V before) {

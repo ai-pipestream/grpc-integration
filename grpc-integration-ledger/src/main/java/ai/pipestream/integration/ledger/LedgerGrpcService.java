@@ -103,8 +103,10 @@ public final class LedgerGrpcService extends LedgerServiceGrpc.LedgerServiceImpl
             if (request.getConnectionId().isEmpty()) {
                 throw LedgerErrors.invalid("connection_id is required");
             }
-            observer.onNext(GetCheckpointResponse.newBuilder()
-                    .setCheckpoint(ledger.checkpoint(request.getConnectionId())).build());
+            Ledger.CheckpointPage page = ledger.checkpoint(request.getConnectionId(), request.getScopesList(),
+                    request.getPageSize(), request.getPageToken());
+            observer.onNext(GetCheckpointResponse.newBuilder().setCheckpoint(page.checkpoint())
+                    .setNextPageToken(page.nextPageToken()).build());
             observer.onCompleted();
         } catch (Throwable t) {
             LedgerErrors.fail(observer, t);

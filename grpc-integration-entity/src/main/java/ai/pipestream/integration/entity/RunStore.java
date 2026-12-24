@@ -1,11 +1,14 @@
 package ai.pipestream.integration.entity;
 
+import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.Run;
 import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.WatchRunResponse;
 import java.sql.SQLException;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Where runs, their event logs and what each pass listed in full are kept: in
@@ -110,6 +113,22 @@ public interface RunStore extends AutoCloseable {
      * @return the pass, or empty when none began under that id
      */
     Optional<Pass> pass(String passRunId);
+
+    /**
+     * Adds scopes whose checkpoint entries a run changed to those kept for it.
+     *
+     * @param runId the run
+     * @param scopes the scopes; the default instance stands for the connection-wide entry
+     */
+    void addMergedScopes(String runId, Collection<EntityRef> scopes);
+
+    /**
+     * Reads the scopes whose checkpoint entries a run changed.
+     *
+     * @param runId the run
+     * @return the scopes kept for it
+     */
+    Set<EntityRef> mergedScopes(String runId);
 
     @Override
     void close();

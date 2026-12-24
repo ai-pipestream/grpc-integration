@@ -245,10 +245,13 @@ message ExtractRequest {
   repeated EntityRef scope = 2;
   // Kinds to emit; empty = every kind.
   repeated string kinds = 3;
-  // Cursors to resume from. On a resume these are all the stored checkpoint
-  // entries of the connection that hold a cursor, whatever `scope` names:
-  // the connector uses those of what it reads, such as the entry of a drive
-  // below a requested site, and ignores the others. An entry with an empty
+  // Checkpoint entries to resume from. On a resume the core sends the
+  // stored entries of the scopes `scope` names, of every scope recorded
+  // under them, of every scope the ledger cannot place, and the
+  // connection-wide entry (GetCheckpointRequest.scopes); with `scope`
+  // empty, every stored entry of the connection. The connector uses those
+  // of what it reads, such as the entry of a drive below a requested site,
+  // and ignores the others. An entry with an empty
   // cursor and a ScopeCursor.full_sweep_at, which only dates its scope's
   // full sweep, is left out. A scope no entry covers is swept in full, as
   // after a pass that ended before it finished the scope. Empty = full
@@ -495,8 +498,8 @@ message WatchOpen {
   repeated EntityRef scope = 2;
   // Kinds to emit; empty = every kind.
   repeated string kinds = 3;
-  // The stored checkpoint entries to start from: a scope's cursor and the
-  // time its last full sweep counts from (ScopeCursor.full_sweep_at). An
+  // The stored checkpoint entries to start from, chosen as
+  // ExtractRequest.since: a scope's cursor and the time its last full sweep counts from (ScopeCursor.full_sweep_at). An
   // entry with an empty cursor names no position: it only dates the full
   // sweep of a scope that has no cursor, and nothing is read from it. A
   // pass sweeps a scope no entry holds a cursor for in full. Empty = the

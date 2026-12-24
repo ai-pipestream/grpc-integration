@@ -123,6 +123,11 @@ class ScopeCursorTest {
         return ScopeCursor.newBuilder().setScope(ref("space", space)).setCursor(cursor).build();
     }
 
+    /** The entry of a page that has a sweep of its own. */
+    private static ScopeCursor pageCursor(String page, String cursor) {
+        return ScopeCursor.newBuilder().setScope(ref("page", page)).setCursor(cursor).build();
+    }
+
     private static ExtractEvent passCompleted(boolean full, ScopeCursor... cursors) {
         return ExtractEvent.newBuilder().setPassCompleted(PassCompleted.newBuilder().setFull(full)
                 .addAllCursors(Arrays.asList(cursors))).build();
@@ -142,13 +147,13 @@ class ScopeCursorTest {
         return ended(core.stub.startExtract(request.build()).getRun().getRunId());
     }
 
-    /** Waits for a run's terminal frame, which reports the cursors and counts of the run, and reads the run. */
+    /** Waits for a run's terminal frame, which reports the counts of the run, and reads the run. */
     private Run ended(String runId) {
         List<WatchRunResponse> log = log(runId);
         Run run = current(runId);
         ExtractCompleted last = log.getLast().getCompleted();
         assertThat(last.getState()).isEqualTo(run.getState());
-        assertThat(last.getCursorsList()).isEqualTo(run.getCursorsList());
+        assertThat(last.getMergedEntries()).isEqualTo(run.getMergedEntries());
         assertThat(last.getReconciled()).isEqualTo(run.getReconciled());
         return run;
     }
@@ -238,7 +243,7 @@ class ScopeCursorTest {
 
         assertThat(failed.getState()).isEqualTo(RunState.RUN_STATE_FAILED);
         assertThat(checkpoint()).containsExactly(cursor("S1", "a1"));
-        assertThat(failed.getCursorsList()).containsExactly(cursor("S1", "a1"));
+        assertThat(failed.getMergedEntries()).isEqualTo(1);
         assertThat(failed.getCheckpointStored()).isFalse();
         assertThat(failed.getReconciled()).isEqualTo(1);
         assertThat(deleted("page", "P2")).isTrue();
@@ -267,7 +272,7 @@ class ScopeCursorTest {
         assertThat(cancel(run).getState()).isEqualTo(RunState.RUN_STATE_CANCELLED);
 
         assertThat(checkpoint()).containsExactly(cursor("S1", "a1"));
-        assertThat(ended(run).getCursorsList()).containsExactly(cursor("S1", "a1"));
+        assertThat(ended(run).getMergedEntries()).isEqualTo(1);
         assertThat(current(run).getCheckpointStored()).isFalse();
     }
 
@@ -282,7 +287,7 @@ class ScopeCursorTest {
         assertThat(endings()).containsExactly("ReconcileScope", "PutCheckpoint", "ReconcileScope", "PutCheckpoint");
         assertThat(done.getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
         assertThat(done.getReconciled()).as("P2, P3 and P9").isEqualTo(3);
-        assertThat(done.getCursorsList()).containsExactly(cursor("S1", "a2"), cursor("S2", "b1"));
+        assertThat(done.getMergedEntries()).as("one at S1's marker, two at the end").isEqualTo(3);
         assertThat(checkpoint()).containsExactly(cursor("S1", "a2"), cursor("S2", "b1"));
     }
 
@@ -296,7 +301,7 @@ class ScopeCursorTest {
 
         assertThat(failed.getState()).isEqualTo(RunState.RUN_STATE_FAILED);
         assertThat(failed.getError().getMessage()).contains("ledger refused");
-        assertThat(failed.getCursorsList()).isEmpty();
+        assertThat(failed.getMergedEntries()).isZero();
         assertThat(endings()).containsExactly("ReconcileScope");
         assertThat(checkpoint()).containsExactly(cursor("S1", "a0"));
     }
@@ -321,26 +326,29 @@ class ScopeCursorTest {
     }
 
     @Test
-    void aResumeOverOneScopeIsSentEveryStoredCursorOfTheConnection() {
+    void aResumeOverOneScopeIsSentItsCursorTheOnesRecordedUnderItAndTheConnectionWideOne() {
         ScopeCursor wide = ScopeCursor.newBuilder().setCursor("w1").build();
-        seed(wide, cursor("S1", "a1"), cursor("S2", "b1"));
+        seed(wide, cursor("S1", "a1"), cursor("S2", "b1"), pageCursor("P1", "p1"), pageCursor("P9", "p9"),
+                pageCursor("P-unknown", "p?"));
 
         Run resumed = run(extract().addScope(ref("space", "S1")).setResume(true), marker("S1", "a2"),
                 passCompleted(false));
 
         assertThat(resumed.getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
-        assertThat(extractedFrom()).containsExactlyInAnyOrder(wide, cursor("S1", "a1"), cursor("S2", "b1"));
-        assertThat(checkpoint()).containsExactlyInAnyOrder(wide, cursor("S1", "a2"), cursor("S2", "b1"));
+        assertThat(extractedFrom()).containsExactlyInAnyOrder(wide, cursor("S1", "a1"), pageCursor("P1", "p1"),
+                pageCursor("P-unknown", "p?"));
+        assertThat(checkpoint()).containsExactlyInAnyOrder(wide, cursor("S1", "a2"), cursor("S2", "b1"),
+                pageCursor("P1", "p1"), pageCursor("P9", "p9"), pageCursor("P-unknown", "p?"));
     }
 
     @Test
-    void aWatchOverOneScopeOpensFromEveryStoredCursorOfTheConnection() throws Exception {
+    void aWatchOverOneScopeOpensFromTheStoredCursorsOfThatScope() throws Exception {
         seed(cursor("S1", "a1"), cursor("S2", "b1"));
         connector.watchScripts.add(waiting());
 
         String runId = startWatch(watch().addScope(ref("space", "S1")).setResume(true));
 
-        assertThat(openedFrom(1)).containsExactlyInAnyOrder(cursor("S1", "a1"), cursor("S2", "b1"));
+        assertThat(openedFrom(1)).containsExactly(cursor("S1", "a1"));
         cancel(runId);
     }
 
@@ -373,14 +381,15 @@ class ScopeCursorTest {
         connector.extractFrames = List.of(passCompleted(false));
         core.runs.put(Run.newBuilder().setRunId(runId).setConnectionId(CoreFixture.CONNECTION)
                 .setKind(RunKind.RUN_KIND_EXTRACT).setState(RunState.RUN_STATE_RUNNING).setRequest(request)
-                .addCursors(cursor("S1", "a1")).setReconciled(4).setStartedAt(READ_AT).build());
+                .setMergedEntries(1).setReconciled(4).setStartedAt(READ_AT).build());
+        core.runs.addMergedScopes(runId, List.of(ref("space", "S1")));
 
         core.service.resumeRuns();
         Run done = ended(runId);
 
         assertThat(done.getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
         assertThat(done.getReconciled()).as("what it reconciled before it was stopped").isEqualTo(4);
-        assertThat(done.getCursorsList()).containsExactly(cursor("S1", "a1"));
+        assertThat(done.getMergedEntries()).as("what it merged before it was stopped").isEqualTo(1);
         return extractedFrom();
     }
 
@@ -444,17 +453,16 @@ class ScopeCursorTest {
 
         assertThat(openedFrom(1)).isEmpty();
         assertThat(openedFrom(2)).containsExactly(cursor("S1", "a1"));
-        Run running = until(run, reading -> reading.getCursorsList().contains(cursor("S1", "a4")));
+        Run running = until(run, reading -> reading.getMergedEntries() == 5);
         assertThat(running.getPasses()).isEqualTo(1);
         assertThat(running.getReconciled()).as("P2 in the pass that failed, P9 in the one recorded").isEqualTo(2);
-        assertThat(running.getCursorsList()).containsExactly(cursor("S1", "a4"), cursor("S2", "b1"));
         assertThat(checkpoint()).containsExactly(cursor("S1", "a4"), cursor("S2", "b1"));
         assertThat(deleted("page", "P2")).isTrue();
         assertThat(deleted("page", "P9")).isTrue();
         assertThat(deleted("page", "P3")).isFalse();
         cancel(run);
         PassRecorded pass = passes(run).getFirst();
-        assertThat(pass.getCursorsList()).containsExactly(cursor("S1", "a3"), cursor("S2", "b1"));
+        assertThat(pass.getMergedEntries()).as("two at the markers, one at the end").isEqualTo(3);
         assertThat(pass.getReconciled()).isEqualTo(1);
     }
 
@@ -467,7 +475,7 @@ class ScopeCursorTest {
         assertThat(cancel(run).getState()).isEqualTo(RunState.RUN_STATE_CANCELLED);
 
         assertThat(checkpoint()).containsExactly(cursor("S1", "a1"));
-        assertThat(ended(run).getCursorsList()).containsExactly(cursor("S1", "a1"));
+        assertThat(ended(run).getMergedEntries()).isEqualTo(1);
         startWatch(watch().setResume(true));
         assertThat(openedFrom(2)).containsExactly(cursor("S1", "a1"));
     }
@@ -494,7 +502,7 @@ class ScopeCursorTest {
 
         assertThat(openedFrom(2)).isEmpty();
         assertThat(checkpoint()).isEmpty();
-        assertThat(current(run).getCursorsList()).isEmpty();
+        assertThat(current(run).getMergedEntries()).isZero();
         assertThat(current(run).getState()).isEqualTo(RunState.RUN_STATE_RUNNING);
     }
 
@@ -518,11 +526,10 @@ class ScopeCursorTest {
                 pageIn("S2", "P8")));
 
         String run = startWatch(watch().setFullPassInterval(anHour()));
-        Run reading = until(run, read -> read.getCursorsCount() == 1);
+        Run reading = until(run, read -> read.getMergedEntries() == 1);
 
         assertThat(reading.getPasses()).isZero();
         assertThat(reading.getReconciled()).as("P2 and P3").isEqualTo(2);
-        assertThat(reading.getCursorsList()).containsExactly(swept(cursor("S1", "a1")));
         assertThat(endings()).containsExactly("ReconcileScope", "PutCheckpoint");
         assertThat(checkpoint()).containsExactly(swept(cursor("S1", "a1")));
         assertThat(deleted("page", "P2")).isTrue();
@@ -530,7 +537,7 @@ class ScopeCursorTest {
         assertThat(deleted("page", "P1")).isFalse();
         assertThat(deleted("page", "P9")).as("in the scope that was not finished").isFalse();
         assertThat(cancel(run).getState()).isEqualTo(RunState.RUN_STATE_CANCELLED);
-        assertThat(ended(run).getCursorsList()).containsExactly(swept(cursor("S1", "a1")));
+        assertThat(ended(run).getMergedEntries()).isEqualTo(1);
         assertThat(checkpoint()).containsExactly(swept(cursor("S1", "a1")));
     }
 
@@ -571,7 +578,7 @@ class ScopeCursorTest {
         assertThat(endings()).containsExactly("ReconcileScope", "PutCheckpoint", "PutCheckpoint", "ReconcileScope",
                 "PutCheckpoint", "PutCheckpoint");
         assertThat(reading.getReconciled()).as("P3, then P9").isEqualTo(2);
-        assertThat(reading.getCursorsList()).containsExactly(finished, sweptLater);
+        assertThat(reading.getMergedEntries()).as("one on the first stream, two on the second").isEqualTo(3);
         assertThat(checkpoint()).containsExactly(finished, sweptLater);
         assertThat(deleted("page", "P3")).isTrue();
         assertThat(deleted("page", "P9")).isTrue();
@@ -581,7 +588,7 @@ class ScopeCursorTest {
         cancel(run);
         PassRecorded pass = passes(run).getFirst();
         assertThat(pass.getPassRunId()).isEqualTo(run + "-pass-1");
-        assertThat(pass.getCursorsList()).containsExactly(finished, sweptLater);
+        assertThat(pass.getMergedEntries()).as("on the stream that ended the pass").isEqualTo(2);
         assertThat(pass.getReconciled()).as("on the stream that ended the pass").isEqualTo(1);
         assertThat(pass.getBeginPosition()).isEqualTo(core.runs.pass(run + "-pass-1").orElseThrow().beginPosition());
     }
@@ -592,7 +599,7 @@ class ScopeCursorTest {
         connector.watchScripts.add(waiting(pageIn("S1", "P1"), marker("S1", "a1", "page"), pageIn("S2", "P8")));
 
         String run = startWatch(watch().setResume(true).setFullPassInterval(anHour()));
-        Run reading = until(run, read -> read.getCursorsList().contains(cursor("S1", "a1")));
+        Run reading = until(run, read -> read.getMergedEntries() == 1);
 
         assertThat(openedFrom(1)).containsExactly(cursor("S1", "a0"));
         assertThat(reading.getPasses()).isZero();
@@ -616,10 +623,9 @@ class ScopeCursorTest {
         assertThat(openedFrom(1)).containsExactlyInAnyOrder(swept(cursor("S1", "a0")),
                 swept(ScopeCursor.newBuilder().setCursor("w0").build()));
         assertThat(checkpoint()).containsExactly(wide, swept(cursor("S1", "a2")));
-        assertThat(current(run).getCursorsList()).containsExactlyInAnyOrder(wide, swept(cursor("S1", "a2")));
+        assertThat(current(run).getMergedEntries()).isEqualTo(3);
         cancel(run);
-        assertThat(passes(run).getFirst().getCursorsList()).containsExactlyInAnyOrder(wide,
-                swept(cursor("S1", "a2")));
+        assertThat(passes(run).getFirst().getMergedEntries()).isEqualTo(3);
     }
 
     @Test
@@ -631,7 +637,7 @@ class ScopeCursorTest {
 
         assertThat(resumed.getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
         assertThat(extractedFrom()).containsExactly(swept(cursor("S1", "a0")));
-        assertThat(resumed.getCursorsList()).containsExactly(swept(cursor("S1", "a1")));
+        assertThat(resumed.getMergedEntries()).isEqualTo(1);
         assertThat(checkpoint()).containsExactly(swept(cursor("S1", "a1")));
     }
 
@@ -652,7 +658,7 @@ class ScopeCursorTest {
         connector.watchScripts.add(waiting(space("S1"), marker("S1", "a1", "page"), connection));
 
         String run = startWatch(watch().setFullPassInterval(anHour()));
-        until(run, read -> read.getCursorsCount() == 2);
+        until(run, read -> read.getMergedEntries() == 2);
 
         assertThat(endings()).containsExactly("PutCheckpoint", "Reconcile", "PutCheckpoint");
         assertThat(checkpoint()).containsExactly(swept(ScopeCursor.newBuilder().setCursor("w1").build()),
@@ -669,7 +675,7 @@ class ScopeCursorTest {
         long before = java.time.Instant.now().getEpochSecond();
 
         String run = startWatch(watch().setFullPassInterval(anHour()));
-        until(run, read -> read.getCursorsCount() == 1);
+        until(run, read -> read.getMergedEntries() == 1);
 
         assertThat(checkpoint()).singleElement().matches(ScopeCursor::hasFullSweepAt);
         assertThat(checkpoint().getFirst().getFullSweepAt().getSeconds()).isBetween(before,
@@ -709,7 +715,7 @@ class ScopeCursorTest {
         assertThat(failed.getState()).isEqualTo(RunState.RUN_STATE_FAILED);
         assertThat(endings()).containsExactly("ReconcileScope");
         assertThat(failed.getReconciled()).as("P2 and P3").isEqualTo(2);
-        assertThat(failed.getCursorsList()).isEmpty();
+        assertThat(failed.getMergedEntries()).isZero();
         assertThat(checkpoint()).isEmpty();
         assertThat(deleted("page", "P2")).isTrue();
         assertThat(deleted("page", "P9")).isFalse();
@@ -749,14 +755,12 @@ class ScopeCursorTest {
         connector.watchScripts.add(waiting(marker("S1", "", "page"), marker("S2", "b1")));
 
         String run = startWatch(watch().setFullPassInterval(anHour()));
-        Run reading = until(run, read -> read.getCursorsList().contains(cursor("S2", "b1")));
+        Run reading = until(run, read -> read.getMergedEntries() == 3);
 
         assertThat(openedFrom(2)).containsExactlyInAnyOrder(swept(wide("")), swept(cursor("S1", "")));
         assertThat(endings()).as("the marker of S1 on the second stream is not dated and merges nothing")
                 .containsExactly("ReconcileScope", "PutCheckpoint", "PutCheckpoint", "PutCheckpoint");
         assertThat(reading.getReconciled()).as("P2 and P3").isEqualTo(2);
-        assertThat(reading.getCursorsList()).containsExactlyInAnyOrder(swept(wide("")), swept(cursor("S1", "")),
-                cursor("S2", "b1"));
         assertThat(checkpoint()).containsExactly(swept(wide("")), swept(cursor("S1", "")), cursor("S2", "b1"));
         cancel(run);
 
@@ -780,7 +784,7 @@ class ScopeCursorTest {
         until(run, read -> read.getPasses() == 1);
         assertThat(checkpoint()).containsExactly(swept(cursor("S1", "a1")));
         cancel(run);
-        assertThat(passes(run).getFirst().getCursorsList()).containsExactly(swept(cursor("S1", "a1")));
+        assertThat(passes(run).getFirst().getMergedEntries()).isEqualTo(1);
     }
 
     @Test
@@ -797,7 +801,7 @@ class ScopeCursorTest {
         assertThat(openedFrom(2)).isEmpty();
         assertThat(endings()).containsExactly("ReconcileScope", "PutCheckpoint", "PutCheckpoint");
         assertThat(checkpoint()).isEmpty();
-        assertThat(current(run).getCursorsList()).containsExactly(cursor("S1", ""), cursor("S2", ""));
+        assertThat(current(run).getMergedEntries()).as("one at the marker of S1, two at the end").isEqualTo(3);
         cancel(run);
     }
 
@@ -824,7 +828,7 @@ class ScopeCursorTest {
                 fullSweep(marker("S2", "b1", "page"))));
 
         String run = startWatch(request.setReconcile(true));
-        Run reading = until(run, read -> read.getCursorsCount() == 2);
+        Run reading = until(run, read -> read.getMergedEntries() == 2);
 
         assertThat(endings()).containsExactly("ReconcileScope", "PutCheckpoint", "ReconcileScope", "PutCheckpoint");
         assertThat(reading.getReconciled()).as("P2, P3 and P9").isEqualTo(3);
@@ -847,7 +851,7 @@ class ScopeCursorTest {
         connector.watchScripts.add(waiting(fullSweep(marker("S1", "a1"))));
 
         String run = startWatch(watch().setFullPassInterval(anHour()));
-        until(run, read -> read.getCursorsCount() == 1);
+        until(run, read -> read.getMergedEntries() == 1);
 
         assertThat(endings()).containsExactly("PutCheckpoint");
         assertThat(checkpoint()).containsExactly(swept(cursor("S1", "a1")));

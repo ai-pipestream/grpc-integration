@@ -265,7 +265,7 @@ class LineageAndReconcileTest {
         ExtractCompleted completed = rest.getLast().getCompleted();
         assertThat(completed.getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
         assertThat(completed.getReconciled()).as("P2 and P9 with their summaries, across the restart").isEqualTo(4);
-        assertThat(completed.getCursorsList()).containsExactly(cursor("S1", "a2"), cursor("S2", "b1"));
+        assertThat(completed.getMergedEntries()).as("one before the restart, two after it").isEqualTo(3);
         assertThat(checkpoint()).containsExactly(cursor("S1", "a2"), cursor("S2", "b1"));
         assertThat(row("page", "P1").hasDeletedAt()).isFalse();
         assertThat(row("page", "P2").hasDeletedAt()).isTrue();

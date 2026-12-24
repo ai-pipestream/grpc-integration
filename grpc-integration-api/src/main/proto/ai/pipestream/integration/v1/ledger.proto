@@ -240,11 +240,13 @@ message Asset {
 message Checkpoint {
   // Connection the cursors belong to.
   string connection_id = 1;
-  // Current entry per scope: its cursor, from the last sweep of that scope
-  // that was recorded to its end and whose FAIL_ACTION POST hooks
-  // succeeded, and the time its last full sweep counts from. A stored
-  // entry holds a cursor, a time or both; a scope that has no cursor holds
-  // an empty one beside its time.
+  // Entries per scope, in order of the scope's asset_id, the
+  // connection-wide entry first: a scope's cursor, from the last sweep of
+  // it that was recorded to its end and whose FAIL_ACTION POST hooks
+  // succeeded, and the time its last full sweep counts from. A stored entry
+  // holds a cursor, a time or both; a scope that has no cursor holds an
+  // empty one beside its time. On a read these are the entries of one page;
+  // on a merge, the entries to merge and then those as stored.
   repeated ScopeCursor cursors = 2;
   // Run that last merged into it.
   string run_id = 3;
@@ -283,7 +285,8 @@ service LedgerService {
   // after the largest row_version it sent.
   rpc Watch(WatchRequest) returns (stream WatchResponse);
 
-  // The stored checkpoint of a connection.
+  // The stored checkpoint entries of a connection, or those of some of its
+  // scopes, paginated.
   rpc GetCheckpoint(GetCheckpointRequest) returns (GetCheckpointResponse);
 }
 
@@ -575,16 +578,27 @@ message WatchResponse {
   Asset asset = 1;
 }
 
-// Request to read a checkpoint.
+// Request to read checkpoint entries.
 message GetCheckpointRequest {
   // Connection.
   string connection_id = 1;
+  // Only the entries of these scopes, of every scope whose row is recorded
+  // under one of them (Asset.scope, at any depth), of every scope the ledger
+  // cannot place because it holds no row for it or for a scope above it, and
+  // the connection-wide entry. Empty = every entry.
+  repeated EntityRef scopes = 2;
+  // Page size; 0 = server default.
+  int32 page_size = 3;
+  // Token from the previous page; empty = first page.
+  string page_token = 4;
 }
 
-// The stored checkpoint (empty cursors when none exists).
+// One page of the stored checkpoint (empty cursors when none exists).
 message GetCheckpointResponse {
-  // The checkpoint.
+  // The checkpoint, with the entries of this page.
   Checkpoint checkpoint = 1;
+  // Token for the next page; empty when this is the last.
+  string next_page_token = 2;
 }
 
 // Request to record one observed revision.
@@ -787,9 +801,11 @@ message PutCheckpointRequest {
   int64 begin_position = 2;
 }
 
-// The checkpoint as stored after the merge.
+// The merged entries as stored.
 message PutCheckpointResponse {
-  // The full stored checkpoint with updated_at filled.
+  // The entries of the request's scopes as stored after the merge, with
+  // updated_at filled. A scope whose entry the merge removed or left out
+  // is not listed.
   Checkpoint checkpoint = 1;
   // Scopes whose entry was left out because the scope's row was deleted
   // after the pass began.

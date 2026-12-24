@@ -224,11 +224,15 @@ public final class Ledger implements AutoCloseable {
     record Page(List<Asset> assets, String nextPageToken) {
     }
 
+    /** One page of a checkpoint's entries. */
+    record CheckpointPage(Checkpoint checkpoint, String nextPageToken) {
+    }
+
     /** One page of refreshed rows. */
     record Refreshed(List<Asset> assets, String nextPageToken) {
     }
 
-    /** A checkpoint after a merge, with the scopes whose cursor was left out. */
+    /** The entries a merge stored, with the scopes whose entry was left out. */
     record Merged(Checkpoint checkpoint, List<EntityRef> skippedScopes) {
     }
 
@@ -425,7 +429,7 @@ public final class Ledger implements AutoCloseable {
     /**
      * Merges a pass's entries into the checkpoint of its connection: an entry's empty cursor or
      * unset full_sweep_at keeps what is stored for its scope, and one with neither removes the
-     * scope's entry.
+     * scope's entry. Answers the entries of the pass's scopes as stored.
      */
     Merged putCheckpoint(Checkpoint incoming, long beginPosition) {
         if (incoming.getConnectionId().isEmpty()) {
@@ -445,11 +449,8 @@ public final class Ledger implements AutoCloseable {
                 scopes.put(key, key.isEmpty() ? null : current(key));
             }
             dropCursors();
-            Checkpoint stored = store.checkpoint(incoming.getConnectionId());
-            TreeMap<String, ScopeCursor> cursors = new TreeMap<>(AssetIds.ORDER);
-            if (stored != null) {
-                stored.getCursorsList().forEach(cursor -> cursors.put(scopeKey(cursor), cursor));
-            }
+            String connectionId = incoming.getConnectionId();
+            TreeMap<String, ScopeCursor> stored = new TreeMap<>(AssetIds.ORDER);
             List<EntityRef> skipped = new ArrayList<>();
             for (ScopeCursor cursor : incoming.getCursorsList()) {
                 String key = scopeKey(cursor);
@@ -459,10 +460,11 @@ public final class Ledger implements AutoCloseable {
                     continue;
                 }
                 if (cursor.getCursor().isEmpty() && !cursor.hasFullSweepAt()) {
-                    cursors.remove(key);
+                    store.removeCheckpointEntry(connectionId, key);
+                    stored.remove(key);
                     continue;
                 }
-                ScopeCursor held = cursors.get(key);
+                ScopeCursor held = store.checkpointEntry(connectionId, key);
                 ScopeCursor.Builder merged = cursor.toBuilder();
                 if (held != null && cursor.getCursor().isEmpty()) {
                     merged.setCursor(held.getCursor());
@@ -470,26 +472,99 @@ public final class Ledger implements AutoCloseable {
                 if (held != null && !cursor.hasFullSweepAt() && held.hasFullSweepAt()) {
                     merged.setFullSweepAt(held.getFullSweepAt());
                 }
-                cursors.put(key, merged.build());
+                stored.put(key, merged.build());
+                store.putCheckpointEntry(connectionId, new LedgerStore.CheckpointEntry(key, stored.get(key)));
             }
-            Checkpoint merged = Checkpoint.newBuilder()
-                    .setConnectionId(incoming.getConnectionId())
-                    .addAllCursors(cursors.values())
-                    .setRunId(incoming.getRunId())
-                    .setUpdatedAt(now())
-                    .build();
-            store.putCheckpoint(merged);
-            return new Merged(merged, skipped);
+            Checkpoint checkpoint = Checkpoint.newBuilder().setConnectionId(connectionId)
+                    .setRunId(incoming.getRunId()).setUpdatedAt(now()).build();
+            store.putCheckpoint(checkpoint);
+            return new Merged(checkpoint.toBuilder().addAllCursors(stored.values()).build(), skipped);
         });
     }
 
-    /** Reads the checkpoint of a connection; empty cursors when none is stored. */
-    Checkpoint checkpoint(String connectionId) {
-        return read(() -> {
-            Checkpoint stored = store.checkpoint(connectionId);
-            return stored != null ? stored
-                    : Checkpoint.newBuilder().setConnectionId(connectionId).build();
-        });
+    /**
+     * Lists the checkpoint entries of a connection, a page at a time, the connection-wide one
+     * first and then in order of the scope's asset_id. With scopes named, only their entries, those
+     * of the scopes recorded under them, those of scopes the ledger holds no row for, and the
+     * connection-wide one. A page holds the lock for a batch of entries at a time.
+     */
+    CheckpointPage checkpoint(String connectionId, List<EntityRef> scopes, int pageSize, String pageToken) {
+        Set<String> named = new HashSet<>();
+        scopes.forEach(scope -> named.add(AssetIds.of(scope)));
+        if (!pageToken.isEmpty() && pageToken.charAt(0) != ':') {
+            throw LedgerErrors.invalid("page_token is not one a page answered");
+        }
+        int limit = pageSize > 0 ? pageSize : batchSize;
+        List<ScopeCursor> page = new ArrayList<>();
+        Map<String, Boolean> covered = new HashMap<>();
+        String after = pageToken.isEmpty() ? null : pageToken.substring(1);
+        String last = "";
+        int reading = limit < batchSize ? limit + 1 : batchSize;
+        while (true) {
+            String from = after;
+            int most = reading;
+            List<LedgerStore.CheckpointEntry> read = read(() -> {
+                List<LedgerStore.CheckpointEntry> entries = store.checkpointEntries(connectionId, from, most);
+                if (!named.isEmpty()) {
+                    entries.forEach(entry -> covered(entry.scopeId(), named, covered));
+                }
+                return entries;
+            });
+            for (LedgerStore.CheckpointEntry entry : read) {
+                after = entry.scopeId();
+                if (!named.isEmpty() && !covered.get(entry.scopeId())) {
+                    continue;
+                }
+                if (page.size() == limit) {
+                    return new CheckpointPage(header(connectionId, page), ':' + last);
+                }
+                page.add(entry.cursor());
+                last = entry.scopeId();
+            }
+            if (read.size() < most) {
+                return new CheckpointPage(header(connectionId, page), "");
+            }
+            reading = batchSize;
+        }
+    }
+
+    /**
+     * Whether an entry's scope is connection-wide, is one of those named, is recorded under one of
+     * them, or has a place the ledger does not know.
+     */
+    private boolean covered(String scopeId, Set<String> named, Map<String, Boolean> known) {
+        Set<String> path = new HashSet<>();
+        String at = scopeId;
+        boolean covered;
+        while (true) {
+            Boolean answer = known.get(at);
+            if (answer != null) {
+                covered = answer;
+                break;
+            }
+            path.add(at);
+            Asset row = at.isEmpty() || named.contains(at) ? null : store.row(at);
+            if (row == null) {
+                covered = true;
+                break;
+            }
+            at = row.hasScope() ? AssetIds.of(row.getScope()) : null;
+            if (at == null || path.contains(at)) {
+                covered = false;
+                break;
+            }
+        }
+        for (String step : path) {
+            known.put(step, covered);
+        }
+        return covered;
+    }
+
+    /** The checkpoint of a connection with some of its entries. */
+    private Checkpoint header(String connectionId, List<ScopeCursor> entries) {
+        Checkpoint stored = read(() -> store.checkpoint(connectionId));
+        return (stored != null ? stored.toBuilder() : Checkpoint.newBuilder().setConnectionId(connectionId))
+                .addAllCursors(entries).build();
     }
 
     /** Records an ack or a failure for good of one delivery. */
@@ -1203,15 +1278,12 @@ public final class Ledger implements AutoCloseable {
         }
         withoutCursor.clear();
         deleted.forEach((connectionId, scopes) -> {
-            Checkpoint stored = store.checkpoint(connectionId);
-            if (stored == null) {
-                return;
+            boolean removed = false;
+            for (String scopeId : scopes) {
+                removed |= store.removeCheckpointEntry(connectionId, scopeId);
             }
-            List<ScopeCursor> kept = stored.getCursorsList().stream()
-                    .filter(cursor -> !scopes.contains(scopeKey(cursor))).toList();
-            if (kept.size() != stored.getCursorsCount()) {
-                store.putCheckpoint(
-                        stored.toBuilder().clearCursors().addAllCursors(kept).setUpdatedAt(now()).build());
+            if (removed) {
+                store.putCheckpoint(store.checkpoint(connectionId).toBuilder().setUpdatedAt(now()).build());
             }
         });
     }

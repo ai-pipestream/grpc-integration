@@ -5,6 +5,7 @@ import ai.pipestream.integration.v1.Checkpoint;
 import ai.pipestream.integration.v1.EntityAccess;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.ListAssetsRequest;
+import ai.pipestream.integration.v1.ScopeCursor;
 
 import java.util.HashSet;
 import java.util.List;
@@ -86,19 +87,66 @@ interface LedgerStore extends AutoCloseable {
     String revisionAt(String assetId, long rowVersion);
 
     /**
-     * Reads the checkpoint of a connection.
+     * Reads the checkpoint of a connection without its entries.
      *
      * @param connectionId the connection
-     * @return the checkpoint, or null when none is stored
+     * @return the checkpoint, with no cursors, or null when none is stored
      */
     Checkpoint checkpoint(String connectionId);
 
     /**
-     * Stores the checkpoint of its connection, replacing the one held.
+     * Stores the checkpoint of its connection, replacing the one held. Its
+     * entries stay as they are.
      *
-     * @param checkpoint the checkpoint
+     * @param checkpoint the checkpoint, with no cursors
      */
     void putCheckpoint(Checkpoint checkpoint);
+
+    /**
+     * One entry of a checkpoint.
+     *
+     * @param scopeId the row key of the scope; empty for the connection-wide entry
+     * @param cursor the entry
+     */
+    record CheckpointEntry(String scopeId, ScopeCursor cursor) {
+    }
+
+    /**
+     * Reads entries of a checkpoint, the connection-wide one first and then
+     * in order of the scope's row key.
+     *
+     * @param connectionId the connection
+     * @param scopeId entries after this one; null starts at the first
+     * @param limit the most entries to return; fewer means none remain
+     * @return the entries
+     */
+    List<CheckpointEntry> checkpointEntries(String connectionId, String scopeId, int limit);
+
+    /**
+     * Reads one entry of a checkpoint.
+     *
+     * @param connectionId the connection
+     * @param scopeId the row key of the scope; empty for the connection-wide entry
+     * @return the entry, or null when none is stored
+     */
+    ScopeCursor checkpointEntry(String connectionId, String scopeId);
+
+    /**
+     * Stores one entry of a checkpoint, replacing the one held.
+     *
+     * @param connectionId the connection
+     * @param entry the entry
+     */
+    void putCheckpointEntry(String connectionId, CheckpointEntry entry);
+
+    /**
+     * Removes one entry of a checkpoint.
+     *
+     * @param connectionId the connection
+     * @param scopeId the row key of the scope; empty for the connection-wide entry
+     * @return true when the store held it
+     */
+    boolean removeCheckpointEntry(String connectionId, String scopeId);
 
     /**
      * One row a list read.

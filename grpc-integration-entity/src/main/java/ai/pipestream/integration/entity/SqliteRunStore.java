@@ -1,5 +1,6 @@
 package ai.pipestream.integration.entity;
 
+import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.Run;
 import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.WatchRunResponse;
@@ -11,11 +12,14 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
-/** A {@link RunStore} in a SQLite database: a table each for the runs, their logs, their passes and the markers. */
+/** A {@link RunStore} in a SQLite database: a table each for the runs, their logs, their passes, the markers and the scopes merged. */
 final class SqliteRunStore implements RunStore {
 
     private final Connection db;
@@ -66,6 +70,13 @@ final class SqliteRunStore implements RunStore {
                           seq INTEGER NOT NULL,
                           payload BLOB NOT NULL,
                           PRIMARY KEY (pass_run_id, seq)
+                        )
+                        """);
+                statement.execute("""
+                        CREATE TABLE IF NOT EXISTS run_merged_scopes (
+                          run_id TEXT NOT NULL,
+                          scope BLOB NOT NULL,
+                          PRIMARY KEY (run_id, scope)
                         )
                         """);
             }
@@ -223,6 +234,37 @@ final class SqliteRunStore implements RunStore {
             statement.executeUpdate();
         } catch (SQLException e) {
             throw failed("keep a marker of a pass", e);
+        }
+    }
+
+    @Override
+    public synchronized void addMergedScopes(String runId, Collection<EntityRef> scopes) {
+        try (PreparedStatement statement = db.prepareStatement(
+                "INSERT OR IGNORE INTO run_merged_scopes (run_id, scope) VALUES (?, ?)")) {
+            for (EntityRef scope : scopes) {
+                statement.setString(1, runId);
+                statement.setBytes(2, scope.toByteArray());
+                statement.executeUpdate();
+            }
+        } catch (SQLException e) {
+            throw failed("keep the scopes a run merged", e);
+        }
+    }
+
+    @Override
+    public synchronized Set<EntityRef> mergedScopes(String runId) {
+        try (PreparedStatement statement = db.prepareStatement(
+                "SELECT scope FROM run_merged_scopes WHERE run_id = ?")) {
+            statement.setString(1, runId);
+            Set<EntityRef> scopes = new HashSet<>();
+            try (ResultSet kept = statement.executeQuery()) {
+                while (kept.next()) {
+                    scopes.add(EntityRef.parseFrom(kept.getBytes(1)));
+                }
+            }
+            return scopes;
+        } catch (SQLException | InvalidProtocolBufferException e) {
+            throw failed("read the scopes a run merged", e);
         }
     }
 

@@ -135,7 +135,7 @@ class ExtractRunTest {
         assertThat(done.getEntityCountsMap()).containsEntry("space", 1L).containsEntry("page", 2L);
         assertThat(done.getBeginPosition()).isPositive();
         assertThat(done.getLastSequence()).isEqualTo(7);
-        assertThat(done.getCursorsList()).extracting(ScopeCursor::getCursor).containsExactly("c1");
+        assertThat(done.getMergedEntries()).isEqualTo(1);
         assertThat(checkpoint()).extracting(ScopeCursor::getCursor).containsExactly("c1");
         assertThat(row("page", "P2").getRunId()).isEqualTo(started.getRunId());
         ExtractRequest sent = lastExtract();

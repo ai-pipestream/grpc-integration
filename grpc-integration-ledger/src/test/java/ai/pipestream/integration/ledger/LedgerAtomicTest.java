@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static ai.pipestream.integration.ledger.LedgerFixtures.asset;
 import static ai.pipestream.integration.ledger.LedgerFixtures.delete;
 import static ai.pipestream.integration.ledger.LedgerFixtures.ref;
+import static ai.pipestream.integration.ledger.LedgerFixtures.stored;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -84,7 +85,7 @@ class LedgerAtomicTest {
         assertThat(ledger.get(SPACE)).contains(space);
         assertThat(ledger.get(PAGE)).contains(page);
         assertThat(ledger.revisions(SPACE, 0, "").assets()).containsExactly(space);
-        assertThat(ledger.checkpoint("c1")).isEqualTo(checkpoint);
+        assertThat(stored(ledger)).isEqualTo(checkpoint);
         assertThat(due).containsExactly(space, page);
         assertThat(ledger.undelivered("c1", "b1", List.of(), 0, false, 0, "").assets()).isEqualTo(due);
         assertThat(told).hasValue(0);

@@ -228,11 +228,10 @@ final class WatchFeed {
         completed.getCursorsList().forEach(cursor -> stream.covered.add(key(cursor.getScope())));
         boolean whole = steps.complete(pass, completed);
         Timestamp now = now();
-        run.update(builder -> builder.setPasses(number).setLastPassAt(now).clearCursors()
-                .addAllCursors(pass.cursors()));
+        run.update(builder -> builder.setPasses(number).setLastPassAt(now));
         log.store().put(run.snapshot());
         log.append(run.runId(), WatchRunResponse.newBuilder().setPassRecorded(PassRecorded.newBuilder()
-                .setPass(number).setPassRunId(pass.passRunId()).addAllCursors(pass.cursors())
+                .setPass(number).setPassRunId(pass.passRunId()).setMergedEntries(pass.merged())
                 .putAllEntityCounts(pass.counts()).setErrors(pass.errors()).setReconciled(pass.reconciled())
                 .setBeginPosition(pass.begin()).setFull(completed.getFull())));
         return whole ? next : null;
@@ -241,8 +240,8 @@ final class WatchFeed {
     /** The entries a stream opens from: the stored checkpoint once a pass was recorded, else as the run started. */
     private List<ScopeCursor> since(Run run) {
         StartWatchRequest request = run.getWatchRequest();
-        return run.getPasses() > 0 ? steps.stored(run.getConnectionId())
-                : steps.since(run, request.getSinceList(), request.getResume());
+        return run.getPasses() > 0 ? steps.stored(run.getConnectionId(), request.getScopeList())
+                : steps.since(run, request.getScopeList(), request.getSinceList(), request.getResume());
     }
 
     /** Begins a pass of the run under its own id. */

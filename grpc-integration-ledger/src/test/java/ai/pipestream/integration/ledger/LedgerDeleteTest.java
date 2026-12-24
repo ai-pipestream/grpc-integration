@@ -24,6 +24,7 @@ import static ai.pipestream.integration.ledger.LedgerFixtures.delete;
 import static ai.pipestream.integration.ledger.LedgerFixtures.derived;
 import static ai.pipestream.integration.ledger.LedgerFixtures.reconcile;
 import static ai.pipestream.integration.ledger.LedgerFixtures.ref;
+import static ai.pipestream.integration.ledger.LedgerFixtures.stored;
 import static ai.pipestream.integration.ledger.LedgerFixtures.time;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
@@ -196,7 +197,7 @@ class LedgerDeleteTest {
 
         delete(ledger, SITE, "run-2", "", Optional.empty());
 
-        assertThat(ledger.checkpoint("c1").getCursorsList())
+        assertThat(stored(ledger).getCursorsList())
                 .containsExactly(cursor(null, "all"), cursor(OTHER_DRIVE, "d2"));
     }
 
@@ -359,7 +360,7 @@ class LedgerDeleteTest {
 
     @Test
     void aConnectionWithNoCheckpointReadsAsOneWithNoCursors() {
-        assertThat(ledger.checkpoint("c1"))
+        assertThat(stored(ledger))
                 .isEqualTo(Checkpoint.newBuilder().setConnectionId("c1").build());
     }
 
@@ -376,9 +377,9 @@ class LedgerDeleteTest {
         assertThat(merged.skippedScopes()).isEmpty();
         assertThat(merged.checkpoint().getRunId()).isEqualTo("run-2");
         assertThat(merged.checkpoint().hasUpdatedAt()).isTrue();
-        assertThat(merged.checkpoint().getCursorsList()).containsExactly(
-                cursor(null, "all-2"), cursor(DRIVE, "d-2"), cursor(OTHER_DRIVE, "d2-1"));
-        assertThat(ledger.checkpoint("c1")).isEqualTo(merged.checkpoint());
+        assertThat(merged.checkpoint().getCursorsList()).containsExactly(cursor(null, "all-2"), cursor(DRIVE, "d-2"));
+        assertThat(stored(ledger)).isEqualTo(merged.checkpoint().toBuilder().clearCursors().addAllCursors(List.of(
+                cursor(null, "all-2"), cursor(DRIVE, "d-2"), cursor(OTHER_DRIVE, "d2-1"))).build());
     }
 
     @Test
@@ -393,7 +394,7 @@ class LedgerDeleteTest {
 
         assertThat(merged.checkpoint().getCursorsList()).containsExactly(swept(cursor(null, "all-2"), 10),
                 swept(cursor(DRIVE, "d-2"), 20), cursor(OTHER_DRIVE, "d2-2"));
-        assertThat(ledger.checkpoint("c1")).isEqualTo(merged.checkpoint());
+        assertThat(stored(ledger)).isEqualTo(merged.checkpoint());
     }
 
     @Test
@@ -419,7 +420,7 @@ class LedgerDeleteTest {
         assertThat(merged.skippedScopes()).isEmpty();
         assertThat(merged.checkpoint().getCursorsList()).containsExactlyInAnyOrder(swept(cursor(null, "all-1"), 30),
                 swept(cursor(DRIVE, "d-1"), 30), swept(cursor(SITE, ""), 30));
-        assertThat(ledger.checkpoint("c1")).isEqualTo(merged.checkpoint());
+        assertThat(stored(ledger)).isEqualTo(merged.checkpoint());
 
         Ledger.Merged later = ledger.putCheckpoint(checkpoint("run-3", cursor(SITE, "s-1")), begin);
 
@@ -438,8 +439,9 @@ class LedgerDeleteTest {
 
         assertThat(merged.skippedScopes()).isEmpty();
         assertThat(merged.checkpoint().getRunId()).isEqualTo("run-2");
-        assertThat(merged.checkpoint().getCursorsList()).containsExactly(cursor(OTHER_DRIVE, "d2-1"));
-        assertThat(ledger.checkpoint("c1")).isEqualTo(merged.checkpoint());
+        assertThat(merged.checkpoint().getCursorsList()).isEmpty();
+        assertThat(stored(ledger)).isEqualTo(
+                merged.checkpoint().toBuilder().addCursors(cursor(OTHER_DRIVE, "d2-1")).build());
     }
 
     @Test

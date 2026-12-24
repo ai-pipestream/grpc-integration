@@ -5,6 +5,7 @@ import ai.pipestream.integration.v1.AssetStatus;
 import ai.pipestream.integration.v1.Checkpoint;
 import ai.pipestream.integration.v1.EntityRevision;
 import ai.pipestream.integration.v1.ListAssetsRequest;
+import ai.pipestream.integration.v1.ScopeCursor;
 import com.google.protobuf.InvalidProtocolBufferException;
 
 import java.sql.Connection;
@@ -121,7 +122,15 @@ final class SqliteLedgerStore implements LedgerStore {
             """
             CREATE TABLE IF NOT EXISTS ledger_checkpoints (
               connection_id TEXT PRIMARY KEY,
-              payload BLOB NOT NULL
+              header BLOB NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS ledger_checkpoint_entries (
+              connection_id TEXT NOT NULL,
+              scope_id TEXT NOT NULL,
+              payload BLOB NOT NULL,
+              PRIMARY KEY (connection_id, scope_id)
             )
             """);
 
@@ -299,7 +308,7 @@ final class SqliteLedgerStore implements LedgerStore {
     @Override
     public Checkpoint checkpoint(String connectionId) {
         try (PreparedStatement statement = prepare(
-                "SELECT payload FROM ledger_checkpoints WHERE connection_id = ?", List.of(connectionId));
+                "SELECT header FROM ledger_checkpoints WHERE connection_id = ?", List.of(connectionId));
                 ResultSet result = statement.executeQuery()) {
             return result.next() ? Checkpoint.parseFrom(result.getBytes(1)) : null;
         } catch (SQLException | InvalidProtocolBufferException e) {
@@ -310,9 +319,43 @@ final class SqliteLedgerStore implements LedgerStore {
     @Override
     public void putCheckpoint(Checkpoint checkpoint) {
         update("""
-                INSERT INTO ledger_checkpoints (connection_id, payload) VALUES (?, ?)
-                ON CONFLICT (connection_id) DO UPDATE SET payload = excluded.payload
+                INSERT INTO ledger_checkpoints (connection_id, header) VALUES (?, ?)
+                ON CONFLICT (connection_id) DO UPDATE SET header = excluded.header
                 """, List.of(checkpoint.getConnectionId(), checkpoint.toByteArray()));
+    }
+
+    @Override
+    public List<CheckpointEntry> checkpointEntries(String connectionId, String scopeId, int limit) {
+        List<Object> parameters = new ArrayList<>(List.of(connectionId));
+        if (scopeId != null) {
+            parameters.add(scopeId);
+        }
+        parameters.add(limit);
+        return read("SELECT scope_id, payload FROM ledger_checkpoint_entries WHERE connection_id = ?"
+                + (scopeId == null ? "" : " AND scope_id > ?") + " ORDER BY scope_id LIMIT ?", parameters,
+                result -> new CheckpointEntry(result.getString(1), ScopeCursor.parseFrom(result.getBytes(2))));
+    }
+
+    @Override
+    public ScopeCursor checkpointEntry(String connectionId, String scopeId) {
+        List<ScopeCursor> held = read(
+                "SELECT payload FROM ledger_checkpoint_entries WHERE connection_id = ? AND scope_id = ?",
+                List.of(connectionId, scopeId), result -> ScopeCursor.parseFrom(result.getBytes(1)));
+        return held.isEmpty() ? null : held.getFirst();
+    }
+
+    @Override
+    public void putCheckpointEntry(String connectionId, CheckpointEntry entry) {
+        update("""
+                INSERT INTO ledger_checkpoint_entries (connection_id, scope_id, payload) VALUES (?, ?, ?)
+                ON CONFLICT (connection_id, scope_id) DO UPDATE SET payload = excluded.payload
+                """, List.of(connectionId, entry.scopeId(), entry.cursor().toByteArray()));
+    }
+
+    @Override
+    public boolean removeCheckpointEntry(String connectionId, String scopeId) {
+        return update("DELETE FROM ledger_checkpoint_entries WHERE connection_id = ? AND scope_id = ?",
+                List.of(connectionId, scopeId)) > 0;
     }
 
     @Override
@@ -455,7 +498,8 @@ final class SqliteLedgerStore implements LedgerStore {
         parameters.add(rowVersion);
         parameters.add(limit);
         return read("SELECT row_version, " + payload + " FROM ledger_rows WHERE "
-                + (connectionId.isEmpty() ? "" : "connection_id = ? AND ") + "row_version > ? ORDER BY row_version LIMIT ?", parameters,
+                + (connectionId.isEmpty() ? "" : "connection_id = ? AND ")
+                + "row_version > ? ORDER BY row_version LIMIT ?", parameters,
                 result -> new Versioned(result.getLong(1), asset(result.getBytes(2))));
     }
 
@@ -523,9 +567,9 @@ final class SqliteLedgerStore implements LedgerStore {
         }
     }
 
-    private void update(String sql, List<?> parameters) {
+    private int update(String sql, List<?> parameters) {
         try (PreparedStatement statement = prepare(sql, parameters)) {
-            statement.executeUpdate();
+            return statement.executeUpdate();
         } catch (SQLException e) {
             throw failed("write", e);
         }

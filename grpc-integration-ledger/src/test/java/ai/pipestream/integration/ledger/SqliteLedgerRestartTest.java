@@ -24,6 +24,7 @@ import static ai.pipestream.integration.ledger.LedgerFixtures.delete;
 import static ai.pipestream.integration.ledger.LedgerFixtures.derived;
 import static ai.pipestream.integration.ledger.LedgerFixtures.reconcile;
 import static ai.pipestream.integration.ledger.LedgerFixtures.ref;
+import static ai.pipestream.integration.ledger.LedgerFixtures.stored;
 import static ai.pipestream.integration.ledger.LedgerFixtures.time;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -107,7 +108,7 @@ class SqliteLedgerRestartTest {
         assertThat(row(PAGE).getHookRunsList()).extracting(HookRun::getHookId)
                 .containsExactly("parse");
         assertThat(row(OTHER).getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_DELETED);
-        assertThat(ledger.checkpoint("c1")).isEqualTo(checkpoint);
+        assertThat(stored(ledger)).isEqualTo(checkpoint);
         assertThat(due("b1", false)).isEqualTo(due).contains(PAGE).doesNotContain(OTHER);
         assertThat(ledger.takePosition()).isEqualTo(last + 1);
     }

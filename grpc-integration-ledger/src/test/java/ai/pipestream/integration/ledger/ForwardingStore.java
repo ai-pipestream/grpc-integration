@@ -3,6 +3,7 @@ package ai.pipestream.integration.ledger;
 import ai.pipestream.integration.v1.Asset;
 import ai.pipestream.integration.v1.Checkpoint;
 import ai.pipestream.integration.v1.ListAssetsRequest;
+import ai.pipestream.integration.v1.ScopeCursor;
 
 import java.util.List;
 import java.util.Set;
@@ -66,6 +67,26 @@ class ForwardingStore implements LedgerStore {
     @Override
     public void putCheckpoint(Checkpoint checkpoint) {
         store.putCheckpoint(checkpoint);
+    }
+
+    @Override
+    public List<CheckpointEntry> checkpointEntries(String connectionId, String scopeId, int limit) {
+        return store.checkpointEntries(connectionId, scopeId, limit);
+    }
+
+    @Override
+    public ScopeCursor checkpointEntry(String connectionId, String scopeId) {
+        return store.checkpointEntry(connectionId, scopeId);
+    }
+
+    @Override
+    public void putCheckpointEntry(String connectionId, CheckpointEntry entry) {
+        store.putCheckpointEntry(connectionId, entry);
+    }
+
+    @Override
+    public boolean removeCheckpointEntry(String connectionId, String scopeId) {
+        return store.removeCheckpointEntry(connectionId, scopeId);
     }
 
     @Override

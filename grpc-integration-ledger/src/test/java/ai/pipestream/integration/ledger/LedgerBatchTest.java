@@ -31,6 +31,7 @@ import static ai.pipestream.integration.ledger.LedgerFixtures.delete;
 import static ai.pipestream.integration.ledger.LedgerFixtures.derived;
 import static ai.pipestream.integration.ledger.LedgerFixtures.reconcile;
 import static ai.pipestream.integration.ledger.LedgerFixtures.ref;
+import static ai.pipestream.integration.ledger.LedgerFixtures.stored;
 import static ai.pipestream.integration.ledger.LedgerFixtures.time;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -387,7 +388,7 @@ class LedgerBatchTest {
                 .addCursors(ScopeCursor.newBuilder().setCursor("keep")).build(), begin).skippedScopes()));
 
         assertThat(skipped).containsExactly(page(7));
-        assertThat(ledger.checkpoint("c1").getCursorsList()).extracting(ScopeCursor::getCursor)
+        assertThat(stored(ledger).getCursorsList()).extracting(ScopeCursor::getCursor)
                 .containsExactly("keep");
     }
 

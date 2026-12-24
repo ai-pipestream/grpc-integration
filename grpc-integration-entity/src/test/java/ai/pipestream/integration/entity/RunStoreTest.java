@@ -2,6 +2,7 @@ package ai.pipestream.integration.entity;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.ExtractCompleted;
 import ai.pipestream.integration.v1.Run;
 import ai.pipestream.integration.v1.RunState;
@@ -15,9 +16,12 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Both run stores keep runs newest first, number each log from 1 and keep the
- * markers of a pass since it last began; SQLite keeps them across a reopen.
+ * markers of a pass since it last began and the scopes a run merged; SQLite keeps them across a reopen.
  */
 class RunStoreTest {
+
+    private static final EntityRef SPACE = EntityRef.newBuilder().setConnectorId("confluence")
+            .setConnectionId("conn-1").setKind("space").setNativeId("S1").build();
 
     @TempDir
     Path dir;
@@ -43,6 +47,8 @@ class RunStoreTest {
         store.addMarker("run-a", marker("first"));
         store.addMarker("run-a", marker("second"));
         store.beginPass("run-b-pass-1", "conn-2", 9);
+        store.addMergedScopes("run-a", List.of(EntityRef.getDefaultInstance(), SPACE));
+        store.addMergedScopes("run-a", List.of(SPACE));
     }
 
     private static ScopeCompleted marker(String snapshotId) {
@@ -64,6 +70,8 @@ class RunStoreTest {
                 List.of(marker("first"), marker("second"))));
         assertThat(store.pass("run-b-pass-1")).contains(new RunStore.Pass("run-b-pass-1", "conn-2", 9, List.of()));
         assertThat(store.pass("run-b")).isEmpty();
+        assertThat(store.mergedScopes("run-a")).containsExactlyInAnyOrder(EntityRef.getDefaultInstance(), SPACE);
+        assertThat(store.mergedScopes("run-b")).isEmpty();
     }
 
     /** Prunes a log, which keeps its newest frame and its numbering. */

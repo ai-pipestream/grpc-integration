@@ -229,16 +229,12 @@ message Run {
   map<string, int64> entity_counts = 7;
   // Entity errors so far.
   int32 errors = 8;
-  // The checkpoint entries the run merged, the last one per scope, as
-  // stored: a scope's at its marker, the others at the end of the pass. Of
-  // a watch run, those of its last recorded pass and of the pass in
-  // progress. An entry with an empty cursor and a full_sweep_at dates a
-  // scope that has no cursor; one with neither is a scope the connector
-  // started over. A cursor the merge left out
-  // (PutCheckpointResponse.skipped_scopes) is not listed.
-  repeated ScopeCursor cursors = 9;
+  // Checkpoint entries the run merged so far, counted once per merge: a
+  // scope's at its marker, the others at the end of the pass. The entries
+  // themselves are read with LedgerService.GetCheckpoint.
+  int64 merged_entries = 9;
   // EXTRACT runs only: true once the pass ended and its last cursors were
-  // merged. False on a run that ended before, whatever `cursors` holds.
+  // merged. False on a run that ended before, whatever it merged.
   bool checkpoint_stored = 10;
   // Rows Reconcile deleted so far, when the run reconciles.
   int32 reconciled = 11;
@@ -273,9 +269,9 @@ message PassRecorded {
   // begin_position, and is recorded on the rows the pass's reconcile
   // deletes.
   string pass_run_id = 2;
-  // The checkpoint entries the pass merged, the last one per scope, as
-  // Run.cursors: those of its markers and of its pass_completed.
-  repeated ScopeCursor cursors = 3;
+  // Checkpoint entries the pass merged, counted as Run.merged_entries:
+  // those of its markers and of its pass_completed.
+  int64 merged_entries = 3;
   // Changes recorded per kind in this pass.
   map<string, int64> entity_counts = 4;
   // Entity errors in this pass.
@@ -292,8 +288,8 @@ message PassRecorded {
 message ExtractCompleted {
   // The run.
   string run_id = 1;
-  // Cursors the run merged into the checkpoint (Run.cursors).
-  repeated ScopeCursor cursors = 2;
+  // Run.merged_entries.
+  int64 merged_entries = 2;
   // EXTRACT: Run.checkpoint_stored. WATCH: true when a pass was recorded.
   bool checkpoint_stored = 3;
   // Changes recorded per kind.
@@ -518,8 +514,8 @@ message StartExtractRequest {
   // Kinds to emit; empty = every kind.
   repeated string kinds = 3;
   // When true, start from the stored checkpoint; when false, a full pass.
-  // The connector is sent every stored cursor of the connection
-  // (ExtractRequest.since) and uses those of what `scope` has it read.
+  // The connector is sent the stored entries of what `scope` names
+  // (ExtractRequest.since).
   bool resume = 4;
   // When true, large bodies may be left out of payloads.
   bool metadata_only = 5;

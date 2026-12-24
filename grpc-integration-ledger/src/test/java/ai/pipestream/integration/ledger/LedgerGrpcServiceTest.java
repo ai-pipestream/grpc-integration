@@ -10,6 +10,7 @@ import ai.pipestream.integration.v1.DeliveryAck;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.GetAssetRequest;
 import ai.pipestream.integration.v1.GetCheckpointRequest;
+import ai.pipestream.integration.v1.GetCheckpointResponse;
 import ai.pipestream.integration.v1.HookRun;
 import ai.pipestream.integration.v1.LedgerServiceGrpc;
 import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
@@ -515,6 +516,58 @@ class LedgerGrpcServiceTest {
                 .isEqualTo(Status.Code.INVALID_ARGUMENT);
         assertThat(code(() -> writes.putCheckpoint(PutCheckpointRequest.getDefaultInstance())))
                 .isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+
+    private static ScopeCursor entry(EntityRef scope) {
+        return ScopeCursor.newBuilder().setScope(scope).setCursor("at-" + scope.getNativeId()).build();
+    }
+
+    /** Reads the entries of scopes page by page, and checks the size of every page but the last. */
+    private List<ScopeCursor> entries(int pageSize, EntityRef... scopes) {
+        List<ScopeCursor> entries = new ArrayList<>();
+        GetCheckpointRequest.Builder request = GetCheckpointRequest.newBuilder().setConnectionId("c1")
+                .addAllScopes(List.of(scopes)).setPageSize(pageSize);
+        do {
+            GetCheckpointResponse page = reads.getCheckpoint(request.build());
+            assertThat(page.getCheckpoint().getRunId()).isEqualTo("run-1");
+            if (!page.getNextPageToken().isEmpty()) {
+                assertThat(page.getCheckpoint().getCursorsCount()).isEqualTo(pageSize);
+            }
+            entries.addAll(page.getCheckpoint().getCursorsList());
+            request.setPageToken(page.getNextPageToken());
+        } while (!request.getPageToken().isEmpty());
+        return entries;
+    }
+
+    @Test
+    void aCheckpointIsReadInPagesAndForTheScopesNamedWithWhatIsRecordedUnderThem() {
+        EntityRef other = ref("space", "S2");
+        EntityRef child = ref("page", "P2");
+        EntityRef elsewhere = ref("page", "P3");
+        EntityRef unknown = ref("page", "P4");
+        record(asset(SPACE, "1"));
+        record(asset(other, "1"));
+        record(asset(PAGE, "1").setScope(SPACE));
+        record(asset(child, "1").setScope(PAGE));
+        record(asset(elsewhere, "1").setScope(other));
+        ScopeCursor all = ScopeCursor.newBuilder().setCursor("all").build();
+        writes.putCheckpoint(PutCheckpointRequest.newBuilder().setBeginPosition(1)
+                .setCheckpoint(Checkpoint.newBuilder().setConnectionId("c1").setRunId("run-1")
+                        .addCursors(entry(other)).addCursors(entry(elsewhere)).addCursors(entry(SPACE))
+                        .addCursors(entry(unknown)).addCursors(all).addCursors(entry(child))).build());
+
+        for (int pageSize : List.of(1, 2, 5, 6, 100)) {
+            assertThat(entries(pageSize)).as("pages of %d", pageSize).containsExactly(all, entry(child),
+                    entry(elsewhere), entry(unknown), entry(SPACE), entry(other));
+            assertThat(entries(pageSize, SPACE)).as("pages of %d", pageSize).containsExactly(all, entry(child),
+                    entry(unknown), entry(SPACE));
+            assertThat(entries(pageSize, elsewhere, ref("space", "S9"))).as("pages of %d", pageSize)
+                    .containsExactly(all, entry(elsewhere), entry(unknown));
+        }
+        assertThat(code(() -> reads.getCheckpoint(GetCheckpointRequest.newBuilder().setConnectionId("c1")
+                .setPageToken("nonsense").build()))).isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(code(() -> reads.getCheckpoint(GetCheckpointRequest.newBuilder().setConnectionId("c1")
+                .addScopes(EntityRef.getDefaultInstance()).build()))).isEqualTo(Status.Code.INVALID_ARGUMENT);
     }
 
     // ---- RecordDelivery, RecordHookRun, lists ----------------------------------

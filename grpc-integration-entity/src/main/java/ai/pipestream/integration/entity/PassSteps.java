@@ -8,6 +8,7 @@ import ai.pipestream.integration.v1.EntityError;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.ExtractEvent;
 import ai.pipestream.integration.v1.GetCheckpointRequest;
+import ai.pipestream.integration.v1.GetCheckpointResponse;
 import ai.pipestream.integration.v1.LedgerServiceGrpc;
 import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
 import ai.pipestream.integration.v1.MarkAssetSeenRequest;
@@ -20,10 +21,12 @@ import ai.pipestream.integration.v1.ScopeCursor;
 import ai.pipestream.integration.v1.WatchRunResponse;
 import com.google.protobuf.Timestamp;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * The ledger steps of a pass, shared by Extract and watch runs: BeginPass,
@@ -61,8 +64,7 @@ final class PassSteps {
         private final Reconciling reconciling;
         private final long begin;
         private final Map<String, Long> counts = new LinkedHashMap<>();
-        /** The entries merged so far, by scope. */
-        private final Map<EntityRef, ScopeCursor> cursors = new LinkedHashMap<>();
+        private long merged;
         private int errors;
         private int reconciled;
 
@@ -121,12 +123,12 @@ final class PassSteps {
         }
 
         /**
-         * The entries of the pass merged into the checkpoint so far, the last one of each scope.
+         * Checkpoint entries the pass merged so far, counted once per merge.
          *
-         * @return the entries
+         * @return the count
          */
-        Collection<ScopeCursor> cursors() {
-            return cursors.values();
+        long merged() {
+            return merged;
         }
     }
 
@@ -177,30 +179,33 @@ final class PassSteps {
     /**
      * The checkpoint entries a run that has recorded no whole pass opens its
      * connector stream from: those its start asked for, or with
-     * {@code resume} every stored entry of the connection, and, for each
-     * scope the run has merged an entry of, what the checkpoint holds now,
-     * which is nothing once the scope's row was deleted or the connector
-     * started the scope over.
+     * {@code resume} the stored entries of the scopes it names, and, for
+     * each scope the run has merged an entry of, what the checkpoint holds
+     * now, which is nothing once the scope's row was deleted or the
+     * connector started the scope over.
      *
      * @param run the run
+     * @param scopes the scopes of its request; empty for the whole connection
      * @param asked the cursors of its request, which override {@code resume}
      * @param resume whether the request starts from the stored checkpoint
      * @return the entries; empty = in full
      */
-    List<ScopeCursor> since(Run run, List<ScopeCursor> asked, boolean resume) {
-        List<ScopeCursor> stored = stored(run.getConnectionId());
-        List<ScopeCursor> start = asked.isEmpty() && resume ? stored : asked;
-        if (run.getCursorsCount() == 0) {
-            return start;
+    List<ScopeCursor> since(Run run, List<EntityRef> scopes, List<ScopeCursor> asked, boolean resume) {
+        if (asked.isEmpty() && resume) {
+            return stored(run.getConnectionId(), scopes);
         }
-        Map<EntityRef, ScopeCursor> since = byScope(start);
-        Map<EntityRef, ScopeCursor> now = byScope(stored);
-        for (ScopeCursor merged : run.getCursorsList()) {
-            ScopeCursor held = now.get(merged.getScope());
+        Set<EntityRef> merged = log.store().mergedScopes(run.getRunId());
+        if (merged.isEmpty()) {
+            return asked;
+        }
+        Map<EntityRef, ScopeCursor> since = byScope(asked);
+        Map<EntityRef, ScopeCursor> now = byScope(stored(run.getConnectionId(), scopes));
+        for (EntityRef scope : merged) {
+            ScopeCursor held = now.get(scope);
             if (held == null) {
-                since.remove(merged.getScope());
+                since.remove(scope);
             } else {
-                since.put(merged.getScope(), held);
+                since.put(scope, held);
             }
         }
         return List.copyOf(since.values());
@@ -219,16 +224,24 @@ final class PassSteps {
     }
 
     /**
-     * The stored checkpoint entries of a connection, whatever scopes a run
-     * names: the connector uses those of what it reads. An entry with an
-     * empty cursor only dates the full sweep of its scope.
+     * The stored checkpoint entries of a connection for the scopes a run
+     * names, as {@code GetCheckpointRequest.scopes} selects them. An entry
+     * with an empty cursor only dates the full sweep of its scope.
      *
      * @param connectionId the connection
+     * @param scopes the scopes; empty for every entry
      * @return the entries
      */
-    List<ScopeCursor> stored(String connectionId) {
-        return ledger.getCheckpoint(GetCheckpointRequest.newBuilder()
-                .setConnectionId(connectionId).build()).getCheckpoint().getCursorsList();
+    List<ScopeCursor> stored(String connectionId, List<EntityRef> scopes) {
+        List<ScopeCursor> stored = new ArrayList<>();
+        GetCheckpointRequest.Builder request = GetCheckpointRequest.newBuilder().setConnectionId(connectionId)
+                .addAllScopes(scopes);
+        do {
+            GetCheckpointResponse page = ledger.getCheckpoint(request.build());
+            stored.addAll(page.getCheckpoint().getCursorsList());
+            request.setPageToken(page.getNextPageToken());
+        } while (!request.getPageToken().isEmpty());
+        return stored;
     }
 
     /**
@@ -362,36 +375,23 @@ final class PassSteps {
     }
 
     /**
-     * Merges entries of a pass into the stored checkpoint and keeps them as
-     * stored with the pass and the run; one the merge removed, as sent.
+     * Merges entries of a pass into the stored checkpoint and counts them.
+     * Until the run has recorded a whole pass their scopes are kept with it.
      *
      * @return false when a scope was left out
      */
     private boolean merge(Pass pass, Collection<ScopeCursor> cursors) {
-        Map<EntityRef, ScopeCursor> merging = new LinkedHashMap<>();
-        cursors.forEach(cursor -> merging.put(cursor.getScope(), cursor));
         PutCheckpointResponse put = ledgerWrite.putCheckpoint(PutCheckpointRequest.newBuilder()
                 .setBeginPosition(pass.begin).setCheckpoint(Checkpoint.newBuilder()
                         .setConnectionId(pass.source.connectionId()).setRunId(pass.passRunId())
-                        .addAllCursors(merging.values())).build());
-        List<EntityRef> skipped = put.getSkippedScopesList();
-        for (ScopeCursor stored : put.getCheckpoint().getCursorsList()) {
-            merging.computeIfPresent(stored.getScope(), (scope, sent) -> stored);
+                        .addAllCursors(cursors)).build());
+        if (pass.run.snapshot().getPasses() == 0) {
+            log.store().addMergedScopes(pass.run.runId(), cursors.stream().map(ScopeCursor::getScope).toList());
         }
-        apply(pass.cursors, merging.values(), skipped);
-        pass.run.update(builder -> {
-            Map<EntityRef, ScopeCursor> merged = byScope(builder.getCursorsList());
-            apply(merged, merging.values(), skipped);
-            builder.clearCursors().addAllCursors(merged.values());
-        });
-        return skipped.isEmpty();
-    }
-
-    /** Replaces the cursors of the merged scopes and drops those of the scopes left out. */
-    private static void apply(Map<EntityRef, ScopeCursor> held, Collection<ScopeCursor> merged,
-            List<EntityRef> skipped) {
-        merged.forEach(cursor -> held.put(cursor.getScope(), cursor));
-        skipped.forEach(held::remove);
+        int merged = cursors.size() - put.getSkippedScopesCount();
+        pass.merged += merged;
+        pass.run.update(builder -> builder.setMergedEntries(builder.getMergedEntries() + merged));
+        return put.getSkippedScopesCount() == 0;
     }
 
     /** Cursors by scope, in order; the last one of a scope counts. */

@@ -334,7 +334,8 @@ final class Runs implements AutoCloseable {
         ExtractRequest.Builder extract = ExtractRequest.newBuilder().setConnection(connection.context())
                 .addAllScope(request.getScopeList()).addAllKinds(request.getKindsList())
                 .addAllSince(PassSteps.withoutTimesAlone(
-                        steps.since(started, request.getSinceList(), request.getResume())))
+                        steps.since(started, request.getScopeList(), request.getSinceList(),
+                                request.getResume())))
                 .setMetadataOnly(request.getMetadataOnly())
                 .setRunId(started.getRunId()).setIncludeSecurity(request.getIncludeSecurity())
                 .setOnExpiredCursor(request.getOnExpiredCursor());
@@ -381,7 +382,7 @@ final class Runs implements AutoCloseable {
         boolean watch = done.getKind() == RunKind.RUN_KIND_WATCH;
         synchronized (run) {
             log.append(done.getRunId(), WatchRunResponse.newBuilder().setCompleted(ExtractCompleted.newBuilder()
-                    .setRunId(done.getRunId()).addAllCursors(done.getCursorsList())
+                    .setRunId(done.getRunId()).setMergedEntries(done.getMergedEntries())
                     .setCheckpointStored(watch ? done.getPasses() > 0 : done.getCheckpointStored())
                     .putAllEntityCounts(done.getEntityCountsMap()).setErrors(done.getErrors())
                     .setReconciled(done.getReconciled()).setState(state)

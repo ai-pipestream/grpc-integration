@@ -1,14 +1,18 @@
 package ai.pipestream.integration.entity;
 
+import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.Run;
 import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.WatchRunResponse;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 
 /** A {@link RunStore} in memory; nothing outlives the process. */
@@ -23,6 +27,7 @@ final class MemoryRunStore implements RunStore {
     private final Map<String, Run> runs = new HashMap<>();
     private final Map<String, TreeMap<Long, WatchRunResponse>> logs = new HashMap<>();
     private final Map<String, Pass> passes = new HashMap<>();
+    private final Map<String, Set<EntityRef>> merged = new HashMap<>();
 
     @Override
     public synchronized void put(Run run) {
@@ -86,6 +91,16 @@ final class MemoryRunStore implements RunStore {
     public synchronized Optional<Pass> pass(String passRunId) {
         return Optional.ofNullable(passes.get(passRunId)).map(kept -> new Pass(kept.passRunId(),
                 kept.connectionId(), kept.beginPosition(), List.copyOf(kept.markers())));
+    }
+
+    @Override
+    public synchronized void addMergedScopes(String runId, Collection<EntityRef> scopes) {
+        merged.computeIfAbsent(runId, id -> new HashSet<>()).addAll(scopes);
+    }
+
+    @Override
+    public synchronized Set<EntityRef> mergedScopes(String runId) {
+        return Set.copyOf(merged.getOrDefault(runId, Set.of()));
     }
 
     @Override
