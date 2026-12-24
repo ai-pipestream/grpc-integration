@@ -33,11 +33,15 @@ public interface WatchSource {
      * {@code pass_completed} starts its scope over: the next pass is given
      * nothing for it and its marker is dated again.
      *
-     * @param since the cursors to start from, none of them empty; a scope with none is swept in full
+     * @param since the entries to start from, each with a cursor, a sweep_cursor or both. A scope with a
+     *     sweep_cursor, which only the first pass of a stream is given, goes on with the sweep the
+     *     cursor was sent in, or starts it over: from the entry's cursor, or in full when it holds
+     *     none. A scope with no entry is swept in full
      * @param trigger why the pass runs
      * @param send takes every event of the pass but its {@code pass_completed}; the stream sets
      *     {@code full_sweep_at} on the marker of a scope whose full sweep was due and on one with
-     *     {@code reswept}, and clears it on any other, which may be one of a scope that has no cursor
+     *     {@code reswept}, and clears it on any other, which may be one of a scope that has no cursor.
+     *     A {@code scope_progress} covers the events before it
      * @param ended true once the stream has ended and the pass should stop
      * @return the pass's {@code pass_completed}; the stream numbers and sends it
      * @throws Exception when the pass fails, which ends the stream

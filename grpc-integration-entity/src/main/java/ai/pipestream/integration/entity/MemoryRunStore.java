@@ -2,7 +2,6 @@ package ai.pipestream.integration.entity;
 
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.Run;
-import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.WatchRunResponse;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -28,6 +27,7 @@ final class MemoryRunStore implements RunStore {
     private final Map<String, TreeMap<Long, WatchRunResponse>> logs = new HashMap<>();
     private final Map<String, Pass> passes = new HashMap<>();
     private final Map<String, Set<EntityRef>> merged = new HashMap<>();
+    private final Map<String, Set<EntityRef>> sweeping = new HashMap<>();
 
     @Override
     public synchronized void put(Run run) {
@@ -83,7 +83,7 @@ final class MemoryRunStore implements RunStore {
     }
 
     @Override
-    public synchronized void addMarker(String passRunId, ScopeCompleted marker) {
+    public synchronized void addMarker(String passRunId, Marker marker) {
         passes.get(passRunId).markers().add(marker);
     }
 
@@ -101,6 +101,16 @@ final class MemoryRunStore implements RunStore {
     @Override
     public synchronized Set<EntityRef> mergedScopes(String runId) {
         return Set.copyOf(merged.getOrDefault(runId, Set.of()));
+    }
+
+    @Override
+    public synchronized void addSweepingScope(String runId, EntityRef scope) {
+        sweeping.computeIfAbsent(runId, id -> new HashSet<>()).add(scope);
+    }
+
+    @Override
+    public synchronized Set<EntityRef> sweepingScopes(String runId) {
+        return Set.copyOf(sweeping.getOrDefault(runId, Set.of()));
     }
 
     @Override

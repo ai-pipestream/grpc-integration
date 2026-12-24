@@ -252,13 +252,13 @@ message Checkpoint {
   string connection_id = 1;
   // Entries per scope, in order of the scope's asset_id, the
   // connection-wide entry first: a scope's cursor, from the last sweep of
-  // it that was recorded to its end, and the time its last full sweep
-  // counts from. A stored entry
-  // holds a cursor, a time or both; a scope that has no cursor holds an
-  // empty one beside its time. On a read these are the entries of one page;
-  // on a merge, the entries to merge and then those as stored.
+  // it that was recorded to its end, the time its last full sweep counts
+  // from, and where a sweep of it that has sent no marker goes on. A
+  // stored entry holds at least one of the three; a scope that has no
+  // cursor holds an empty one. On a read these are the entries of one
+  // page; on a merge, the entries to merge and then those as stored.
   repeated ScopeCursor cursors = 2;
-  // Run that last merged into it.
+  // Run that last merged into it, or stored the progress of a sweep in it.
   string run_id = 3;
   // When last written.
   google.protobuf.Timestamp updated_at = 4;
@@ -313,7 +313,9 @@ service LedgerWriteService {
   // and before it records the pass's first frame, and hands the position
   // back when it reconciles what the pass listed and when it merges the
   // pass's cursors. Every row the pass or any other run sees afterwards
-  // has a larger seen_position and is left alone.
+  // has a larger seen_position and is left alone. For a sweep that goes on
+  // from stored progress the core hands back the position stored with it
+  // (ScopeCursor.sweep_begin_position) instead.
   rpc BeginPass(BeginPassRequest) returns (BeginPassResponse);
 
   // Take a new position and return it. The catalog uses it as
@@ -385,9 +387,10 @@ service LedgerWriteService {
   // and its hook_runs are emptied. The observed_at of every row marked,
   // cascaded ones included, moves forward to the request's, so an older
   // frame of a child does not bring it back. A cascade from a scope also
-  // removes that scope's cursor from the checkpoint, so a container that
-  // comes back is swept in full. A delete whose observed_at is earlier
-  // than the row's is late: nothing is marked. A delete with an
+  // removes that scope's entry from the checkpoint, sweep progress
+  // included, so a container that comes back is swept in full. A delete
+  // whose observed_at is earlier than the row's is late: nothing is
+  // marked. A delete with an
   // observed_at of an entity the ledger has no row for writes a DELETED
   // row with no revision that holds only that time, so an older
   // observation that arrives afterwards is late; that row is not streamed
@@ -436,11 +439,23 @@ service LedgerWriteService {
   //                             kept; an empty cursor when none is stored;
   //   neither                   the scope's stored entry is removed, so
   //                             the scope starts over.
+  // Every merge removes the sweep progress stored for its scope; the
+  // sweep fields of a listed entry are ignored.
   // The entry of a scope whose row was deleted after the pass began
   // (deleted_position greater than begin_position) is left out, whether or
   // not the row lives again: the pass read that container from a cursor
   // that no longer covers it, so the next pass sweeps it in full.
   rpc PutCheckpoint(PutCheckpointRequest) returns (PutCheckpointResponse);
+
+  // Store where a sweep that has sent no marker goes on, in the checkpoint
+  // entry of its scope (ScopeCursor.sweep_cursor and sweep_begin_position),
+  // in place of the progress stored before. The entry's cursor and
+  // full_sweep_at stay as they are; a scope without an entry gets one that
+  // holds the progress alone. An empty cursor removes the stored progress
+  // and nothing else: the core sends it at a marker that carries nothing
+  // to merge. Left out, as in PutCheckpoint, when the scope's row was
+  // deleted after begin_position.
+  rpc PutSweepProgress(PutSweepProgressRequest) returns (PutSweepProgressResponse);
 
   // Record the outcome of one sink delivery in the row's entry for the
   // binding (Asset.deliveries). An ack sets delivered_row_version and
@@ -721,8 +736,8 @@ message BeginPassRequest {
 
 // The position the pass begins at.
 message BeginPassResponse {
-  // Hand back as begin_position of ReconcileRequest, ReconcileScopeRequest
-  // and PutCheckpointRequest.
+  // Hand back as begin_position of ReconcileRequest, ReconcileScopeRequest,
+  // PutCheckpointRequest and PutSweepProgressRequest.
   int64 position = 1;
 }
 
@@ -800,9 +815,9 @@ message ReconcileRequest {
   // a run that listed no users or no security never deletes what an
   // earlier run recorded for them. Derived kinds are not accepted.
   repeated string kinds = 3;
-  // BeginPassResponse.position of the pass. Required. A row is marked
-  // deleted when its seen_position is less than it: no run has seen it
-  // since the pass began.
+  // BeginPassResponse.position of the pass the sweep began in. Required. A
+  // row is marked deleted when its seen_position is less than it: no run
+  // has seen it since that pass began.
   int64 begin_position = 4;
   // When the sweep started (ScopeCompleted.started_at). The observed_at of
   // every row marked moves forward to it, so a frame read before the
@@ -852,7 +867,8 @@ message PutCheckpointRequest {
   // the stored entries, as PutCheckpoint says (listed scopes merged, others
   // kept).
   Checkpoint checkpoint = 1;
-  // BeginPassResponse.position of the pass the cursors come from. Required.
+  // BeginPassResponse.position of the pass the sweeps behind the cursors
+  // began in. Required.
   int64 begin_position = 2;
 }
 
@@ -865,6 +881,29 @@ message PutCheckpointResponse {
   // Scopes whose entry was left out because the scope's row was deleted
   // after the pass began.
   repeated EntityRef skipped_scopes = 2;
+}
+
+// Request to store the progress of one sweep.
+message PutSweepProgressRequest {
+  // Connection the scope belongs to. Required.
+  string connection_id = 1;
+  // The run, or pass, the frame came on. Required.
+  string run_id = 2;
+  // ScopeProgress.scope; unset = the connection-level sweep.
+  EntityRef scope = 3;
+  // ScopeProgress.cursor; empty = remove the stored progress.
+  string cursor = 4;
+  // BeginPassResponse.position of the pass the sweep began in. Required.
+  int64 begin_position = 5;
+}
+
+// The entry after the progress was stored.
+message PutSweepProgressResponse {
+  // The scope's entry as stored; unset when it was left out.
+  ScopeCursor entry = 1;
+  // True when the progress was left out because the scope's row was
+  // deleted after begin_position.
+  bool skipped = 2;
 }
 
 // Request to record the outcome of one sink delivery.

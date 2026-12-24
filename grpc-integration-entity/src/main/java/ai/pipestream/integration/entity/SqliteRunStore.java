@@ -68,12 +68,20 @@ final class SqliteRunStore implements RunStore {
                         CREATE TABLE IF NOT EXISTS run_pass_markers (
                           pass_run_id TEXT NOT NULL,
                           seq INTEGER NOT NULL,
+                          begin_position INTEGER NOT NULL,
                           payload BLOB NOT NULL,
                           PRIMARY KEY (pass_run_id, seq)
                         )
                         """);
                 statement.execute("""
                         CREATE TABLE IF NOT EXISTS run_merged_scopes (
+                          run_id TEXT NOT NULL,
+                          scope BLOB NOT NULL,
+                          PRIMARY KEY (run_id, scope)
+                        )
+                        """);
+                statement.execute("""
+                        CREATE TABLE IF NOT EXISTS run_sweeping_scopes (
                           run_id TEXT NOT NULL,
                           scope BLOB NOT NULL,
                           PRIMARY KEY (run_id, scope)
@@ -223,14 +231,15 @@ final class SqliteRunStore implements RunStore {
     }
 
     @Override
-    public synchronized void addMarker(String passRunId, ScopeCompleted marker) {
+    public synchronized void addMarker(String passRunId, Marker marker) {
         try (PreparedStatement statement = db.prepareStatement("""
-                INSERT INTO run_pass_markers (pass_run_id, seq, payload)
-                SELECT ?, COALESCE(MAX(seq), 0) + 1, ? FROM run_pass_markers WHERE pass_run_id = ?
+                INSERT INTO run_pass_markers (pass_run_id, seq, begin_position, payload)
+                SELECT ?, COALESCE(MAX(seq), 0) + 1, ?, ? FROM run_pass_markers WHERE pass_run_id = ?
                 """)) {
             statement.setString(1, passRunId);
-            statement.setBytes(2, marker.toByteArray());
-            statement.setString(3, passRunId);
+            statement.setLong(2, marker.beginPosition());
+            statement.setBytes(3, marker.completed().toByteArray());
+            statement.setString(4, passRunId);
             statement.executeUpdate();
         } catch (SQLException e) {
             throw failed("keep a marker of a pass", e);
@@ -239,22 +248,40 @@ final class SqliteRunStore implements RunStore {
 
     @Override
     public synchronized void addMergedScopes(String runId, Collection<EntityRef> scopes) {
+        addScopes("run_merged_scopes", runId, scopes);
+    }
+
+    @Override
+    public synchronized Set<EntityRef> mergedScopes(String runId) {
+        return scopes("run_merged_scopes", runId);
+    }
+
+    @Override
+    public synchronized void addSweepingScope(String runId, EntityRef scope) {
+        addScopes("run_sweeping_scopes", runId, List.of(scope));
+    }
+
+    @Override
+    public synchronized Set<EntityRef> sweepingScopes(String runId) {
+        return scopes("run_sweeping_scopes", runId);
+    }
+
+    private void addScopes(String table, String runId, Collection<EntityRef> scopes) {
         try (PreparedStatement statement = db.prepareStatement(
-                "INSERT OR IGNORE INTO run_merged_scopes (run_id, scope) VALUES (?, ?)")) {
+                "INSERT OR IGNORE INTO " + table + " (run_id, scope) VALUES (?, ?)")) {
             for (EntityRef scope : scopes) {
                 statement.setString(1, runId);
                 statement.setBytes(2, scope.toByteArray());
                 statement.executeUpdate();
             }
         } catch (SQLException e) {
-            throw failed("keep the scopes a run merged", e);
+            throw failed("keep the scopes of a run", e);
         }
     }
 
-    @Override
-    public synchronized Set<EntityRef> mergedScopes(String runId) {
+    private Set<EntityRef> scopes(String table, String runId) {
         try (PreparedStatement statement = db.prepareStatement(
-                "SELECT scope FROM run_merged_scopes WHERE run_id = ?")) {
+                "SELECT scope FROM " + table + " WHERE run_id = ?")) {
             statement.setString(1, runId);
             Set<EntityRef> scopes = new HashSet<>();
             try (ResultSet kept = statement.executeQuery()) {
@@ -264,7 +291,7 @@ final class SqliteRunStore implements RunStore {
             }
             return scopes;
         } catch (SQLException | InvalidProtocolBufferException e) {
-            throw failed("read the scopes a run merged", e);
+            throw failed("read the scopes of a run", e);
         }
     }
 
@@ -273,16 +300,16 @@ final class SqliteRunStore implements RunStore {
         try (PreparedStatement pass = db.prepareStatement(
                 "SELECT connection_id, begin_position FROM run_passes WHERE pass_run_id = ?");
                 PreparedStatement markers = db.prepareStatement(
-                        "SELECT payload FROM run_pass_markers WHERE pass_run_id = ? ORDER BY seq")) {
+                        "SELECT begin_position, payload FROM run_pass_markers WHERE pass_run_id = ? ORDER BY seq")) {
             pass.setString(1, passRunId);
             markers.setString(1, passRunId);
             try (ResultSet begun = pass.executeQuery(); ResultSet sent = markers.executeQuery()) {
                 if (!begun.next()) {
                     return Optional.empty();
                 }
-                List<ScopeCompleted> kept = new ArrayList<>();
+                List<Marker> kept = new ArrayList<>();
                 while (sent.next()) {
-                    kept.add(ScopeCompleted.parseFrom(sent.getBytes(1)));
+                    kept.add(new Marker(ScopeCompleted.parseFrom(sent.getBytes(2)), sent.getLong(1)));
                 }
                 return Optional.of(new Pass(passRunId, begun.getString(1), begun.getLong(2), kept));
             }

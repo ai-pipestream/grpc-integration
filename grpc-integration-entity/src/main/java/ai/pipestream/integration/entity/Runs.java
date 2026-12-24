@@ -13,6 +13,7 @@ import ai.pipestream.integration.v1.PassCompleted;
 import ai.pipestream.integration.v1.Run;
 import ai.pipestream.integration.v1.RunKind;
 import ai.pipestream.integration.v1.RunState;
+import ai.pipestream.integration.v1.ScopeCursor;
 import ai.pipestream.integration.v1.StartExtractRequest;
 import ai.pipestream.integration.v1.StartWatchRequest;
 import ai.pipestream.integration.v1.WatchRunResponse;
@@ -46,8 +47,8 @@ import java.util.concurrent.TimeoutException;
  * RUNNING run per scope. A run the process stopped under stays RUNNING in
  * the store and starts again when the store is opened by the next process:
  * an Extract run reads its pass again and a watch run opens its feed again,
- * both from the stored cursors of the scopes the run had finished
- * ({@link PassSteps#since}). When a sink binding with resolve_access
+ * both from the stored cursors of the scopes the run had finished and the
+ * stored progress of the sweeps it had not ({@link PassSteps#since}). When a sink binding with resolve_access
  * delivers the connection, its stale access is refreshed before the run
  * reads anything.
  */
@@ -330,11 +331,12 @@ final class Runs implements AutoCloseable {
                 request.hasOptions() ? request.getOptions() : Any.getDefaultInstance()),
                 request.getReconcile()
                         ? PassSteps.Reconciling.EVERY_MARKER : PassSteps.Reconciling.RESWEPT_SCOPES_ONLY);
+        List<ScopeCursor> since = PassSteps.withoutTimesAlone(steps.since(started, request.getScopeList(),
+                request.getSinceList(), request.getResume()));
+        pass.goesOn(since);
         ExtractRequest.Builder extract = ExtractRequest.newBuilder().setConnection(connection.context())
                 .addAllScope(request.getScopeList()).addAllKinds(request.getKindsList())
-                .addAllSince(PassSteps.withoutTimesAlone(
-                        steps.since(started, request.getScopeList(), request.getSinceList(),
-                                request.getResume())))
+                .addAllSince(since)
                 .setMetadataOnly(request.getMetadataOnly())
                 .setRunId(started.getRunId()).setIncludeSecurity(request.getIncludeSecurity())
                 .setOnExpiredCursor(request.getOnExpiredCursor());
@@ -349,6 +351,7 @@ final class Runs implements AutoCloseable {
                 case CHANGE -> steps.record(pass, event.getChange());
                 case ENTITY_ERROR -> steps.entityError(pass, event.getEntityError());
                 case SCOPE_COMPLETED -> steps.marker(pass, event.getScopeCompleted());
+                case SCOPE_PROGRESS -> steps.progress(pass, event.getScopeProgress());
                 case PASS_COMPLETED -> {
                     completed = event.getPassCompleted();
                     steps.frame(run, event);

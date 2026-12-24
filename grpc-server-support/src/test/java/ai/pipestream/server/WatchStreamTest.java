@@ -8,6 +8,7 @@ import ai.pipestream.integration.v1.ExtractEvent;
 import ai.pipestream.integration.v1.PassCompleted;
 import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.ScopeCursor;
+import ai.pipestream.integration.v1.ScopeProgress;
 import ai.pipestream.integration.v1.WatchAck;
 import ai.pipestream.integration.v1.WatchChangesRequest;
 import ai.pipestream.integration.v1.WatchChangesResponse;
@@ -90,6 +91,12 @@ class WatchStreamTest {
                     .map(marker -> instant(marker.getFullSweepAt())).collect(Collectors.toSet());
         }
 
+        /** The sweep cursor of every scope_progress sent, in order. */
+        List<String> progress() {
+            return sent.stream().filter(frame -> frame.getEvent().hasScopeProgress())
+                    .map(frame -> frame.getEvent().getScopeProgress().getCursor()).toList();
+        }
+
         private List<ScopeCompleted> markers(int pass) {
             List<ScopeCompleted> markers = new ArrayList<>();
             int completed = 0;
@@ -139,6 +146,8 @@ class WatchStreamTest {
         volatile boolean connectionCursor;
         /** Whether the cursors of the scopes come with the pass_completed, not with their markers. */
         volatile boolean cursorsAtTheEnd;
+        /** The scopes whose sweep sends its progress. */
+        final Set<EntityRef> progressing = ConcurrentHashMap.newKeySet();
 
         Sweeps(Clock clock) {
             this.clock = clock;
@@ -153,6 +162,9 @@ class WatchStreamTest {
             Timestamp never = timestamp(Instant.EPOCH);
             PassCompleted.Builder completed = PassCompleted.newBuilder();
             for (EntityRef scope : scopes) {
+                if (progressing.contains(scope)) {
+                    send.accept(progress(scope, "p" + since.size()));
+                }
                 if (failing.contains(scope)) {
                     continue;
                 }
@@ -233,6 +245,11 @@ class WatchStreamTest {
             assertThat(frames.ended.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(frames.error).isNull();
         }
+    }
+
+    private static ExtractEvent progress(EntityRef scope, String cursor) {
+        return ExtractEvent.newBuilder().setScopeProgress(ScopeProgress.newBuilder().setScope(scope)
+                .setCursor(cursor)).build();
     }
 
     private static EntityRef scope(String nativeId) {
@@ -520,6 +537,103 @@ class WatchStreamTest {
         assertThat(watch.frames.sweptAt(4)).containsExactly(T0.plus(Duration.ofMinutes(55)));
         assertThat(watch.source.triggers).containsExactly(WatchSource.Trigger.START, WatchSource.Trigger.TIMER,
                 WatchSource.Trigger.TIMER, WatchSource.Trigger.FULL_INTERVAL);
+    }
+
+    /** The entry with a sweep that goes on. */
+    private static ScopeCursor sweeping(ScopeCursor entry, String sweepCursor) {
+        return entry.toBuilder().setSweepCursor(sweepCursor).setSweepBeginPosition(7).build();
+    }
+
+    /** What a source is given for a scope whose sweep goes on. */
+    private static ScopeCursor goingOn(ScopeCursor entry, String sweepCursor) {
+        return entry.toBuilder().setSweepCursor(sweepCursor).build();
+    }
+
+    @Test
+    void theProgressOfAFullSweepCarriesItsTimeAndTheSweepGoesOnWithItOnTheNextStream() throws Exception {
+        Watch first = new Watch(A, B);
+        first.source.progressing.addAll(List.of(A, B));
+        first.source.failing.add(B);
+        first.open(polling(TWENTY_MINUTES).setFullPassInterval(anHour()));
+        first.passed(1);
+        first.end();
+        assertThat(first.frames.progress()).containsExactly("full_sweep_at=" + T0 + ";p1",
+                "full_sweep_at=" + T0 + ";p1");
+
+        Watch next = new Watch(A, B, C);
+        next.source.progressing.add(B);
+        next.clock.now.set(T0.plus(Duration.ofMinutes(30)));
+        next.open(polling(TWENTY_MINUTES).setFullPassInterval(anHour())
+                .addSince(sweeping(cursor(B, "b0", T0.minus(Duration.ofHours(2))), first.frames.progress().get(1))));
+        next.passed(1);
+        next.advance(Duration.ofMinutes(20));
+        next.passed(2);
+        next.advance(Duration.ofMinutes(20));
+        next.passed(3);
+        next.end();
+
+        assertThat(next.opened.get().getSinceList()).extracting(ScopeCursor::getSweepCursor).containsExactly("p1");
+        assertThat(next.source.since.get(0)).as("a full sweep starts over in full")
+                .containsExactly(goingOn(cursor(B, "", null), "p1"));
+        assertThat(next.frames.progress().getFirst()).isEqualTo("full_sweep_at=" + T0 + ";p1");
+        assertThat(next.frames.fullSweeps(1)).containsExactly("A", "B", "C");
+        assertThat(next.frames.sweptAt(1)).as("the time the sweep of B began with").containsExactly(T0);
+        assertThat(next.source.since.get(1)).as("the sweep goes on once").containsExactlyInAnyOrder(
+                cursor(A, "A1", T0), cursor(B, "B1", T0), cursor(C, "C1", T0));
+        assertThat(next.source.since.get(2)).as("an hour after the sweep began").isEmpty();
+    }
+
+    @Test
+    void aSweepFromACursorThatGoesOnKeepsTheCursorAndItsMarkerIsNotDatedDueOrNot() throws Exception {
+        Watch watch = new Watch(A, B);
+        watch.source.progressing.addAll(List.of(A, B));
+        ScopeCursor recent = cursor(A, "a0", T0.minus(Duration.ofMinutes(5)));
+        ScopeCursor due = cursor(B, "b0", T0.minus(Duration.ofHours(2)));
+
+        watch.open(polling(TWENTY_MINUTES).setFullPassInterval(anHour()).addSince(sweeping(recent, "p"))
+                .addSince(sweeping(due, "q")));
+        watch.passed(1);
+        watch.advance(Duration.ofMinutes(20));
+        watch.passed(2);
+        watch.end();
+
+        assertThat(watch.source.since.get(0)).containsExactlyInAnyOrder(goingOn(recent, "p"),
+                goingOn(cursor(B, "", null), "q"));
+        assertThat(watch.frames.fullSweeps(1)).isEmpty();
+        assertThat(watch.frames.progress().subList(0, 2)).containsExactly("p1", "p1");
+        assertThat(watch.frames.fullSweeps(2)).as("due since before the stream").containsExactly("B");
+    }
+
+    @Test
+    void aSweepOfAScopeWithNothingElseHeldIsAFullOneDatedByWhenItStarted() throws Exception {
+        Watch watch = new Watch();
+        Instant started = T0.minus(Duration.ofMinutes(10));
+        Passes source = new Passes();
+        source.markers = List.of(ScopeCompleted.newBuilder().setScope(A).setStartedAt(timestamp(started))
+                .setCursor("a1").build());
+        WatchStream stream = new WatchStream(watch.frames, open -> source,
+                t -> Status.INTERNAL.withCause(t).asRuntimeException(), Duration.ofMinutes(15), watch.clock);
+
+        stream.onNext(open(polling(TWENTY_MINUTES).addSince(sweeping(cursor(A, "", null), "p"))));
+        await(() -> watch.frames.passes().size() == 1);
+        stream.onCompleted();
+
+        assertThat(source.since.getFirst()).containsExactly(goingOn(cursor(A, "", null), "p"));
+        assertThat(watch.frames.sweptAt(1)).containsExactly(started);
+    }
+
+    @Test
+    void anOpenWithASweepCursorDatedWithNoTimeIsRefused() throws Exception {
+        Watch watch = new Watch(A);
+
+        watch.open(polling(TWENTY_MINUTES).addSince(sweeping(cursor(A, "", null), "full_sweep_at=soon;p")));
+
+        assertThat(watch.frames.ended.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(Status.fromThrowable(watch.frames.error).getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(SweepCursors.own(List.of(cursor(A, "a", null), sweeping(cursor(B, "", null),
+                SweepCursors.dated("x;y", timestamp(T0)))))).containsExactly(cursor(A, "a", null),
+                        sweeping(cursor(B, "", null), "x;y"));
+        assertThat(SweepCursors.dated("", timestamp(T0))).isEmpty();
     }
 
     @Test

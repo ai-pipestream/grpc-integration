@@ -431,7 +431,8 @@ public final class Ledger implements AutoCloseable {
     /**
      * Merges a pass's entries into the checkpoint of its connection: an entry's empty cursor or
      * unset full_sweep_at keeps what is stored for its scope, and one with neither removes the
-     * scope's entry. Answers the entries of the pass's scopes as stored.
+     * scope's entry. The sweep progress of each scope is removed. Answers the entries of the
+     * pass's scopes as stored.
      */
     Merged putCheckpoint(Checkpoint incoming, long beginPosition) {
         if (incoming.getConnectionId().isEmpty()) {
@@ -467,7 +468,7 @@ public final class Ledger implements AutoCloseable {
                     continue;
                 }
                 ScopeCursor held = store.checkpointEntry(connectionId, key);
-                ScopeCursor.Builder merged = cursor.toBuilder();
+                ScopeCursor.Builder merged = cursor.toBuilder().clearSweepCursor().clearSweepBeginPosition();
                 if (held != null && cursor.getCursor().isEmpty()) {
                     merged.setCursor(held.getCursor());
                 }
@@ -481,6 +482,59 @@ public final class Ledger implements AutoCloseable {
                     .setRunId(incoming.getRunId()).setUpdatedAt(now()).build();
             store.putCheckpoint(checkpoint);
             return new Merged(checkpoint.toBuilder().addAllCursors(stored.values()).build(), skipped);
+        });
+    }
+
+    /** The entry of a scope after its sweep progress was put, null when there is none, and whether it was left out. */
+    record Progress(ScopeCursor entry, boolean skipped) {
+    }
+
+    /**
+     * Stores where a sweep goes on in the checkpoint entry of its scope, with the position the
+     * sweep began at, beside the cursor and the time the entry holds. An empty cursor removes
+     * both, and the entry when it holds nothing else.
+     */
+    Progress putSweepProgress(String connectionId, String runId, Optional<EntityRef> scope, String cursor,
+            long beginPosition) {
+        if (connectionId.isEmpty()) {
+            throw LedgerErrors.invalid("connection_id is required");
+        }
+        if (runId.isEmpty()) {
+            throw LedgerErrors.invalid("run_id is required");
+        }
+        if (beginPosition <= 0) {
+            throw LedgerErrors.invalid("begin_position is required");
+        }
+        String key = scope.map(AssetIds::of).orElse("");
+        return write(() -> {
+            Asset scopeRow = key.isEmpty() ? null : current(key);
+            dropCursors();
+            if (scopeRow != null && scopeRow.getDeletedPosition() > beginPosition) {
+                return new Progress(null, true);
+            }
+            ScopeCursor held = store.checkpointEntry(connectionId, key);
+            ScopeCursor.Builder entry = held != null ? held.toBuilder() : ScopeCursor.newBuilder();
+            if (held == null) {
+                scope.ifPresent(entry::setScope);
+            }
+            if (cursor.isEmpty()) {
+                entry.clearSweepCursor().clearSweepBeginPosition();
+            } else {
+                entry.setSweepCursor(cursor).setSweepBeginPosition(beginPosition);
+            }
+            ScopeCursor put = entry.build();
+            boolean empty = put.getCursor().isEmpty() && !put.hasFullSweepAt() && put.getSweepCursor().isEmpty();
+            if (held == null ? empty : put.equals(held)) {
+                return new Progress(held, false);
+            }
+            if (empty) {
+                store.removeCheckpointEntry(connectionId, key);
+            } else {
+                store.putCheckpointEntry(connectionId, new LedgerStore.CheckpointEntry(key, put));
+            }
+            store.putCheckpoint(Checkpoint.newBuilder().setConnectionId(connectionId).setRunId(runId)
+                    .setUpdatedAt(now()).build());
+            return new Progress(empty ? null : put, false);
         });
     }
 
@@ -1321,7 +1375,7 @@ public final class Ledger implements AutoCloseable {
         return true;
     }
 
-    /** Removes the cursors of the scopes deleted since the last call from their checkpoints. */
+    /** Removes the entries of the scopes deleted since the last call from their checkpoints. */
     private void dropCursors() {
         Map<String, Set<String>> deleted = new HashMap<>();
         for (Asset scope : withoutCursor) {

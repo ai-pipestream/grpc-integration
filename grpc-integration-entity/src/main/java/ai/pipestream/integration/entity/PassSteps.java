@@ -15,18 +15,22 @@ import ai.pipestream.integration.v1.MarkAssetSeenRequest;
 import ai.pipestream.integration.v1.PassCompleted;
 import ai.pipestream.integration.v1.PutCheckpointRequest;
 import ai.pipestream.integration.v1.PutCheckpointResponse;
+import ai.pipestream.integration.v1.PutSweepProgressRequest;
 import ai.pipestream.integration.v1.Run;
 import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.ScopeCursor;
+import ai.pipestream.integration.v1.ScopeProgress;
 import ai.pipestream.integration.v1.WatchRunResponse;
 import com.google.protobuf.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 
 /**
  * The ledger steps of a pass, shared by Extract and watch runs: BeginPass,
@@ -38,7 +42,11 @@ import java.util.Set;
  * its scope: its time is merged as the scope's {@code full_sweep_at}, with
  * the marker's cursor or, when it carries none, beside the cursor stored
  * for the scope. Any other cursor keeps the time stored for its scope, and
- * an empty one of the pass_completed removes the scope's entry. Every frame
+ * an empty one of the pass_completed removes the scope's entry. The progress
+ * of a sweep is stored in its scope's entry, with the position of the pass
+ * the sweep began in, until an entry of the scope is merged or its marker
+ * came. A sweep a stream goes on with keeps that position: its marker is
+ * reconciled and merged with it. Every frame
  * is appended to the run's log; counts and merged entries go to the run and
  * to the pass. Where a pass began and its scope markers are kept in the run
  * store.
@@ -62,6 +70,8 @@ final class PassSteps {
         private final EntityRecorder.Source source;
         private final Reconciling reconciling;
         private final long begin;
+        /** Where the sweeps the pass goes on with began, by scope. */
+        private final Map<EntityRef, Long> resumed = new HashMap<>();
         private final Map<String, Long> counts = new LinkedHashMap<>();
         private long merged;
         private int errors;
@@ -91,6 +101,24 @@ final class PassSteps {
          */
         long begin() {
             return begin;
+        }
+
+        /**
+         * Tells the pass, the first of its stream, which sweeps it goes on with.
+         *
+         * @param since the entries the stream was sent; those with a sweep_cursor count
+         */
+        void goesOn(List<ScopeCursor> since) {
+            for (ScopeCursor entry : since) {
+                if (!entry.getSweepCursor().isEmpty()) {
+                    resumed.put(entry.getScope(), entry.getSweepBeginPosition());
+                }
+            }
+        }
+
+        /** The position of the pass the scope's sweep began in. */
+        private long begin(EntityRef scope) {
+            return resumed.getOrDefault(scope, begin);
         }
 
         /**
@@ -175,7 +203,9 @@ final class PassSteps {
      * {@code resume} the stored entries of the scopes it names, and, for
      * each scope the run has merged an entry of, what the checkpoint holds
      * now, which is nothing once the scope's row was deleted or the
-     * connector started the scope over.
+     * connector started the scope over. A scope whose sweep progress the run
+     * stored goes on with that sweep. A {@code sweep_cursor} of the request
+     * counts only while the checkpoint holds it for its scope.
      *
      * @param run the run
      * @param scopes the scopes of its request; empty for the whole connection
@@ -188,11 +218,21 @@ final class PassSteps {
             return stored(run.getConnectionId(), scopes);
         }
         Set<EntityRef> merged = log.store().mergedScopes(run.getRunId());
-        if (merged.isEmpty()) {
+        Set<EntityRef> sweeping = log.store().sweepingScopes(run.getRunId());
+        if (merged.isEmpty() && sweeping.isEmpty()
+                && asked.stream().allMatch(cursor -> cursor.getSweepCursor().isEmpty())) {
             return asked;
         }
         Map<EntityRef, ScopeCursor> since = byScope(asked);
         Map<EntityRef, ScopeCursor> now = byScope(stored(run.getConnectionId(), scopes));
+        since.replaceAll((scope, cursor) -> goingOn(cursor, now.get(scope), cursor.getSweepCursor()));
+        for (EntityRef scope : sweeping) {
+            ScopeCursor held = now.get(scope);
+            if (held != null && !held.getSweepCursor().isEmpty()) {
+                since.put(scope, goingOn(since.getOrDefault(scope, ScopeCursor.newBuilder().setScope(scope).build()),
+                        held, held.getSweepCursor()));
+            }
+        }
         for (EntityRef scope : merged) {
             ScopeCursor held = now.get(scope);
             if (held == null) {
@@ -204,16 +244,25 @@ final class PassSteps {
         return List.copyOf(since.values());
     }
 
+    /** An entry with the stored progress of its scope's sweep when that is the one named, and with none otherwise. */
+    private static ScopeCursor goingOn(ScopeCursor cursor, ScopeCursor held, String sweepCursor) {
+        ScopeCursor.Builder entry = cursor.toBuilder().clearSweepCursor().clearSweepBeginPosition();
+        if (held != null && !sweepCursor.isEmpty() && held.getSweepCursor().equals(sweepCursor)) {
+            entry.setSweepCursor(sweepCursor).setSweepBeginPosition(held.getSweepBeginPosition());
+        }
+        return entry.build();
+    }
+
     /**
      * The entries an Extract stream is sent, of those a run opens from: all
-     * but the ones that hold no cursor and only date their scope's full
-     * sweep.
+     * but the ones that only date their scope's full sweep.
      *
      * @param since the entries the run opens from
-     * @return the entries with a cursor, and those with neither a cursor nor a time
+     * @return the entries with a cursor or a sweep_cursor, and those with no time
      */
     static List<ScopeCursor> withoutTimesAlone(List<ScopeCursor> since) {
-        return since.stream().filter(cursor -> !cursor.getCursor().isEmpty() || !cursor.hasFullSweepAt()).toList();
+        return since.stream().filter(cursor -> !cursor.getCursor().isEmpty() || !cursor.getSweepCursor().isEmpty()
+                || !cursor.hasFullSweepAt()).toList();
     }
 
     /**
@@ -281,29 +330,62 @@ final class PassSteps {
      * the pass reconciles it, merges into the checkpoint the cursor it
      * carries and, when the pass reconciles it and it reports a full sweep,
      * the time of that sweep, and stores the run. A marker with neither
-     * merges nothing.
+     * merges nothing. The sweep progress stored for the scope is removed.
      *
      * @param pass the pass, whose changes before the marker are recorded
      * @param marker the marker
      * @return false when the merge left the scope out, because its row was deleted since the pass began
      */
     boolean marker(Pass pass, ScopeCompleted marker) {
-        log.store().addMarker(pass.passRunId(), marker);
+        RunStore.Marker swept = new RunStore.Marker(marker, pass.begin(marker.getScope()));
+        log.store().addMarker(pass.passRunId(), swept);
         frame(pass.run, ExtractEvent.newBuilder().setScopeCompleted(marker).build());
         ScopeCursor.Builder entry = ScopeCursor.newBuilder().setCursor(marker.getCursor());
         if (marker.hasScope()) {
             entry.setScope(marker.getScope());
         }
-        if (reconcile(pass, marker)) {
+        if (reconcile(pass, swept)) {
             if (marker.hasFullSweepAt()) {
                 entry.setFullSweepAt(marker.getFullSweepAt());
             } else if (marker.getReswept()) {
                 entry.setFullSweepAt(marker.hasCompletedAt() ? marker.getCompletedAt() : now());
             }
         }
-        boolean whole = marker.getCursor().isEmpty() && !entry.hasFullSweepAt() || merge(pass, List.of(entry.build()));
+        boolean whole = true;
+        if (marker.getCursor().isEmpty() && !entry.hasFullSweepAt()) {
+            putProgress(pass, marker.hasScope(), marker.getScope(), "");
+        } else {
+            whole = merge(pass, List.of(entry.build()), swept.beginPosition());
+        }
         log.store().put(pass.run.snapshot());
         return whole;
+    }
+
+    /**
+     * Logs where a sweep stands and stores it in the checkpoint entry of its
+     * scope. Until the run has recorded a whole pass the scope is kept with
+     * it.
+     *
+     * @param pass the pass, whose changes before the frame are recorded
+     * @param progress the frame
+     * @return false when it was left out, because the scope's row was deleted since the sweep began
+     */
+    boolean progress(Pass pass, ScopeProgress progress) {
+        frame(pass.run, ExtractEvent.newBuilder().setScopeProgress(progress).build());
+        if (pass.run.snapshot().getPasses() == 0) {
+            log.store().addSweepingScope(pass.run.runId(), progress.getScope());
+        }
+        return putProgress(pass, progress.hasScope(), progress.getScope(), progress.getCursor());
+    }
+
+    private boolean putProgress(Pass pass, boolean scoped, EntityRef scope, String cursor) {
+        PutSweepProgressRequest.Builder progress = PutSweepProgressRequest.newBuilder()
+                .setConnectionId(pass.source.connectionId()).setRunId(pass.passRunId()).setCursor(cursor)
+                .setBeginPosition(pass.begin(scope));
+        if (scoped) {
+            progress.setScope(scope);
+        }
+        return !ledgerWrite.putSweepProgress(progress.build()).getSkipped();
     }
 
     /**
@@ -316,8 +398,16 @@ final class PassSteps {
      * @return false when the merge left a scope out, because its row was deleted since the pass began
      */
     boolean complete(Pass pass, PassCompleted completed) {
-        return merge(pass, byScope(completed.getCursorsList()).values().stream()
-                .map(cursor -> cursor.toBuilder().clearFullSweepAt().build()).toList());
+        Map<Long, List<ScopeCursor>> byBegin = new TreeMap<>();
+        byBegin.put(pass.begin, new ArrayList<>());
+        byScope(completed.getCursorsList()).forEach((scope, cursor) -> byBegin
+                .computeIfAbsent(pass.begin(scope), begin -> new ArrayList<>())
+                .add(cursor.toBuilder().clearFullSweepAt().build()));
+        boolean whole = true;
+        for (Map.Entry<Long, List<ScopeCursor>> cursors : byBegin.entrySet()) {
+            whole &= merge(pass, cursors.getValue(), cursors.getKey());
+        }
+        return whole;
     }
 
     /**
@@ -335,7 +425,8 @@ final class PassSteps {
      *
      * @return true when the pass reconciles the marker, whether or not it listed a kind in full
      */
-    private boolean reconcile(Pass pass, ScopeCompleted marker) {
+    private boolean reconcile(Pass pass, RunStore.Marker swept) {
+        ScopeCompleted marker = swept.completed();
         if (!reconciles(pass.reconciling, marker)) {
             return false;
         }
@@ -344,8 +435,8 @@ final class PassSteps {
         if (listed.isEmpty()) {
             return true;
         }
-        int deleted = reconciler.reconcile(registration, new RunStore.Pass(pass.passRunId(),
-                pass.source.connectionId(), pass.begin, List.of(marker)), marker, listed);
+        int deleted = reconciler.reconcile(registration, pass.source.connectionId(), pass.passRunId(), swept,
+                listed);
         pass.reconciled += deleted;
         pass.run.update(builder -> builder.setReconciled(builder.getReconciled() + deleted));
         return true;
@@ -364,11 +455,12 @@ final class PassSteps {
      * Merges entries of a pass into the stored checkpoint and counts them.
      * Until the run has recorded a whole pass their scopes are kept with it.
      *
+     * @param begin the position of the pass their sweeps began in
      * @return false when a scope was left out
      */
-    private boolean merge(Pass pass, Collection<ScopeCursor> cursors) {
+    private boolean merge(Pass pass, Collection<ScopeCursor> cursors, long begin) {
         PutCheckpointResponse put = ledgerWrite.putCheckpoint(PutCheckpointRequest.newBuilder()
-                .setBeginPosition(pass.begin).setCheckpoint(Checkpoint.newBuilder()
+                .setBeginPosition(begin).setCheckpoint(Checkpoint.newBuilder()
                         .setConnectionId(pass.source.connectionId()).setRunId(pass.passRunId())
                         .addAllCursors(cursors)).build());
         if (pass.run.snapshot().getPasses() == 0) {

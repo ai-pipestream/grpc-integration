@@ -96,7 +96,11 @@ names scopes is sent the entries of those. A scope marker ends its scope there a
 before it is recorded, the scope is reconciled
 if the pass reconciles the marker, and then the cursor the marker carries is
 stored. Cursors of the other scopes are stored at the end of the pass. A
-pass that fails or is cancelled therefore keeps the scopes it finished. An
+pass that fails or is cancelled therefore keeps the scopes it finished. While
+a scope is swept the connector may send where the sweep stands
+(`ScopeProgress`); the core keeps it in the scope's entry with the position the
+sweep began at, sends it to the next stream, which goes on with the sweep, and
+reconciles the marker of the whole sweep from that position. An
 entry holds its scope's cursor and the time the scope's last full sweep
 counts from (`ScopeCursor.full_sweep_at`); a scope whose markers carry no
 cursor has an entry with an empty cursor and that time, and an empty cursor

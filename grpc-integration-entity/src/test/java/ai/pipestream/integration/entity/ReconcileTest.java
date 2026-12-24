@@ -371,7 +371,7 @@ class ReconcileTest {
                 .setKind(RunKind.RUN_KIND_EXTRACT).setState(RunState.RUN_STATE_RUNNING).setStartedAt(READ_AT)
                 .setRequest(StartExtractRequest.newBuilder().setConnectionId(CoreFixture.CONNECTION)).build());
         core.runs.beginPass("run-left", CoreFixture.CONNECTION, 1);
-        core.runs.addMarker("run-left", marker("S1", "page").getScopeCompleted());
+        core.runs.addMarker("run-left", new RunStore.Marker(marker("S1", "page").getScopeCompleted(), 1));
         connector.extractFrames = List.of(change(pageIn("S1", "P1")));
         connector.extractFailure = Status.INTERNAL;
 

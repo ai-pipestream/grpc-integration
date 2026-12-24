@@ -25,7 +25,17 @@ public interface RunStore extends AutoCloseable {
      * @param beginPosition BeginPassResponse.position of the pass
      * @param markers the scope markers the pass sent so far, in order
      */
-    record Pass(String passRunId, String connectionId, long beginPosition, List<ScopeCompleted> markers) {
+    record Pass(String passRunId, String connectionId, long beginPosition, List<Marker> markers) {
+    }
+
+    /**
+     * A scope marker of a pass.
+     *
+     * @param completed the marker as the connector sent it
+     * @param beginPosition BeginPassResponse.position of the pass the
+     *     scope's sweep began in
+     */
+    record Marker(ScopeCompleted completed, long beginPosition) {
     }
 
     /**
@@ -102,9 +112,9 @@ public interface RunStore extends AutoCloseable {
      * Adds a scope marker to a pass.
      *
      * @param passRunId the pass, begun before
-     * @param marker the marker
+     * @param marker the marker, with the position its sweep began at
      */
-    void addMarker(String passRunId, ScopeCompleted marker);
+    void addMarker(String passRunId, Marker marker);
 
     /**
      * Reads what is kept of a pass.
@@ -129,6 +139,22 @@ public interface RunStore extends AutoCloseable {
      * @return the scopes kept for it
      */
     Set<EntityRef> mergedScopes(String runId);
+
+    /**
+     * Adds a scope whose sweep progress a run stored to those kept for it.
+     *
+     * @param runId the run
+     * @param scope the scope; the default instance stands for the connection-level sweep
+     */
+    void addSweepingScope(String runId, EntityRef scope);
+
+    /**
+     * Reads the scopes whose sweep progress a run stored.
+     *
+     * @param runId the run
+     * @return the scopes kept for it
+     */
+    Set<EntityRef> sweepingScopes(String runId);
 
     @Override
     void close();

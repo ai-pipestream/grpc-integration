@@ -490,6 +490,96 @@ class LedgerDeleteTest {
         assertThat(merged.checkpoint().getCursorsList()).containsExactly(cursor(DRIVE, "d"));
     }
 
+    /** The entry with the progress of a sweep that began at a position. */
+    private static ScopeCursor sweeping(ScopeCursor entry, String progress, long begin) {
+        return entry.toBuilder().setSweepCursor(progress).setSweepBeginPosition(begin).build();
+    }
+
+    private Ledger.Progress progress(EntityRef scope, String cursor, long begin) {
+        return ledger.putSweepProgress("c1", "run-1", Optional.ofNullable(scope), cursor, begin);
+    }
+
+    @Test
+    void theProgressOfASweepIsStoredBesideWhatItsScopesEntryHoldsAndReplacesTheOneBefore() {
+        recordTree();
+        long begin = ledger.takePosition();
+        ScopeCursor drive = swept(cursor(DRIVE, "d-1"), 20);
+        ledger.putCheckpoint(checkpoint("run-0", drive), begin);
+
+        assertThat(progress(DRIVE, "p-1", begin)).isEqualTo(
+                new Ledger.Progress(sweeping(drive, "p-1", begin), false));
+        progress(DRIVE, "p-2", begin);
+        progress(OTHER_DRIVE, "q-1", begin);
+        progress(null, "w-1", begin);
+
+        assertThat(stored(ledger).getRunId()).isEqualTo("run-1");
+        assertThat(stored(ledger).getCursorsList()).containsExactlyInAnyOrder(
+                sweeping(cursor(null, ""), "w-1", begin), sweeping(drive, "p-2", begin),
+                sweeping(cursor(OTHER_DRIVE, ""), "q-1", begin));
+    }
+
+    @Test
+    void anEmptyProgressRemovesTheProgressAloneAndTheEntryThatHoldsNothingElse() {
+        recordTree();
+        long begin = ledger.takePosition();
+        ScopeCursor drive = swept(cursor(DRIVE, "d-1"), 20);
+        ledger.putCheckpoint(checkpoint("run-0", drive), begin);
+        progress(DRIVE, "p-1", begin);
+        progress(OTHER_DRIVE, "q-1", begin);
+
+        assertThat(progress(DRIVE, "", begin)).isEqualTo(new Ledger.Progress(drive, false));
+        assertThat(progress(OTHER_DRIVE, "", begin)).isEqualTo(new Ledger.Progress(null, false));
+        assertThat(progress(SITE, "", begin)).isEqualTo(new Ledger.Progress(null, false));
+
+        assertThat(stored(ledger).getCursorsList()).containsExactly(drive);
+    }
+
+    @Test
+    void everyMergeRemovesTheProgressOfItsScopeAndIgnoresTheOneItIsSent() {
+        recordTree();
+        long begin = ledger.takePosition();
+        for (EntityRef scope : List.of(SITE, DRIVE, OTHER_SITE, OTHER_DRIVE)) {
+            progress(scope, "p", begin);
+        }
+
+        Ledger.Merged merged = ledger.putCheckpoint(checkpoint("run-2",
+                sweeping(cursor(SITE, "s-1"), "sent", 3), swept(cursor(DRIVE, ""), 20), cursor(OTHER_SITE, "")),
+                begin);
+
+        assertThat(merged.checkpoint().getCursorsList()).containsExactlyInAnyOrder(cursor(SITE, "s-1"),
+                swept(cursor(DRIVE, ""), 20));
+        assertThat(stored(ledger).getCursorsList()).containsExactlyInAnyOrder(cursor(SITE, "s-1"),
+                swept(cursor(DRIVE, ""), 20), sweeping(cursor(OTHER_DRIVE, ""), "p", begin));
+    }
+
+    @Test
+    void aDeletedScopeLosesItsProgressAndTheOneOfASweepThatBeganBeforeIsLeftOut() {
+        recordTree();
+        long begin = ledger.takePosition();
+        progress(DRIVE, "p-1", begin);
+        delete(ledger, SITE, "run-9", "", Optional.empty());
+        assertThat(stored(ledger).getCursorsList()).isEmpty();
+        record(asset(SITE, "1"));
+        record(asset(DRIVE, "1").setScope(SITE));
+
+        assertThat(progress(DRIVE, "p-2", begin)).isEqualTo(new Ledger.Progress(null, true));
+        assertThat(stored(ledger).getCursorsList()).isEmpty();
+        long next = ledger.takePosition();
+        assertThat(progress(DRIVE, "p-3", next).skipped()).isFalse();
+        assertThat(stored(ledger).getCursorsList()).containsExactly(sweeping(cursor(DRIVE, ""), "p-3", next));
+    }
+
+    @Test
+    void aProgressNeedsItsConnectionRunAndBeginPosition() {
+        assertThat(List.of(progressStatus("", "run-1", 1), progressStatus("c1", "", 1),
+                progressStatus("c1", "run-1", 0))).containsOnly(Status.Code.INVALID_ARGUMENT);
+    }
+
+    private Status.Code progressStatus(String connectionId, String runId, long begin) {
+        return catchThrowableOfType(StatusRuntimeException.class, () -> ledger.putSweepProgress(connectionId, runId,
+                Optional.empty(), "p", begin)).getStatus().getCode();
+    }
+
     @Test
     void aCheckpointNeedsItsConnectionRunAndBeginPosition() {
         assertThat(putStatus(checkpoint("run-1").toBuilder().clearConnectionId().build(), 1))

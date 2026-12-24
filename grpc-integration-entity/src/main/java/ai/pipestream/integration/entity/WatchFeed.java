@@ -44,13 +44,14 @@ import java.util.concurrent.TimeUnit;
  * cursor and the time its last full sweep counts from, records every frame
  * of every pass and acks it; at a scope marker it reconciles the marker and
  * merges the cursor it carries, and the time it dates its scope with, into
- * the checkpoint, and after each pass_completed it begins the next pass,
+ * the checkpoint, at a progress frame it stores where the scope's sweep goes
+ * on, and after each pass_completed it begins the next pass,
  * merges the cursors of the pass_completed and logs PassRecorded.
  * The stream is opened again from the stored entries after UNAVAILABLE or
  * RESOURCE_EXHAUSTED (after RetryInfo's delay or a backoff), and when a
  * scope the run covers is deleted, by the stream itself or on the ledger,
  * or is left out of a checkpoint merge. A scope is covered when the request
- * names it or the stream holds a cursor of it. Every other failure ends the feed, a
+ * names it or the stream holds a cursor or the progress of it. Every other failure ends the feed, a
  * frame larger than the core accepts among them.
  */
 final class WatchFeed {
@@ -141,7 +142,8 @@ final class WatchFeed {
         List<ScopeCursor> since = since(current);
         Stream stream = new Stream();
         request.getScopeList().forEach(scope -> stream.covered.add(key(scope)));
-        since.stream().filter(cursor -> !cursor.getCursor().isEmpty())
+        pass.goesOn(since);
+        since.stream().filter(cursor -> !cursor.getCursor().isEmpty() || !cursor.getSweepCursor().isEmpty())
                 .forEach(cursor -> stream.covered.add(key(cursor.getScope())));
         Context.CancellableContext streamContext = run.context.withCancellation();
         try {
@@ -199,6 +201,12 @@ final class WatchFeed {
                     stream.covered.add(key(marker.getScope()));
                 }
                 if (!steps.marker(pass, marker)) {
+                    return null;
+                }
+            }
+            case SCOPE_PROGRESS -> {
+                stream.covered.add(key(event.getScopeProgress().getScope()));
+                if (!steps.progress(pass, event.getScopeProgress())) {
                     return null;
                 }
             }

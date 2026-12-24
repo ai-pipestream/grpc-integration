@@ -23,6 +23,8 @@ import ai.pipestream.integration.v1.ListUndeliveredResponse;
 import ai.pipestream.integration.v1.MarkAssetSeenRequest;
 import ai.pipestream.integration.v1.PutCheckpointRequest;
 import ai.pipestream.integration.v1.PutCheckpointResponse;
+import ai.pipestream.integration.v1.PutSweepProgressRequest;
+import ai.pipestream.integration.v1.PutSweepProgressResponse;
 import ai.pipestream.integration.v1.ReconcileRequest;
 import ai.pipestream.integration.v1.ReconcileResponse;
 import ai.pipestream.integration.v1.ReconcileScopeRequest;
@@ -516,6 +518,28 @@ class LedgerGrpcServiceTest {
         assertThat(code(() -> reads.getCheckpoint(GetCheckpointRequest.getDefaultInstance())))
                 .isEqualTo(Status.Code.INVALID_ARGUMENT);
         assertThat(code(() -> writes.putCheckpoint(PutCheckpointRequest.getDefaultInstance())))
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+
+    @Test
+    void theProgressOfASweepIsServedWithTheCheckpoint() {
+        record(asset(SPACE, "1"));
+        long begin = writes.beginPass(BeginPassRequest.newBuilder().setConnectionId("c1").setRunId("run-1")
+                .build()).getPosition();
+        PutSweepProgressRequest progress = PutSweepProgressRequest.newBuilder().setConnectionId("c1")
+                .setRunId("run-1").setScope(SPACE).setCursor("page-7").setBeginPosition(begin).build();
+        ScopeCursor stored = ScopeCursor.newBuilder().setScope(SPACE).setSweepCursor("page-7")
+                .setSweepBeginPosition(begin).build();
+
+        assertThat(writes.putSweepProgress(progress))
+                .isEqualTo(PutSweepProgressResponse.newBuilder().setEntry(stored).build());
+        assertThat(reads.getCheckpoint(GetCheckpointRequest.newBuilder().setConnectionId("c1").build())
+                .getCheckpoint().getCursorsList()).containsExactly(stored);
+
+        drain(writes.deleteAsset(DeleteAssetRequest.newBuilder().setRef(SPACE).build()));
+        assertThat(writes.putSweepProgress(progress))
+                .isEqualTo(PutSweepProgressResponse.newBuilder().setSkipped(true).build());
+        assertThat(code(() -> writes.putSweepProgress(PutSweepProgressRequest.getDefaultInstance())))
                 .isEqualTo(Status.Code.INVALID_ARGUMENT);
     }
 

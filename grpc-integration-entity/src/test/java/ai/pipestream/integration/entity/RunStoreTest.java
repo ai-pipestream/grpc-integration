@@ -42,17 +42,21 @@ class RunStoreTest {
         store.append("run-a", completed("run-a"));
         store.append("run-a", completed("run-a"));
         store.beginPass("run-a", "conn-1", 5);
-        store.addMarker("run-a", marker("dropped"));
+        store.addMarker("run-a", marker("dropped", 5));
         store.beginPass("run-a", "conn-1", 7);
-        store.addMarker("run-a", marker("first"));
-        store.addMarker("run-a", marker("second"));
+        store.addMarker("run-a", marker("first", 7));
+        store.addMarker("run-a", marker("second", 5));
         store.beginPass("run-b-pass-1", "conn-2", 9);
         store.addMergedScopes("run-a", List.of(EntityRef.getDefaultInstance(), SPACE));
         store.addMergedScopes("run-a", List.of(SPACE));
+        store.addSweepingScope("run-a", SPACE);
+        store.addSweepingScope("run-a", SPACE);
+        store.addSweepingScope("run-b", EntityRef.getDefaultInstance());
     }
 
-    private static ScopeCompleted marker(String snapshotId) {
-        return ScopeCompleted.newBuilder().setSnapshotId(snapshotId).addEnumeratedKinds("page").build();
+    private static RunStore.Marker marker(String snapshotId, long beginPosition) {
+        return new RunStore.Marker(ScopeCompleted.newBuilder().setSnapshotId(snapshotId).addEnumeratedKinds("page")
+                .build(), beginPosition);
     }
 
     private static void check(RunStore store) {
@@ -67,11 +71,14 @@ class RunStoreTest {
         assertThat(store.after("run-a", 0, 1)).hasSize(1);
         assertThat(store.after("run-b", 0, 10)).isEmpty();
         assertThat(store.pass("run-a")).contains(new RunStore.Pass("run-a", "conn-1", 7,
-                List.of(marker("first"), marker("second"))));
+                List.of(marker("first", 7), marker("second", 5))));
         assertThat(store.pass("run-b-pass-1")).contains(new RunStore.Pass("run-b-pass-1", "conn-2", 9, List.of()));
         assertThat(store.pass("run-b")).isEmpty();
         assertThat(store.mergedScopes("run-a")).containsExactlyInAnyOrder(EntityRef.getDefaultInstance(), SPACE);
         assertThat(store.mergedScopes("run-b")).isEmpty();
+        assertThat(store.sweepingScopes("run-a")).containsExactly(SPACE);
+        assertThat(store.sweepingScopes("run-b")).containsExactly(EntityRef.getDefaultInstance());
+        assertThat(store.sweepingScopes("run-c")).isEmpty();
     }
 
     /** Prunes a log, which keeps its newest frame and its numbering. */

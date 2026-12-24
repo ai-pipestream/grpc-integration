@@ -39,23 +39,25 @@ option java_package = "ai.pipestream.integration.v1";
 // (PassCompleted.cursors) once the pass has ended. So a run that fails or
 // is cancelled keeps the cursors of the scopes it finished, and a start
 // with resume goes on from them; the other scopes are read from their older
-// cursor, or in full when they have none.
+// cursor, or in full when they have none. The progress of a sweep
+// (ScopeProgress) is stored the same way, so a scope that was cut short
+// goes on from it and is not swept again from its start.
 //
 // A run opens its connector stream again when the core stopped under it. So
 // does a watch run whose stream ended with UNAVAILABLE or
 // RESOURCE_EXHAUSTED: it stays RUNNING, and the core opens WatchChanges
 // again after RetryInfo's delay or a backoff. The new stream starts each
 // scope the run finished from its stored cursor and the others where the
-// run started them (`since`, the checkpoint with `resume`, or in full); on
-// a watch run that has recorded a pass it starts from the stored
-// checkpoint. A stored entry carries the time its scope's last full sweep
-// counts from (ScopeCursor.full_sweep_at), so a watch run that set
-// full_pass_interval sweeps in full only the scopes that are due, on every
-// stream it opens, and a stream that goes on with a full sweep dates the
-// scopes it sweeps with the time of those swept before. A scope whose
-// markers carry no cursor has an entry with an empty cursor and that time.
-// Any other stream failure fails the run, and so does a frame larger than
-// the core accepts.
+// run started them (`since`, the checkpoint with `resume`, or in full), or
+// from the sweep progress the run itself stored for them; on a watch run
+// that has recorded a pass it starts from the stored checkpoint. A stored
+// entry carries the time its scope's last full sweep counts from
+// (ScopeCursor.full_sweep_at), so a watch run that set full_pass_interval
+// sweeps in full only the scopes that are due, on every stream it opens,
+// and a stream that goes on with a full sweep dates the scopes it sweeps
+// with the time of those swept before. A scope whose markers carry no
+// cursor has an entry with an empty cursor and that time. Any other stream
+// failure fails the run, and so does a frame larger than the core accepts.
 //
 // Reconcile covers only what a sweep listed in full. For every
 // ScopeCompleted of a pass that is reconciled, the core reconciles the
@@ -81,16 +83,22 @@ option java_package = "ai.pipestream.integration.v1";
 // .begin_position, PassRecorded.begin_position) and reconciles with it, so
 // a row any run saw since is left alone. A change between two passes is
 // recorded after the next pass's position, so that pass never deletes it.
+// The position a sweep began at is stored with its progress
+// (ScopeCursor.sweep_begin_position). The marker of a sweep that went on
+// from stored progress is reconciled and merged with that position, so the
+// rows the sweep saw on an earlier stream are left alone as well.
 //
-// At a marker the core reconciles the marker, when it is
-// one of those above, and then merges the cursor the marker carries and
-// the time it dates its scope with. Once the pass has ended it merges the
-// cursors of its pass_completed, then (watch runs) sends PassRecorded. A
-// reconcile that fails ends the pass, and no cursor is merged after it. A
-// core that stops in between reads the pass again from the cursors stored
-// before; what was recorded and not yet delivered is delivered from the
-// ledger (sink.proto), and the POST hooks that had not ended run from the
-// ledger (hook.proto).
+// At a progress frame the core stores the sweep's progress. At a marker it
+// reconciles the marker, when it is one of those above, and then merges
+// the cursor the marker carries and the time it dates its scope with, and
+// the progress stored for the scope is removed. Once
+// the pass has ended it merges the cursors of its pass_completed, then
+// (watch runs) sends PassRecorded. A reconcile that fails ends the pass,
+// and no cursor is merged after it. A core that stops in between reads the
+// pass again from the cursors and the sweep progress stored before; what
+// was recorded and not yet delivered is delivered from the ledger
+// (sink.proto), and the POST hooks that had not ended run from the ledger
+// (hook.proto).
 //
 // A scope deleted under a watch run: an open WatchChanges stream holds its
 // cursors itself and would go on reading the container from a cursor that
@@ -252,7 +260,8 @@ message Run {
   // Sequence of the newest frame in the run's event log.
   int64 last_sequence = 17;
   // BeginPassResponse.position of the pass in progress (EXTRACT: of the
-  // run's one pass). Reconcile and the checkpoint merge use it.
+  // stream last opened). Reconcile and the checkpoint merge use it, or for
+  // a sweep that went on from stored progress the position stored with it.
   int64 begin_position = 18;
   // Sequence of the oldest frame the run's event log still holds; 1 while
   // none was pruned.
@@ -517,7 +526,7 @@ message StartExtractRequest {
   repeated string kinds = 3;
   // When true, start from the stored checkpoint; when false, a full pass.
   // The connector is sent the stored entries of what `scope` names
-  // (ExtractRequest.since).
+  // (ExtractRequest.since), a sweep that was cut short included.
   bool resume = 4;
   // When true, large bodies may be left out of payloads.
   bool metadata_only = 5;
@@ -532,7 +541,8 @@ message StartExtractRequest {
   ExpiredCursorPolicy on_expired_cursor = 9;
   // Cursors to start from, in place of the stored checkpoint ("everything
   // since this point"); overrides `resume`. The run's own cursors are still
-  // merged into the stored checkpoint.
+  // merged into the stored checkpoint. A sweep_cursor is sent on only while
+  // the stored checkpoint holds it for its scope.
   repeated ScopeCursor since = 10;
 }
 
@@ -570,7 +580,9 @@ message StartWatchRequest {
   // only by a run that reconciled the sweep.
   google.protobuf.Duration full_pass_interval = 12;
   // Checkpoint entries to start from, in place of the stored ones;
-  // overrides `resume`. Each is sent on as it is, with its full_sweep_at.
+  // overrides `resume`. Each is sent on as it is, with its full_sweep_at;
+  // its sweep_cursor only while the stored checkpoint holds it for the
+  // scope.
   repeated ScopeCursor since = 13;
 }
 
@@ -647,7 +659,7 @@ message WatchRunResponse {
   // or the terminal marker.
   oneof event {
     // Connector event (change, entity error, scope or pass marker, source
-    // event).
+    // event, sweep progress).
     ExtractEvent connector = 1;
     // A PRE hook finished.
     HookOutcome hook = 2;
@@ -734,7 +746,7 @@ message ReconcileEntitiesRequest {
   // Connection to reconcile.
   string connection_id = 1;
   // The run (or PassRecorded.pass_run_id) to reconcile after: it names the
-  // markers and the begin_position the core kept for that pass, and is
+  // markers and the begin position the core kept for each of them, and is
   // recorded on the rows deleted. What survives is every row seen since
   // that position, by any run. FAILED_PRECONDITION when its
   // connection-level sweep listed none of the asked kinds in full.

@@ -5,7 +5,9 @@ import ai.pipestream.integration.v1.ExpiredCursorPolicy;
 import ai.pipestream.integration.v1.ExtractEvent;
 import ai.pipestream.integration.v1.PassCompleted;
 import ai.pipestream.integration.v1.ScopeCompleted;
+import ai.pipestream.integration.v1.ScopeCompletedOrBuilder;
 import ai.pipestream.integration.v1.ScopeCursor;
+import ai.pipestream.integration.v1.ScopeProgress;
 import ai.pipestream.integration.v1.WatchChangesRequest;
 import ai.pipestream.integration.v1.WatchChangesResponse;
 import ai.pipestream.integration.v1.WatchOpen;
@@ -21,11 +23,13 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
+import java.util.stream.Stream;
 
 /**
  * One {@code ConnectorService.WatchChanges} call: a pass at start (unless the
@@ -45,6 +49,12 @@ import java.util.function.Function;
  * so the scopes of one full sweep hold one time. The entry of a marked scope
  * gets that time, on a stream without a full pass interval too. The marker
  * of a scope that is not due carries none.
+ *
+ * <p>A scope the open holds a {@code sweep_cursor} of goes on with that sweep
+ * in the first pass, due or not. The progress of a full sweep is sent with
+ * the time its marker would carry ({@link SweepCursors}), so the marker of a
+ * full sweep that went on carries the time the sweep began with, and the
+ * marker of any other sweep that went on carries none.
  *
  * <p>Frames carry increasing sequences; the caller's acks let the source
  * acknowledge its events upstream.
@@ -69,17 +79,29 @@ public final class WatchStream implements StreamObserver<WatchChangesRequest> {
      * has none, and the time its last full sweep counts from. Every entry holds one of the two.
      */
     private final Map<EntityRef, ScopeCursor> cursors = new LinkedHashMap<>();
+    /** The sweeps the first pass goes on with, by scope; empty once it ran. */
+    private final Map<EntityRef, Sweep> sweeps = new LinkedHashMap<>();
     private volatile boolean ended;
     private volatile boolean inputCompleted;
     private volatile Thread worker;
     private boolean opened;
 
     /**
+     * A sweep that goes on.
+     *
+     * @param cursor the connector's cursor of it
+     * @param fullSweepAt the time it counts from when it is known to be a full one, else null
+     * @param held whether the open held a cursor or a time of the scope beside it
+     */
+    private record Sweep(String cursor, Timestamp fullSweepAt, boolean held) {
+    }
+
+    /**
      * Creates the handler of one call.
      *
      * @param observer takes the frames of the call
      * @param sources the connector's watch of an open, whose {@code since} holds only the entries
-     *     with a cursor; fails with the status of an open it refuses
+     *     with a cursor or a sweep_cursor, the latter as the source sent it; fails with the status of an open it refuses
      * @param errors the status a failure ends the call with
      * @param defaultPoll the wait between passes when the open names none
      * @param clock the time source
@@ -194,8 +216,14 @@ public final class WatchStream implements StreamObserver<WatchChangesRequest> {
         if (!poll.isPositive() || fullInterval != null && !fullInterval.isPositive()) {
             throw invalid("poll_interval and full_pass_interval must be positive");
         }
-        WatchSource source = sources.apply(open.toBuilder().clearSince().addAllSince(open.getSinceList().stream()
-                .filter(cursor -> !cursor.getCursor().isEmpty()).toList()).build());
+        List<ScopeCursor> own;
+        try {
+            own = SweepCursors.own(open.getSinceList());
+        } catch (IllegalArgumentException e) {
+            throw invalid("since: " + e.getMessage());
+        }
+        WatchSource source = sources.apply(open.toBuilder().clearSince().addAllSince(own.stream()
+                .filter(entry -> !entry.getCursor().isEmpty() || !entry.getSweepCursor().isEmpty()).toList()).build());
         try {
             watch(open, poll, fullInterval, source);
         } finally {
@@ -216,8 +244,14 @@ public final class WatchStream implements StreamObserver<WatchChangesRequest> {
                     throw invalid("since holds a full_sweep_at that is no time");
                 }
             }
-            if (!cursor.getCursor().isEmpty() || cursor.hasFullSweepAt()) {
-                cursors.put(cursor.getScope(), cursor);
+            boolean held = !cursor.getCursor().isEmpty() || cursor.hasFullSweepAt();
+            if (held) {
+                cursors.put(cursor.getScope(),
+                        cursor.toBuilder().clearSweepCursor().clearSweepBeginPosition().build());
+            }
+            if (!cursor.getSweepCursor().isEmpty()) {
+                SweepCursors.Read sweep = SweepCursors.read(cursor.getSweepCursor());
+                sweeps.put(cursor.getScope(), new Sweep(sweep.cursor(), sweep.fullSweepAt(), held));
             }
         }
         WatchSource.Sink sink = new WatchSource.Sink() {
@@ -257,7 +291,7 @@ public final class WatchStream implements StreamObserver<WatchChangesRequest> {
                         : requested && now.isBefore(nextPass) ? WatchSource.Trigger.REQUESTED
                         : WatchSource.Trigger.TIMER;
                 atStart = false;
-                pass(source, ++passes, trigger, due, now);
+                pass(source, ++passes, trigger, due, fullInterval, now);
                 if (events != null) {
                     events.passed();
                 }
@@ -304,8 +338,7 @@ public final class WatchStream implements StreamObserver<WatchChangesRequest> {
     private Map<EntityRef, ScopeCursor> takeDue(Duration fullInterval, Instant now) {
         Map<EntityRef, ScopeCursor> due = new LinkedHashMap<>();
         cursors.forEach((scope, cursor) -> {
-            if (!cursor.hasFullSweepAt()
-                    || Duration.between(instant(cursor.getFullSweepAt()), now).compareTo(fullInterval) >= 0) {
+            if (!cursor.hasFullSweepAt() || due(cursor.getFullSweepAt(), fullInterval, now)) {
                 due.put(scope, cursor);
             }
         });
@@ -313,14 +346,20 @@ public final class WatchStream implements StreamObserver<WatchChangesRequest> {
         return due;
     }
 
+    private static boolean due(Timestamp fullSweepAt, Duration fullInterval, Instant now) {
+        return Duration.between(instant(fullSweepAt), now).compareTo(fullInterval) >= 0;
+    }
+
     /**
      * Runs one pass from the cursors of the entries the stream holds, which
-     * are those of the scopes that are not due, and sends its frames. The
-     * marker of a scope the stream holds no entry for, and one with
-     * {@code reswept}, is sent with the pass's {@code full_sweep_at}; any
-     * other with none. Then merges into the entries what the pass's markers
+     * are those of the scopes that are not due, and, the first time, from the
+     * sweeps that go on, and sends its frames. The marker and the progress of
+     * a scope the stream holds no entry for are sent with the pass's
+     * {@code full_sweep_at}, those of a full sweep that goes on with the time
+     * it began with, and so is a marker with {@code reswept}; any other is
+     * sent with none. Then merges into the entries what the pass's markers
      * and its end carry: the cursor of a marker, the pass's time for a
-     * marker sent with it, beside the cursor the scope had when its marker
+     * marker sent with one, beside the cursor the scope had when its marker
      * carries none, and the cursors of the {@code pass_completed}, where an
      * empty one takes the scope's entry out.
      *
@@ -328,34 +367,47 @@ public final class WatchStream implements StreamObserver<WatchChangesRequest> {
      * @param started when the pass starts
      */
     private void pass(WatchSource source, long number, WatchSource.Trigger trigger, Map<EntityRef, ScopeCursor> due,
-            Instant started) throws Exception {
-        Timestamp sweepAt = cursors.values().stream().filter(ScopeCursor::hasFullSweepAt)
-                .map(ScopeCursor::getFullSweepAt).min(Comparator.comparing(WatchStream::instant))
-                .orElse(timestamp(started));
+            Duration fullInterval, Instant started) throws Exception {
+        Map<EntityRef, Sweep> goingOn = Map.copyOf(sweeps);
+        sweeps.clear();
+        Timestamp sweepAt = Stream.concat(
+                cursors.values().stream().filter(ScopeCursor::hasFullSweepAt).map(ScopeCursor::getFullSweepAt),
+                goingOn.values().stream().map(Sweep::fullSweepAt).filter(Objects::nonNull)
+                        .filter(at -> fullInterval == null || !due(at, fullInterval, started)))
+                .min(Comparator.comparing(WatchStream::instant)).orElse(timestamp(started));
         Set<EntityRef> notDue = Set.copyOf(cursors.keySet());
-        List<ScopeCursor> since = cursors.values().stream().filter(cursor -> !cursor.getCursor().isEmpty()).toList();
         Map<EntityRef, String> finished = new ConcurrentHashMap<>();
-        Set<EntityRef> swept = ConcurrentHashMap.newKeySet();
-        PassCompleted completed = source.pass(since, trigger, event -> {
+        Map<EntityRef, Timestamp> swept = new ConcurrentHashMap<>();
+        PassCompleted completed = source.pass(since(goingOn), trigger, event -> {
+            if (event.hasScopeProgress()) {
+                ScopeProgress progress = event.getScopeProgress();
+                Sweep sweep = goingOn.get(progress.getScope());
+                Timestamp at = sweep != null ? sweep.fullSweepAt()
+                        : notDue.contains(progress.getScope()) ? null : sweepAt;
+                send(at == null ? event : event.toBuilder().setScopeProgress(progress.toBuilder()
+                        .setCursor(SweepCursors.dated(progress.getCursor(), at))).build());
+                return;
+            }
             if (!event.hasScopeCompleted()) {
                 send(event);
                 return;
             }
             ScopeCompleted.Builder marker = event.getScopeCompleted().toBuilder().clearFullSweepAt();
             EntityRef scope = marker.getScope();
-            boolean dated = marker.getReswept() || !notDue.contains(scope);
-            if (dated) {
-                marker.setFullSweepAt(sweepAt);
+            Timestamp at = fullSweepAt(marker, goingOn.get(scope), notDue.contains(scope), sweepAt);
+            if (at != null) {
+                marker.setFullSweepAt(at);
             }
             send(event.toBuilder().setScopeCompleted(marker).build());
-            if (dated) {
-                swept.add(scope);
+            if (at != null) {
+                swept.put(scope, at);
             }
             finished.merge(scope, marker.getCursor(), (before, now) -> now.isEmpty() ? before : now);
         }, () -> ended).toBuilder().setPass(number).build();
         finished.forEach((scope, cursor) -> {
-            if (swept.contains(scope)) {
-                merge(scope, cursor.isEmpty() && due.containsKey(scope) ? due.get(scope).getCursor() : cursor, sweepAt);
+            if (swept.containsKey(scope)) {
+                merge(scope, cursor.isEmpty() && due.containsKey(scope) ? due.get(scope).getCursor() : cursor,
+                        swept.get(scope));
             } else if (!cursor.isEmpty()) {
                 merge(scope, cursor, null);
             }
@@ -364,6 +416,47 @@ public final class WatchStream implements StreamObserver<WatchChangesRequest> {
             merge(cursor.getScope(), cursor.getCursor(), null);
         }
         send(ExtractEvent.newBuilder().setPassCompleted(completed).build());
+    }
+
+    /**
+     * What the source is given for a pass: the entries with a cursor, and of
+     * each scope whose sweep goes on the sweep's cursor, beside the scope's
+     * cursor unless the sweep is a full one.
+     */
+    private List<ScopeCursor> since(Map<EntityRef, Sweep> goingOn) {
+        Map<EntityRef, ScopeCursor> since = new LinkedHashMap<>();
+        cursors.forEach((scope, entry) -> {
+            if (!entry.getCursor().isEmpty()) {
+                since.put(scope, entry);
+            }
+        });
+        goingOn.forEach((scope, sweep) -> {
+            ScopeCursor.Builder entry = sweep.fullSweepAt() == null && since.containsKey(scope)
+                    ? since.get(scope).toBuilder() : ScopeCursor.newBuilder();
+            if (!scope.equals(EntityRef.getDefaultInstance())) {
+                entry.setScope(scope);
+            }
+            since.put(scope, entry.setSweepCursor(sweep.cursor()).build());
+        });
+        return List.copyOf(since.values());
+    }
+
+    /**
+     * The time a marker is sent with: of a full sweep that went on, the time
+     * it began with; of one that went on with nothing else held of its scope,
+     * the pass's or the marker's {@code started_at} when that is earlier;
+     * null for a marker sent with none.
+     */
+    private static Timestamp fullSweepAt(ScopeCompletedOrBuilder marker, Sweep sweep, boolean notDue,
+            Timestamp sweepAt) {
+        if (sweep != null && sweep.fullSweepAt() != null) {
+            return sweep.fullSweepAt();
+        }
+        if (sweep != null && !sweep.held()) {
+            return marker.hasStartedAt() && instant(marker.getStartedAt()).isBefore(instant(sweepAt))
+                    ? marker.getStartedAt() : sweepAt;
+        }
+        return marker.getReswept() || sweep == null && !notDue ? sweepAt : null;
     }
 
     /**
