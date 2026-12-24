@@ -35,10 +35,13 @@ jobs:
           python3 scripts/prepare-ci-gradle-home.py "${GRADLE_USER_HOME:-$HOME/.gradle}" "$task_gradle_home"
           echo "GRADLE_USER_HOME=$task_gradle_home" >> "$GITHUB_ENV"
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '25'
+          verify-signature: true
+          # Without a dependency cache, v6 keeps no copy of the JDK unless told to.
+          cache-jdk: true
 
       - name: Full build and test suite
         run: ./gradlew build --no-daemon --console=plain --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx1g -XX:ActiveProcessorCount=2'
