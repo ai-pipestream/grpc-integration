@@ -39,7 +39,7 @@ public interface RunStore extends AutoCloseable {
     /**
      * Stores a run, replacing the one of the same id.
      *
-     * @param run the run; its last_sequence is not stored
+     * @param run the run; its first_sequence and last_sequence are not stored
      */
     void put(Run run);
 
@@ -47,14 +47,14 @@ public interface RunStore extends AutoCloseable {
      * Reads a run.
      *
      * @param runId the run
-     * @return the run with last_sequence set from its log, or empty
+     * @return the run with first_sequence and last_sequence set from its log, or empty
      */
     Optional<Run> get(String runId);
 
     /**
      * Reads every run.
      *
-     * @return the runs, newest first, last_sequence set from their logs
+     * @return the runs, newest first, first_sequence and last_sequence set from their logs
      */
     List<Run> all();
 
@@ -76,6 +76,14 @@ public interface RunStore extends AutoCloseable {
      * @return the frames in sequence order
      */
     List<WatchRunResponse> after(String runId, long afterSequence, int limit);
+
+    /**
+     * Removes the oldest frames of a run's log. The newest frame stays, whatever is asked.
+     *
+     * @param runId the run
+     * @param throughSequence the frames with this sequence or a smaller one are removed
+     */
+    void prune(String runId, long throughSequence);
 
     /**
      * Keeps where a pass began, with no markers, in place of what was kept

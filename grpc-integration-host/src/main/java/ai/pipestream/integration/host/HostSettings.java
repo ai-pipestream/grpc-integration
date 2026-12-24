@@ -1,5 +1,6 @@
 package ai.pipestream.integration.host;
 
+import ai.pipestream.integration.entity.EntityGrpcService;
 import ai.pipestream.integration.ledger.Ledger;
 import ai.pipestream.server.GrpcTransport;
 import java.util.Map;
@@ -13,12 +14,13 @@ import java.util.Objects;
  * @param ledgerBatchSize the most rows the ledger reads or changes before it serves the next call that waits
  * @param catalogJdbcUrl the catalog's {@code jdbc:sqlite:} URL, or empty to keep the catalog in memory
  * @param runJdbcUrl the runs' {@code jdbc:sqlite:} URL, or empty to keep the runs and their logs in memory
+ * @param runLogFrames the newest frames each run's log always keeps; older ones are pruned
  * @param payloadJdbcUrl the payload store's {@code jdbc:sqlite:} URL, or empty to keep the envelopes in memory
  * @param secretKey the base64 AES-256 key the catalog seals stored secrets with
  * @param transport builds and secures the process's gRPC server and its channels to connectors, hooks and sinks
  */
 public record HostSettings(int port, String ledgerJdbcUrl, int ledgerBatchSize, String catalogJdbcUrl,
-        String runJdbcUrl, String payloadJdbcUrl, String secretKey, GrpcTransport transport) {
+        String runJdbcUrl, int runLogFrames, String payloadJdbcUrl, String secretKey, GrpcTransport transport) {
 
     /** Environment variable for the gRPC listen port. */
     public static final String ENV_GRPC_PORT = "INTEGRATION_GRPC_PORT";
@@ -30,6 +32,8 @@ public record HostSettings(int port, String ledgerJdbcUrl, int ledgerBatchSize, 
     public static final String ENV_CATALOG_JDBC_URL = "INTEGRATION_CATALOG_JDBC_URL";
     /** Environment variable for the runs' {@code jdbc:sqlite:} URL. */
     public static final String ENV_RUN_JDBC_URL = "INTEGRATION_RUN_JDBC_URL";
+    /** Environment variable for the newest frames each run's log always keeps. */
+    public static final String ENV_RUN_LOG_FRAMES = "INTEGRATION_RUN_LOG_FRAMES";
     /** Environment variable for the payload store's {@code jdbc:sqlite:} URL. */
     public static final String ENV_PAYLOAD_JDBC_URL = "INTEGRATION_PAYLOAD_JDBC_URL";
     /** Environment variable for the base64 AES-256 key that seals the catalog's secrets. */
@@ -38,12 +42,14 @@ public record HostSettings(int port, String ledgerJdbcUrl, int ledgerBatchSize, 
     public static final int DEFAULT_GRPC_PORT = 9098;
     /** Rows the ledger reads or changes at a time when {@link #ENV_LEDGER_BATCH_SIZE} is unset. */
     public static final int DEFAULT_LEDGER_BATCH_SIZE = Ledger.DEFAULT_BATCH_SIZE;
+    /** Frames each run's log keeps when {@link #ENV_RUN_LOG_FRAMES} is unset. */
+    public static final int DEFAULT_RUN_LOG_FRAMES = EntityGrpcService.DEFAULT_RUN_LOG_FRAMES;
 
     /**
      * Checks the settings.
      *
-     * @throws IllegalArgumentException when the port is out of range, the batch size is less than 1 or the
-     *     key is blank
+     * @throws IllegalArgumentException when the port is out of range, the batch size or the frames kept are
+     *     less than 1, or the key is blank
      */
     public HostSettings {
         Objects.requireNonNull(ledgerJdbcUrl, "ledgerJdbcUrl");
@@ -57,6 +63,9 @@ public record HostSettings(int port, String ledgerJdbcUrl, int ledgerBatchSize, 
         }
         if (ledgerBatchSize < 1) {
             throw new IllegalArgumentException(ENV_LEDGER_BATCH_SIZE + " must be at least 1");
+        }
+        if (runLogFrames < 1) {
+            throw new IllegalArgumentException(ENV_RUN_LOG_FRAMES + " must be at least 1");
         }
         if (secretKey.isBlank()) {
             throw new IllegalArgumentException(ENV_SECRET_KEY
@@ -76,6 +85,7 @@ public record HostSettings(int port, String ledgerJdbcUrl, int ledgerBatchSize, 
                 env.getOrDefault(ENV_LEDGER_JDBC_URL, "").strip(),
                 number(env, ENV_LEDGER_BATCH_SIZE, DEFAULT_LEDGER_BATCH_SIZE),
                 env.getOrDefault(ENV_CATALOG_JDBC_URL, "").strip(), env.getOrDefault(ENV_RUN_JDBC_URL, "").strip(),
+                number(env, ENV_RUN_LOG_FRAMES, DEFAULT_RUN_LOG_FRAMES),
                 env.getOrDefault(ENV_PAYLOAD_JDBC_URL, "").strip(), env.getOrDefault(ENV_SECRET_KEY, ""),
                 GrpcTransport.from(env));
     }
@@ -95,12 +105,12 @@ public record HostSettings(int port, String ledgerJdbcUrl, int ledgerBatchSize, 
     /**
      * The settings with every secret left out.
      *
-     * @return port, store URLs, batch size and transport
+     * @return port, store URLs, batch size, frames kept and transport
      */
     @Override
     public String toString() {
         return "HostSettings[port=" + port + ", ledgerJdbcUrl=" + ledgerJdbcUrl + ", ledgerBatchSize="
-                + ledgerBatchSize + ", catalogJdbcUrl=" + catalogJdbcUrl + ", runJdbcUrl=" + runJdbcUrl
+                + ledgerBatchSize + ", catalogJdbcUrl=" + catalogJdbcUrl + ", runJdbcUrl=" + runJdbcUrl + ", runLogFrames=" + runLogFrames
                 + ", payloadJdbcUrl=" + payloadJdbcUrl + ", transport=" + transport + "]";
     }
 }

@@ -84,7 +84,8 @@ final class CoreFixture implements AutoCloseable {
      */
     CoreFixture(BindableService connectorService, Message secrets, java.time.Duration hookTimeout)
             throws IOException, SQLException {
-        this(connectorService, secrets, hookTimeout, null, Ledger.DEFAULT_BATCH_SIZE);
+        this(connectorService, secrets, hookTimeout, null, Ledger.DEFAULT_BATCH_SIZE,
+                EntityGrpcService.DEFAULT_RUN_LOG_FRAMES);
     }
 
     /**
@@ -95,7 +96,20 @@ final class CoreFixture implements AutoCloseable {
      */
     CoreFixture(BindableService connectorService, int ledgerBatchSize) throws IOException, SQLException {
         this(connectorService, Timestamp.getDefaultInstance(), java.time.Duration.ofSeconds(5), null,
-                ledgerBatchSize);
+                ledgerBatchSize, EntityGrpcService.DEFAULT_RUN_LOG_FRAMES);
+    }
+
+    /**
+     * Starts the core around a connector with run logs that are pruned.
+     *
+     * @param connectorService the connector under test
+     * @param runLogFrames the newest frames each run's log keeps
+     * @return the core
+     */
+    static CoreFixture pruning(BindableService connectorService, int runLogFrames)
+            throws IOException, SQLException {
+        return new CoreFixture(connectorService, Timestamp.getDefaultInstance(), java.time.Duration.ofSeconds(5),
+                null, Ledger.DEFAULT_BATCH_SIZE, runLogFrames);
     }
 
     /**
@@ -106,11 +120,11 @@ final class CoreFixture implements AutoCloseable {
      */
     CoreFixture(BindableService connectorService, GrpcTransport transport) throws IOException, SQLException {
         this(connectorService, Timestamp.getDefaultInstance(), java.time.Duration.ofSeconds(5), transport,
-                Ledger.DEFAULT_BATCH_SIZE);
+                Ledger.DEFAULT_BATCH_SIZE, EntityGrpcService.DEFAULT_RUN_LOG_FRAMES);
     }
 
     private CoreFixture(BindableService connectorService, Message secrets, java.time.Duration hookTimeout,
-            GrpcTransport transport, int ledgerBatchSize) throws IOException, SQLException {
+            GrpcTransport transport, int ledgerBatchSize, int runLogFrames) throws IOException, SQLException {
         String ledgerName = InProcessServerBuilder.generateName();
         store = new Ledger(ledgerBatchSize);
         ledgerServer = InProcessServerBuilder.forName(ledgerName).executor(executor)
@@ -139,7 +153,7 @@ final class CoreFixture implements AutoCloseable {
                 .setConnectionId(CONNECTION).setConnectorId("fake").setDisplayName("One")
                 .setSettings(Any.pack(Duration.newBuilder().setSeconds(30).build()))
                 .setSecrets(Any.pack(secrets))).build());
-        service = new EntityGrpcService(catalog, ledgerChannel, runs, payloads, endpoints, hookTimeout);
+        service = new EntityGrpcService(catalog, ledgerChannel, runs, runLogFrames, payloads, endpoints, hookTimeout);
         String name = InProcessServerBuilder.generateName();
         server = InProcessServerBuilder.forName(name).executor(executor)
                 .addService(ServerInterceptors.intercept(service, new HookChain())).build().start();

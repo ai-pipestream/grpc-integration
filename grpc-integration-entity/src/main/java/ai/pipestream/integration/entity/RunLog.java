@@ -6,30 +6,43 @@ import ai.pipestream.integration.v1.WatchRunRequest;
 import ai.pipestream.integration.v1.WatchRunResponse;
 import io.grpc.Context;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 
 /**
  * The event logs of the runs: frames are appended to the store and the
  * watchers of a run are woken, so {@code WatchRun} replays a log and then
- * follows it until the run's terminal frame.
+ * follows it until the run's terminal frame. A log keeps at least its newest
+ * frames, as many as it is told to; the older ones are pruned a batch at a
+ * time as frames are appended, and a watcher that would miss one is refused.
  */
 final class RunLog {
 
     private static final int PAGE = 256;
     private static final long WAIT_MILLIS = 500;
+    private static final int MOST_PRUNED_AT_ONCE = 1000;
 
     private final RunStore store;
+    private final int frames;
+    private final int pruned;
     private final Object appended = new Object();
 
     /**
      * Creates the log over a store.
      *
      * @param store where the runs and their frames are kept
+     * @param frames the newest frames each log always keeps, from 1
      */
-    RunLog(RunStore store) {
+    RunLog(RunStore store, int frames) {
+        if (frames < 1) {
+            throw new IllegalArgumentException("a run's log must keep at least 1 frame");
+        }
         this.store = store;
+        this.frames = frames;
+        this.pruned = Math.clamp(frames / 10, 1, MOST_PRUNED_AT_ONCE);
     }
 
     /**
@@ -42,7 +55,8 @@ final class RunLog {
     }
 
     /**
-     * Appends a frame to a run's log and wakes its watchers.
+     * Appends a frame to a run's log, prunes the log when a batch of its
+     * frames is past what it keeps, and wakes its watchers.
      *
      * @param runId the run
      * @param frame the frame; the sequence is assigned
@@ -50,6 +64,9 @@ final class RunLog {
      */
     WatchRunResponse append(String runId, WatchRunResponse.Builder frame) {
         WatchRunResponse logged = store.append(runId, frame.build());
+        if (logged.getSequence() > frames && logged.getSequence() % pruned == 0) {
+            store.prune(runId, logged.getSequence() - frames);
+        }
         synchronized (appended) {
             appended.notifyAll();
         }
@@ -58,19 +75,23 @@ final class RunLog {
 
     /**
      * Streams a run's log from the asked position until its terminal frame,
-     * or until the caller cancels.
+     * or until the caller cancels. Position 0 is the oldest frame kept.
      *
      * @param request the run and where to start
      * @param runs reads a run as it stands
      * @param observer the call; completed after the terminal frame
+     * @throws io.grpc.StatusRuntimeException OUT_OF_RANGE / RUN_LOG_PRUNED when the next frame was pruned
      */
     void watch(WatchRunRequest request, Function<String, Run> runs, StreamObserver<WatchRunResponse> observer) {
         Run run = runs.apply(request.getRunId());
         long sequence = request.getLiveOnly() ? run.getLastSequence() : request.getAfterSequence();
         Context context = Context.current();
         while (!context.isCancelled()) {
-            List<WatchRunResponse> frames = store.after(run.getRunId(), sequence, PAGE);
-            for (WatchRunResponse frame : frames) {
+            List<WatchRunResponse> next = store.after(run.getRunId(), sequence, PAGE);
+            for (WatchRunResponse frame : next) {
+                if (sequence > 0 && frame.getSequence() != sequence + 1) {
+                    throw pruned(runs.apply(run.getRunId()));
+                }
                 observer.onNext(frame);
                 sequence = frame.getSequence();
                 if (frame.hasCompleted()) {
@@ -78,7 +99,7 @@ final class RunLog {
                     return;
                 }
             }
-            if (frames.isEmpty()) {
+            if (next.isEmpty()) {
                 Run now = runs.apply(run.getRunId());
                 if (now.getState() != RunState.RUN_STATE_RUNNING && sequence >= now.getLastSequence()) {
                     observer.onCompleted();
@@ -87,6 +108,12 @@ final class RunLog {
                 await();
             }
         }
+    }
+
+    private static StatusRuntimeException pruned(Run run) {
+        return EntityErrors.reasoned(Status.Code.OUT_OF_RANGE, EntityErrors.RUN_LOG_PRUNED, "the log of run "
+                + run.getRunId() + " starts at frame " + run.getFirstSequence(),
+                Map.of("first_sequence", Long.toString(run.getFirstSequence())));
     }
 
     private void await() {

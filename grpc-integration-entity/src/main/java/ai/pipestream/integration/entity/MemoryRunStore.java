@@ -9,6 +9,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 
 /** A {@link RunStore} in memory; nothing outlives the process. */
 final class MemoryRunStore implements RunStore {
@@ -20,12 +21,12 @@ final class MemoryRunStore implements RunStore {
             .thenComparing(Run::getRunId).reversed();
 
     private final Map<String, Run> runs = new HashMap<>();
-    private final Map<String, List<WatchRunResponse>> logs = new HashMap<>();
+    private final Map<String, TreeMap<Long, WatchRunResponse>> logs = new HashMap<>();
     private final Map<String, Pass> passes = new HashMap<>();
 
     @Override
     public synchronized void put(Run run) {
-        runs.put(run.getRunId(), run.toBuilder().clearLastSequence().build());
+        runs.put(run.getRunId(), run.toBuilder().clearFirstSequence().clearLastSequence().build());
     }
 
     @Override
@@ -44,22 +45,31 @@ final class MemoryRunStore implements RunStore {
     }
 
     private Run withSequence(Run run) {
-        return run.toBuilder().setLastSequence(logs.getOrDefault(run.getRunId(), List.of()).size()).build();
+        TreeMap<Long, WatchRunResponse> log = logs.get(run.getRunId());
+        return run.toBuilder().setFirstSequence(log == null ? 1 : log.firstKey())
+                .setLastSequence(log == null ? 0 : log.lastKey()).build();
     }
 
     @Override
     public synchronized WatchRunResponse append(String runId, WatchRunResponse frame) {
-        List<WatchRunResponse> log = logs.computeIfAbsent(runId, id -> new ArrayList<>());
-        WatchRunResponse logged = frame.toBuilder().setSequence(log.size() + 1L).build();
-        log.add(logged);
+        TreeMap<Long, WatchRunResponse> log = logs.computeIfAbsent(runId, id -> new TreeMap<>());
+        WatchRunResponse logged = frame.toBuilder().setSequence(log.isEmpty() ? 1 : log.lastKey() + 1).build();
+        log.put(logged.getSequence(), logged);
         return logged;
     }
 
     @Override
     public synchronized List<WatchRunResponse> after(String runId, long afterSequence, int limit) {
-        List<WatchRunResponse> log = logs.getOrDefault(runId, List.of());
-        int from = (int) Math.min(Math.max(afterSequence, 0), log.size());
-        return List.copyOf(log.subList(from, Math.min(log.size(), from + limit)));
+        TreeMap<Long, WatchRunResponse> log = logs.get(runId);
+        return log == null ? List.of() : log.tailMap(afterSequence, false).values().stream().limit(limit).toList();
+    }
+
+    @Override
+    public synchronized void prune(String runId, long throughSequence) {
+        TreeMap<Long, WatchRunResponse> log = logs.get(runId);
+        if (log != null) {
+            log.headMap(Math.min(throughSequence, log.lastKey() - 1), true).clear();
+        }
     }
 
     @Override

@@ -172,16 +172,16 @@ final class Runs implements AutoCloseable {
         return all;
     }
 
-    /** The run as it stands; an active run's state and last sequence are read together under its lock. */
+    /** The run as it stands; an active run's state and the ends of its log are read together under its lock. */
     private Run withActive(Run stored) {
         ActiveRun running = active.get(stored.getRunId());
         if (running == null) {
             return stored;
         }
         synchronized (running) {
-            long lastSequence = store.get(stored.getRunId()).map(Run::getLastSequence)
-                    .orElse(stored.getLastSequence());
-            return running.snapshot().toBuilder().setLastSequence(lastSequence).build();
+            Run logged = store.get(stored.getRunId()).orElse(stored);
+            return running.snapshot().toBuilder().setFirstSequence(logged.getFirstSequence())
+                    .setLastSequence(logged.getLastSequence()).build();
         }
     }
 

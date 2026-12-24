@@ -83,7 +83,7 @@ final class SqliteRunStore implements RunStore {
                 ON CONFLICT (run_id) DO UPDATE SET payload = excluded.payload
                 """)) {
             statement.setString(1, run.getRunId());
-            statement.setBytes(2, run.toBuilder().clearLastSequence().build().toByteArray());
+            statement.setBytes(2, run.toBuilder().clearFirstSequence().clearLastSequence().build().toByteArray());
             statement.executeUpdate();
         } catch (SQLException e) {
             throw failed("write a run", e);
@@ -123,12 +123,18 @@ final class SqliteRunStore implements RunStore {
     }
 
     private Run withSequence(Run run) {
-        return run.toBuilder().setLastSequence(last(run.getRunId())).build();
+        return run.toBuilder().setFirstSequence(Math.max(1, end("MIN", run.getRunId())))
+                .setLastSequence(last(run.getRunId())).build();
     }
 
     private long last(String runId) {
+        return end("MAX", runId);
+    }
+
+    /** The first (MIN) or last (MAX) sequence of a run's log; 0 when it holds no frame. */
+    private long end(String of, String runId) {
         try (PreparedStatement statement = db.prepareStatement(
-                "SELECT COALESCE(MAX(seq), 0) FROM run_frames WHERE run_id = ?")) {
+                "SELECT COALESCE(" + of + "(seq), 0) FROM run_frames WHERE run_id = ?")) {
             statement.setString(1, runId);
             try (ResultSet result = statement.executeQuery()) {
                 result.next();
@@ -170,6 +176,18 @@ final class SqliteRunStore implements RunStore {
             }
         } catch (SQLException | InvalidProtocolBufferException e) {
             throw failed("read a run's log", e);
+        }
+    }
+
+    @Override
+    public synchronized void prune(String runId, long throughSequence) {
+        try (PreparedStatement statement = db.prepareStatement(
+                "DELETE FROM run_frames WHERE run_id = ? AND seq <= ?")) {
+            statement.setString(1, runId);
+            statement.setLong(2, Math.min(throughSequence, last(runId) - 1));
+            statement.executeUpdate();
+        } catch (SQLException e) {
+            throw failed("prune a run's log", e);
         }
     }
 

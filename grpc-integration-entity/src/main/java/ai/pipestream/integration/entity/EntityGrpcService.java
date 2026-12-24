@@ -102,6 +102,9 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     /** Deadline of a hook that names no timeout of its own. */
     public static final Duration DEFAULT_HOOK_TIMEOUT = Duration.ofSeconds(30);
 
+    /** The newest frames a run's log keeps when no number is given. */
+    public static final int DEFAULT_RUN_LOG_FRAMES = 1_000_000;
+
     /** The actions one rpc runs for every kind, with that rpc. */
     private static final Map<Action, MethodDescriptor<?, ?>> SERVED = Map.of(
             Action.ACTION_PROBE, EntityServiceGrpc.getProbeConnectionMethod(),
@@ -137,12 +140,13 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
      * @param catalog the catalog the connections, connectors and hooks come from
      * @param ledger a channel serving {@code LedgerService} and {@code LedgerWriteService}
      * @param runs where the runs and their logs are kept; closed by the caller
+     * @param runLogFrames the newest frames each run's log always keeps; older ones are pruned
      * @param payloads where the envelopes of the rows written are kept; closed by the caller
      * @param endpoints gives a channel for a connector's, a hook's or a sink's gRPC target
      * @param hookTimeout the deadline of a hook that names no timeout of its own
      */
-    public EntityGrpcService(Catalog catalog, Channel ledger, RunStore runs, PayloadStore payloads,
-            Function<String, ManagedChannel> endpoints, Duration hookTimeout) {
+    public EntityGrpcService(Catalog catalog, Channel ledger, RunStore runs, int runLogFrames,
+            PayloadStore payloads, Function<String, ManagedChannel> endpoints, Duration hookTimeout) {
         this.catalog = catalog;
         this.connectors = new Connectors(catalog, endpoints);
         this.hooks = new PreHooks(catalog, connectors::channel, hookTimeout);
@@ -156,7 +160,7 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         this.lineage = new LineageWalk(LedgerServiceGrpc.newBlockingStub(ledger));
         this.contentReads = new ContentReads(connectors, recorder, payloads,
                 LedgerServiceGrpc.newBlockingStub(ledger), lineage);
-        this.runLog = new RunLog(runs);
+        this.runLog = new RunLog(runs, runLogFrames);
         AccessRefresh accessRefresh = new AccessRefresh(catalog, LedgerWriteServiceGrpc.newBlockingStub(ledger));
         this.runs = new Runs(connectors, hooks, postHooks, recorder, LedgerWriteServiceGrpc.newBlockingStub(ledger),
                 LedgerServiceGrpc.newBlockingStub(ledger), LedgerServiceGrpc.newStub(ledger), runLog, accessRefresh);

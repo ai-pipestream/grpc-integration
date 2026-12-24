@@ -124,6 +124,9 @@ option java_package = "ai.pipestream.integration.v1";
 //                                           metadata: run_id
 //   ACTION_UNSUPPORTED UNIMPLEMENTED        the connector has no change feed
 //                                           or no such custom action
+//   RUN_LOG_PRUNED     OUT_OF_RANGE         WatchRun from a frame the log no
+//                                           longer holds; metadata:
+//                                           first_sequence
 //
 // No payload or content size cap is part of this contract. Fetch and
 // ReadContent stream bytes of any length; a server-side ceiling, if any, is
@@ -254,6 +257,9 @@ message Run {
   // BeginPassResponse.position of the pass in progress (EXTRACT: of the
   // run's one pass). Reconcile and the checkpoint merge use it.
   int64 begin_position = 18;
+  // Sequence of the oldest frame the run's event log still holds; 1 while
+  // none was pruned.
+  int64 first_sequence = 19;
 }
 
 // WATCH runs: one pass was recorded. Sent after the connector's
@@ -374,8 +380,9 @@ service EntityService {
   // Runs, newest first, paginated.
   rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
 
-  // Stream a run's events from its start until its terminal frame. May be
-  // called while the run is in progress or after it finished.
+  // Stream a run's events, from the oldest frame its log holds or from a
+  // given one, until its terminal frame. May be called while the run is in
+  // progress or after it finished.
   rpc WatchRun(WatchRunRequest) returns (stream WatchRunResponse);
 
   // Cancel a running run. The checkpoint keeps the cursors merged so far,
@@ -621,12 +628,15 @@ message ListRunsResponse {
 // sent, so a watch after a core restart is the same as a replay: the stream
 // resumes from after_sequence and, for a run still in progress, continues
 // live. A run interrupted by a restart opens its connector stream again
-// (see the top of this file) and appends to the same log. Log retention is
-// implementation config.
+// (see the top of this file) and appends to the same log. The core prunes
+// the oldest frames of a log by its retention configuration;
+// Run.first_sequence is the oldest one kept.
 message WatchRunRequest {
   // The run.
   string run_id = 1;
-  // Replay frames with sequence greater than this; 0 = from the first frame.
+  // Replay frames with sequence greater than this; 0 = from the oldest
+  // frame kept. A larger value that leaves out frames already pruned (less
+  // than Run.first_sequence - 1) is OUT_OF_RANGE / RUN_LOG_PRUNED.
   int64 after_sequence = 2;
   // When true, nothing is replayed: the stream starts with the next frame
   // the run logs. For tailing a watch run without reading its history.

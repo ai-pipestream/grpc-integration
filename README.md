@@ -405,6 +405,7 @@ INTEGRATION_LEDGER_JDBC_URL=jdbc:sqlite:/data/ledger.db     # unset: in memory
 INTEGRATION_LEDGER_BATCH_SIZE=500                           # default 500
 INTEGRATION_CATALOG_JDBC_URL=jdbc:sqlite:/data/catalog.db   # unset: in memory
 INTEGRATION_RUN_JDBC_URL=jdbc:sqlite:/data/runs.db          # unset: in memory
+INTEGRATION_RUN_LOG_FRAMES=1000000                          # default 1000000
 INTEGRATION_PAYLOAD_JDBC_URL=jdbc:sqlite:/data/payloads.db  # unset: in memory
 INTEGRATION_SECRET_KEY=<32 random bytes, base64>            # required
 GRPC_TLS_CERT_FILE=tls/core.pem                             # required, with the key (see Transport security)
@@ -424,11 +425,16 @@ while other calls to it wait. It is also the page size of `ListAssets` and
 `ListAssetRevisions` when a request names none, and the largest page of
 `ListUndelivered`.
 
+`INTEGRATION_RUN_LOG_FRAMES` is how many of its newest frames each run's log
+always keeps. Older ones are pruned as the run logs more: `Run.first_sequence`
+is the oldest frame left, and a `WatchRun` from before it is refused with
+OUT_OF_RANGE / `RUN_LOG_PRUNED`.
+
 The catalog seals the secrets of connections and sink bindings with
 `INTEGRATION_SECRET_KEY` (AES-256-GCM); it never returns them. The process
 does not start without the key, or with a port that is not a whole number
-from 0 to 65535, or with a ledger batch size that is not a whole number of 1
-or more, or with a transport setting it cannot use.
+from 0 to 65535, or with a ledger batch size or a number of run log frames
+that is not a whole number of 1 or more, or with a transport setting it cannot use.
 
 ## MCP (Streamable HTTP)
 
