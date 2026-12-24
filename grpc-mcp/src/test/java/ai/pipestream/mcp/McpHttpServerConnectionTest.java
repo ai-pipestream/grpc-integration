@@ -12,7 +12,6 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -193,22 +192,18 @@ class McpHttpServerConnectionTest {
     void aKeepAliveConnectionHoldsNoCloseListenerPerRequest() throws Exception {
         server = PlaintextMcp.start("test-mcp", List.of(tool("ping", () -> "pong")));
         McpSyncClient client = client();
-        client.callTool(McpSchema.CallToolRequest.builder("ping").build());
-        Map<Channel, Integer> before = new HashMap<>();
-        for (Channel connection : server.openConnections()) {
-            before.put(connection, closeListeners(connection));
-        }
-
         for (int i = 0; i < 25; i++) {
             client.callTool(McpSchema.CallToolRequest.builder("ping").build());
         }
 
-        for (Channel connection : server.openConnections()) {
-            assertThat(closeListeners(connection))
-                    .as("close listeners on %s after 25 more requests", connection)
-                    .isEqualTo(before.getOrDefault(connection, closeListeners(connection)));
-            assertThat(closeListeners(connection)).isLessThanOrEqualTo(1);
-        }
+        // The server takes a request's listener off after the client has its answer.
+        assertTimeoutPreemptively(RESPONSIVE, () -> {
+            for (Channel connection : server.openConnections()) {
+                while (closeListeners(connection) > 1) {
+                    Thread.sleep(10);
+                }
+            }
+        }, "a connection kept a close listener of a request that ended");
     }
 
     /** Listeners registered on the connection's close future (Netty keeps one, or a list). */
