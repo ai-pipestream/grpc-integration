@@ -6,6 +6,7 @@ import ai.pipestream.integration.v1.Checkpoint;
 import ai.pipestream.integration.v1.DeliveryAck;
 import ai.pipestream.integration.v1.DocumentAccession;
 import ai.pipestream.integration.v1.EntityRef;
+import ai.pipestream.integration.v1.HookResult;
 import ai.pipestream.integration.v1.HookRun;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.ScopeCursor;
@@ -24,6 +25,7 @@ import static ai.pipestream.integration.ledger.LedgerFixtures.delete;
 import static ai.pipestream.integration.ledger.LedgerFixtures.derived;
 import static ai.pipestream.integration.ledger.LedgerFixtures.reconcile;
 import static ai.pipestream.integration.ledger.LedgerFixtures.ref;
+import static ai.pipestream.integration.ledger.LedgerFixtures.stored;
 import static ai.pipestream.integration.ledger.LedgerFixtures.time;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -84,7 +86,8 @@ class SqliteLedgerRestartTest {
                 .setAccession(DocumentAccession.newBuilder().setDocId("doc-1").setRevision(1))
                 .build()), "");
         ledger.recordDelivery(OTHER, "b1", row(OTHER).getRowVersion(), Optional.empty(), "refused");
-        ledger.recordHookRun(PAGE, HookRun.newBuilder().setHookId("parse").setHookVersion("1")
+        ledger.recordHookRun(PAGE, HookRun.newBuilder().setResult(HookResult.HOOK_RESULT_COMPLETED)
+                .setHookId("parse").setHookVersion("1")
                 .setRevisionId("2").build(), 0);
         delete(ledger, OTHER, "run-2", "", Optional.of(time(300)));
         Checkpoint checkpoint = ledger.putCheckpoint(Checkpoint.newBuilder()
@@ -107,7 +110,7 @@ class SqliteLedgerRestartTest {
         assertThat(row(PAGE).getHookRunsList()).extracting(HookRun::getHookId)
                 .containsExactly("parse");
         assertThat(row(OTHER).getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_DELETED);
-        assertThat(ledger.checkpoint("c1")).isEqualTo(checkpoint);
+        assertThat(stored(ledger)).isEqualTo(checkpoint);
         assertThat(due("b1", false)).isEqualTo(due).contains(PAGE).doesNotContain(OTHER);
         assertThat(ledger.takePosition()).isEqualTo(last + 1);
     }
@@ -154,7 +157,8 @@ class SqliteLedgerRestartTest {
         Ledger.Recorded late = ledger.record(asset(PAGE, "1").setObservedAt(time(100)).build(),
                 Optional.empty());
         Ledger.HookRecorded startedBeforeTheDelete = ledger.recordHookRun(PAGE,
-                HookRun.newBuilder().setHookId("parse").setRevisionId("3").build(), 0);
+                HookRun.newBuilder().setResult(HookResult.HOOK_RESULT_COMPLETED)
+                        .setHookId("parse").setRevisionId("3").build(), 0);
 
         assertThat(late.late()).isTrue();
         assertThat(row(PAGE).getRevisionId()).isEqualTo("3");

@@ -41,8 +41,8 @@ class LedgerUndeliveredTest {
         }
 
         @Override
-        public List<Versioned> versions(String connectionId, long rowVersion, Set<String> kinds, int limit) {
-            List<Versioned> page = super.versions(connectionId, rowVersion, kinds, limit);
+        public List<Positioned> versions(String connectionId, long rowVersion, Set<String> kinds, int limit) {
+            List<Positioned> page = super.versions(connectionId, rowVersion, kinds, limit);
             examined += page.size();
             largestPage = Math.max(largestPage, page.size());
             return page;
@@ -108,7 +108,7 @@ class LedgerUndeliveredTest {
     }
 
     private long mark(String bindingId) {
-        return store.atomic(() -> store.deliveryMark(bindingId, "c1")).position();
+        return store.atomic(() -> store.mark("binding:" + bindingId, "c1")).position();
     }
 
     @Test
@@ -225,9 +225,9 @@ class LedgerUndeliveredTest {
         acked(page, "b1");
 
         assertThat(due("b1", List.of("page"), 0, false)).isEmpty();
-        assertThat(store.atomic(() -> store.deliveryMark("b1", "c1")).position()).isEqualTo(user.getRowVersion());
+        assertThat(store.atomic(() -> store.mark("binding:b1", "c1")).position()).isEqualTo(user.getRowVersion());
         assertThat(store.atomic(() -> store.versions("c1", 0, Set.of("page"), 10)))
-                .extracting(LedgerStore.Versioned::row).containsExactly(ledger.get(page.getRef()).orElseThrow(), null);
+                .extracting(LedgerStore.Positioned::row).containsExactly(ledger.get(page.getRef()).orElseThrow(), null);
     }
 
     @Test

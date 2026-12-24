@@ -1,11 +1,14 @@
 package ai.pipestream.integration.entity;
 
+import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.Run;
 import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.WatchRunResponse;
 import java.sql.SQLException;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Where runs, their event logs and what each pass listed in full are kept: in
@@ -22,7 +25,17 @@ public interface RunStore extends AutoCloseable {
      * @param beginPosition BeginPassResponse.position of the pass
      * @param markers the scope markers the pass sent so far, in order
      */
-    record Pass(String passRunId, String connectionId, long beginPosition, List<ScopeCompleted> markers) {
+    record Pass(String passRunId, String connectionId, long beginPosition, List<Marker> markers) {
+    }
+
+    /**
+     * A scope marker of a pass.
+     *
+     * @param completed the marker as the connector sent it
+     * @param beginPosition BeginPassResponse.position of the pass the
+     *     scope's sweep began in
+     */
+    record Marker(ScopeCompleted completed, long beginPosition) {
     }
 
     /**
@@ -39,7 +52,7 @@ public interface RunStore extends AutoCloseable {
     /**
      * Stores a run, replacing the one of the same id.
      *
-     * @param run the run; its last_sequence is not stored
+     * @param run the run; its first_sequence and last_sequence are not stored
      */
     void put(Run run);
 
@@ -47,14 +60,14 @@ public interface RunStore extends AutoCloseable {
      * Reads a run.
      *
      * @param runId the run
-     * @return the run with last_sequence set from its log, or empty
+     * @return the run with first_sequence and last_sequence set from its log, or empty
      */
     Optional<Run> get(String runId);
 
     /**
      * Reads every run.
      *
-     * @return the runs, newest first, last_sequence set from their logs
+     * @return the runs, newest first, first_sequence and last_sequence set from their logs
      */
     List<Run> all();
 
@@ -78,6 +91,14 @@ public interface RunStore extends AutoCloseable {
     List<WatchRunResponse> after(String runId, long afterSequence, int limit);
 
     /**
+     * Removes the oldest frames of a run's log. The newest frame stays, whatever is asked.
+     *
+     * @param runId the run
+     * @param throughSequence the frames with this sequence or a smaller one are removed
+     */
+    void prune(String runId, long throughSequence);
+
+    /**
      * Keeps where a pass began, with no markers, in place of what was kept
      * under its id.
      *
@@ -91,9 +112,9 @@ public interface RunStore extends AutoCloseable {
      * Adds a scope marker to a pass.
      *
      * @param passRunId the pass, begun before
-     * @param marker the marker
+     * @param marker the marker, with the position its sweep began at
      */
-    void addMarker(String passRunId, ScopeCompleted marker);
+    void addMarker(String passRunId, Marker marker);
 
     /**
      * Reads what is kept of a pass.
@@ -102,6 +123,38 @@ public interface RunStore extends AutoCloseable {
      * @return the pass, or empty when none began under that id
      */
     Optional<Pass> pass(String passRunId);
+
+    /**
+     * Adds scopes whose checkpoint entries a run changed to those kept for it.
+     *
+     * @param runId the run
+     * @param scopes the scopes; the default instance stands for the connection-wide entry
+     */
+    void addMergedScopes(String runId, Collection<EntityRef> scopes);
+
+    /**
+     * Reads the scopes whose checkpoint entries a run changed.
+     *
+     * @param runId the run
+     * @return the scopes kept for it
+     */
+    Set<EntityRef> mergedScopes(String runId);
+
+    /**
+     * Adds a scope whose sweep progress a run stored to those kept for it.
+     *
+     * @param runId the run
+     * @param scope the scope; the default instance stands for the connection-level sweep
+     */
+    void addSweepingScope(String runId, EntityRef scope);
+
+    /**
+     * Reads the scopes whose sweep progress a run stored.
+     *
+     * @param runId the run
+     * @return the scopes kept for it
+     */
+    Set<EntityRef> sweepingScopes(String runId);
 
     @Override
     void close();

@@ -166,7 +166,7 @@ final class HoldingStore extends ForwardingStore {
     }
 
     @Override
-    public List<Versioned> versions(String connectionId, long rowVersion, Set<String> kinds, int limit) {
+    public List<Positioned> versions(String connectionId, long rowVersion, Set<String> kinds, int limit) {
         return counted(super.versions(connectionId, rowVersion, kinds, limit));
     }
 }

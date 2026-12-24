@@ -696,7 +696,7 @@ class MapEntityTest extends TransformTestBase {
         Mapped mapped = map(stored("page-chunks", "P1", "r1"));
         map(stored("page-chunks", "P1", "r1").setRecord(false));
 
-        core.service.deliveries().deliverDue();
+        core.service.deliveries().runDue();
 
         List<DeliverRequest> chunks = sink.received.stream().filter(request -> request.getChange().getEntity()
                 .getRef().getKind().equals("chunk")).toList();
@@ -713,7 +713,7 @@ class MapEntityTest extends TransformTestBase {
         extract(page("P1", "r2", home(section("intro", "Intro", "Hello"))));
         map(stored("page-chunks", "P1", "r2"));
         sink.received.clear();
-        core.service.deliveries().deliverDue();
+        core.service.deliveries().runDue();
 
         assertThat(sink.received.stream().filter(request -> request.getChange().getEntity().getRef().getKind()
                 .equals("chunk")).map(request -> request.getChange().getOperation() + " "

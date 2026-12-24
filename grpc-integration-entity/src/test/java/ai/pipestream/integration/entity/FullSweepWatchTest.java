@@ -263,14 +263,12 @@ class FullSweepWatchTest {
         source.passes.add(pass(pageIn("S1", "P1"), marker("S1", "a6"), marker("S2", "b4"), marker("S3", ""),
                 connectionMarker()));
         source.now.updateAndGet(now -> now.plus(twentyMinutes));
-        Run swept = until(run, read -> read.getPasses() == 4);
+        until(run, read -> read.getPasses() == 4);
 
         assertThat(source.since.get(5)).isEmpty();
         assertThat(reconciles()).containsExactly("ReconcileScope", "ReconcileScope", "ReconcileScope");
         assertThat(checkpoint()).containsExactly(entry(null, "", again), entry("S1", "a6", again),
                 entry("S2", "b4", again), entry("S3", "", again));
-        assertThat(swept.getCursorsList()).containsExactlyInAnyOrder(entry(null, "", again),
-                entry("S1", "a6", again), entry("S2", "b4", again), entry("S3", "", again));
         assertThat(deleted("P1")).isFalse();
         assertThat(deleted("P5")).as("not seen by the last sweep of S2").isTrue();
         core.stub.cancelRun(CancelRunRequest.newBuilder().setRunId(run).build());

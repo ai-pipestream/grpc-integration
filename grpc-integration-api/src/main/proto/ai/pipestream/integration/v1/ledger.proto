@@ -3,6 +3,7 @@ syntax = "proto3";
 package ai.pipestream.integration.v1;
 
 import "ai/pipestream/integration/v1/entity.proto";
+import "ai/pipestream/integration/v1/hook.proto";
 import "ai/pipestream/integration/v1/sink.proto";
 import "ai/pipestream/integration/v1/write.proto";
 import "google/protobuf/timestamp.proto";
@@ -29,14 +30,15 @@ option java_package = "ai.pipestream.integration.v1";
 // Delivery state: for each sink binding a row keeps the row_version the
 // binding last acknowledged (Asset.deliveries). What a binding has still
 // to receive is read from there, so it survives a restart of the core.
-// The last completed run of each POST hook is kept the same way
-// (Asset.hook_runs).
+// The last outcome of each POST hook is kept the same way
+// (Asset.hook_runs), and what a hook has still to run on is read from
+// there (LedgerService.ListHookDue).
 //
 // The payload of a recorded revision comes from the core's payload store
 // when it holds it, otherwise from the connector's Fetch. The core always
-// holds the current payload of ACCESS_CONTROL, PRINCIPAL and MEMBERSHIP
-// rows, and of every row a binding with resolve_access receives: resolving
-// access and delivering an access change need them.
+// holds the current payload of ACCESS_CONTROL rows: resolving access needs
+// them. Which other payloads it keeps, and for how long, is implementation
+// configuration.
 //
 // Reads are public (LedgerService). Writes are core-internal
 // (LedgerWriteService): the core serves them inside its own process and on
@@ -99,7 +101,7 @@ message SinkDelivery {
   string revision_id = 7;
 }
 
-// The last completed run of one POST hook on a row.
+// How one POST hook last ended on a row: completed, or failed for good.
 message HookRun {
   // The hook.
   string hook_id = 1;
@@ -110,8 +112,16 @@ message HookRun {
   string revision_id = 3;
   // Asset.content_revision_id it ran on.
   string content_revision_id = 4;
-  // When it completed.
-  google.protobuf.Timestamp completed_at = 5;
+  // When it ended.
+  google.protobuf.Timestamp ended_at = 5;
+  // HOOK_RESULT_COMPLETED, or HOOK_RESULT_FAILED or HOOK_RESULT_TIMED_OUT
+  // for an invocation that failed for good.
+  HookResult result = 6;
+  // Failure detail when result is not COMPLETED. Never contains secrets.
+  string error_message = 7;
+  // The invocation that ended this way and those on the same revision that
+  // passed the timeout before it, counted since the core last started.
+  int32 attempts = 8;
 }
 
 // One entity as the ledger currently knows it.
@@ -222,8 +232,8 @@ message Asset {
   // (RefreshAccess). A binding without resolve_access has nothing to
   // receive once it acknowledged a row_version not less than this.
   int64 change_position = 38;
-  // The last completed run of each POST hook on the row. Emptied when the
-  // row is deleted, so a row that comes back runs its hooks again.
+  // How each POST hook last ended on the row. Emptied when the row is
+  // deleted, so a row that comes back runs its hooks again.
   repeated HookRun hook_runs = 39;
   // The ledger position of the row's last delete; 0 = never deleted.
   int64 deleted_position = 40;
@@ -240,13 +250,15 @@ message Asset {
 message Checkpoint {
   // Connection the cursors belong to.
   string connection_id = 1;
-  // Current entry per scope: its cursor, from the last sweep of that scope
-  // that was recorded to its end and whose FAIL_ACTION POST hooks
-  // succeeded, and the time its last full sweep counts from. A stored
-  // entry holds a cursor, a time or both; a scope that has no cursor holds
-  // an empty one beside its time.
+  // Entries per scope, in order of the scope's asset_id, the
+  // connection-wide entry first: a scope's cursor, from the last sweep of
+  // it that was recorded to its end, the time its last full sweep counts
+  // from, and where a sweep of it that has sent no marker goes on. A
+  // stored entry holds at least one of the three; a scope that has no
+  // cursor holds an empty one. On a read these are the entries of one
+  // page; on a merge, the entries to merge and then those as stored.
   repeated ScopeCursor cursors = 2;
-  // Run that last merged into it.
+  // Run that last merged into it, or stored the progress of a sweep in it.
   string run_id = 3;
   // When last written.
   google.protobuf.Timestamp updated_at = 4;
@@ -272,16 +284,25 @@ service LedgerService {
   // Revisions recorded for one asset, newest first, paginated.
   rpc ListAssetRevisions(ListAssetRevisionsRequest) returns (ListAssetRevisionsResponse);
 
-  // Live stream of row mutations, with an optional snapshot of the current
-  // rows. Every mutation of a row is sent in order, and after the row's
-  // snapshot entry; mutations of other rows may come between snapshot
-  // entries. A row that never held a revision (see DeleteAsset) is not
-  // sent. A watcher that reads slower than the ledger changes is ended
-  // with RESOURCE_EXHAUSTED once its backlog is full; it watches again
-  // with a snapshot.
+  // The rows of one connection a POST hook has still to run on, in
+  // change_position order, paginated. A page examines a bounded number of
+  // the rows written since the ledger last found none due for the hook
+  // under that version.
+  rpc ListHookDue(ListHookDueRequest) returns (ListHookDueResponse);
+
+  // Stream of the rows written, in row_version order: every row whose
+  // row_version is greater than after_position, as it is when the stream
+  // reaches it, and then every row as it is written. A row written again
+  // before the stream reaches it is sent once, as it is then, so every
+  // write of a row is followed by the row at that row_version or a later
+  // one. What takes no row_version is not sent: a sighting, a delivery
+  // outcome, a hook run, a write receipt. A row that never held a revision
+  // (see DeleteAsset) is not sent. A stream that ended is taken up again
+  // after the largest row_version it sent.
   rpc Watch(WatchRequest) returns (stream WatchResponse);
 
-  // The stored checkpoint of a connection.
+  // The stored checkpoint entries of a connection, or those of some of its
+  // scopes, paginated.
   rpc GetCheckpoint(GetCheckpointRequest) returns (GetCheckpointResponse);
 }
 
@@ -292,7 +313,9 @@ service LedgerWriteService {
   // and before it records the pass's first frame, and hands the position
   // back when it reconciles what the pass listed and when it merges the
   // pass's cursors. Every row the pass or any other run sees afterwards
-  // has a larger seen_position and is left alone.
+  // has a larger seen_position and is left alone. For a sweep that goes on
+  // from stored progress the core hands back the position stored with it
+  // (ScopeCursor.sweep_begin_position) instead.
   rpc BeginPass(BeginPassRequest) returns (BeginPassResponse);
 
   // Take a new position and return it. The catalog uses it as
@@ -317,9 +340,10 @@ service LedgerWriteService {
   // 4. On a DELETED row any other observation is a write: the row lives
   //    again (phase UPDATE) with a new row_version and empty hook_runs,
   //    whatever revision, fingerprint and lineage it was deleted with.
-  // 5. A partial envelope of the row's current revision: history only. It
-  //    is never compared by fingerprint and never overwrites a full row;
-  //    it moves the row's observed_at forward as a replay does.
+  // 5. A partial envelope of the row's current revision writes nothing
+  //    and appends nothing. It is never compared by fingerprint and never
+  //    overwrites a full row; it moves the row's observed_at forward as a
+  //    replay does.
   // 6. A full envelope of the current revision of a row held only as
   //    partial is a write.
   // 7. A replay: the row's current revision with the same fingerprint. It
@@ -363,9 +387,10 @@ service LedgerWriteService {
   // and its hook_runs are emptied. The observed_at of every row marked,
   // cascaded ones included, moves forward to the request's, so an older
   // frame of a child does not bring it back. A cascade from a scope also
-  // removes that scope's cursor from the checkpoint, so a container that
-  // comes back is swept in full. A delete whose observed_at is earlier
-  // than the row's is late: nothing is marked. A delete with an
+  // removes that scope's entry from the checkpoint, sweep progress
+  // included, so a container that comes back is swept in full. A delete
+  // whose observed_at is earlier than the row's is late: nothing is
+  // marked. A delete with an
   // observed_at of an entity the ledger has no row for writes a DELETED
   // row with no revision that holds only that time, so an older
   // observation that arrives afterwards is late; that row is not streamed
@@ -414,11 +439,23 @@ service LedgerWriteService {
   //                             kept; an empty cursor when none is stored;
   //   neither                   the scope's stored entry is removed, so
   //                             the scope starts over.
+  // Every merge removes the sweep progress stored for its scope; the
+  // sweep fields of a listed entry are ignored.
   // The entry of a scope whose row was deleted after the pass began
   // (deleted_position greater than begin_position) is left out, whether or
   // not the row lives again: the pass read that container from a cursor
   // that no longer covers it, so the next pass sweeps it in full.
   rpc PutCheckpoint(PutCheckpointRequest) returns (PutCheckpointResponse);
+
+  // Store where a sweep that has sent no marker goes on, in the checkpoint
+  // entry of its scope (ScopeCursor.sweep_cursor and sweep_begin_position),
+  // in place of the progress stored before. The entry's cursor and
+  // full_sweep_at stay as they are; a scope without an entry gets one that
+  // holds the progress alone. An empty cursor removes the stored progress
+  // and nothing else: the core sends it at a marker that carries nothing
+  // to merge. Left out, as in PutCheckpoint, when the scope's row was
+  // deleted after begin_position.
+  rpc PutSweepProgress(PutSweepProgressRequest) returns (PutSweepProgressResponse);
 
   // Record the outcome of one sink delivery in the row's entry for the
   // binding (Asset.deliveries). An ack sets delivered_row_version and
@@ -440,11 +477,11 @@ service LedgerWriteService {
   // reconciled until RecordAsset writes the entity's first revision.
   rpc RecordWriteReceipt(RecordWriteReceiptRequest) returns (RecordWriteReceiptResponse);
 
-  // Record that a POST hook completed on a row's current revision
-  // (Asset.hook_runs), replacing the hook's earlier entry. Ignored when
-  // the row has moved to another revision, is DELETED, or was deleted
-  // since the invocation started (deleted_position differs). An entity
-  // the ledger has no row for is NOT_FOUND.
+  // Record how a POST hook ended on a row's current revision
+  // (Asset.hook_runs), completed or failed for good, replacing the hook's
+  // earlier entry. Ignored when the row has moved to another revision, is
+  // DELETED, or was deleted since the invocation started (deleted_position
+  // differs). An entity the ledger has no row for is NOT_FOUND.
   rpc RecordHookRun(RecordHookRunRequest) returns (RecordHookRunResponse);
 }
 
@@ -545,40 +582,93 @@ message ListAssetRevisionsRequest {
 // Recorded revisions, newest first.
 message ListAssetRevisionsResponse {
   // Each entry is the row as it was recorded at that revision. An entry
-  // that was not a write (late, stale source, a partial envelope of the
-  // current revision) is the envelope as it was offered, with row_version 0.
+  // that was not a write (late, stale source) is the envelope as it was
+  // offered, with row_version 0.
   repeated Asset revisions = 1;
   // Token for the next page; empty when this is the last.
   string next_page_token = 2;
 }
 
-// Request to watch mutations.
+// Selects the rows of one connection a POST hook has still to run on: the
+// live depth-0 rows of the hook's kinds whose change_position is greater
+// than after_position and whose hook_runs holds no entry of the hook under
+// hook_version for the row's revision_id (content_revision_id with
+// content_keyed), whatever the entry's result. A row whose current
+// revision is the platform's own write echoed back (Asset.self_write) is
+// due only when its last_write_binding_id is one of
+// parse_published_binding_ids.
+message ListHookDueRequest {
+  // The connection whose rows are read. Required.
+  string connection_id = 1;
+  // HookRegistration.hook_id. Required.
+  string hook_id = 2;
+  // HookRegistration.version.
+  string hook_version = 3;
+  // HookRegistration.kinds; empty = every connector kind.
+  repeated string kinds = 4;
+  // HookRegistration.content_keyed.
+  bool content_keyed = 5;
+  // HookRegistration.start_position.
+  int64 after_position = 6;
+  // The publish bindings of the connection with parse_published.
+  repeated string parse_published_binding_ids = 7;
+  // Most rows one page examines; 0 = the server's batch size, which is also
+  // the most it can be.
+  int32 page_size = 8;
+  // Token from the previous page; empty = first page.
+  string page_token = 9;
+}
+
+// One page of the rows a POST hook has still to run on.
+message ListHookDueResponse {
+  // The due rows among those the page examined, in change_position order.
+  // May be empty while next_page_token is set.
+  repeated Asset assets = 1;
+  // Token for the next page; empty when no later row was left to examine.
+  string next_page_token = 2;
+}
+
+// Request to watch the rows written.
 message WatchRequest {
   // Connector filter; empty = every connector.
   string connector_id = 1;
   // Connection filter; empty = every connection.
   string connection_id = 2;
-  // When true, emit each current matching row once, in asset_id order,
-  // before any later mutation of it.
-  bool include_snapshot = 3;
+  // The rows whose row_version is greater than this are sent; 0 = every
+  // row.
+  int64 after_position = 3;
+  // When true, after_position is ignored and no row written before the
+  // call is sent: the stream starts with the next write.
+  bool live_only = 4;
 }
 
-// One mutation (or snapshot row).
+// One row as it is after a write.
 message WatchResponse {
-  // The row after the mutation.
+  // The row. Its row_version is the position to watch again after.
   Asset asset = 1;
 }
 
-// Request to read a checkpoint.
+// Request to read checkpoint entries.
 message GetCheckpointRequest {
   // Connection.
   string connection_id = 1;
+  // Only the entries of these scopes, of every scope whose row is recorded
+  // under one of them (Asset.scope, at any depth), of every scope the ledger
+  // cannot place because it holds no row for it or for a scope above it, and
+  // the connection-wide entry. Empty = every entry.
+  repeated EntityRef scopes = 2;
+  // Page size; 0 = server default.
+  int32 page_size = 3;
+  // Token from the previous page; empty = first page.
+  string page_token = 4;
 }
 
-// The stored checkpoint (empty cursors when none exists).
+// One page of the stored checkpoint (empty cursors when none exists).
 message GetCheckpointResponse {
-  // The checkpoint.
+  // The checkpoint, with the entries of this page.
   Checkpoint checkpoint = 1;
+  // Token for the next page; empty when this is the last.
+  string next_page_token = 2;
 }
 
 // Request to record one observed revision.
@@ -646,8 +736,8 @@ message BeginPassRequest {
 
 // The position the pass begins at.
 message BeginPassResponse {
-  // Hand back as begin_position of ReconcileRequest, ReconcileScopeRequest
-  // and PutCheckpointRequest.
+  // Hand back as begin_position of ReconcileRequest, ReconcileScopeRequest,
+  // PutCheckpointRequest and PutSweepProgressRequest.
   int64 position = 1;
 }
 
@@ -725,9 +815,9 @@ message ReconcileRequest {
   // a run that listed no users or no security never deletes what an
   // earlier run recorded for them. Derived kinds are not accepted.
   repeated string kinds = 3;
-  // BeginPassResponse.position of the pass. Required. A row is marked
-  // deleted when its seen_position is less than it: no run has seen it
-  // since the pass began.
+  // BeginPassResponse.position of the pass the sweep began in. Required. A
+  // row is marked deleted when its seen_position is less than it: no run
+  // has seen it since that pass began.
   int64 begin_position = 4;
   // When the sweep started (ScopeCompleted.started_at). The observed_at of
   // every row marked moves forward to it, so a frame read before the
@@ -777,17 +867,43 @@ message PutCheckpointRequest {
   // the stored entries, as PutCheckpoint says (listed scopes merged, others
   // kept).
   Checkpoint checkpoint = 1;
-  // BeginPassResponse.position of the pass the cursors come from. Required.
+  // BeginPassResponse.position of the pass the sweeps behind the cursors
+  // began in. Required.
   int64 begin_position = 2;
 }
 
-// The checkpoint as stored after the merge.
+// The merged entries as stored.
 message PutCheckpointResponse {
-  // The full stored checkpoint with updated_at filled.
+  // The entries of the request's scopes as stored after the merge, with
+  // updated_at filled. A scope whose entry the merge removed or left out
+  // is not listed.
   Checkpoint checkpoint = 1;
   // Scopes whose entry was left out because the scope's row was deleted
   // after the pass began.
   repeated EntityRef skipped_scopes = 2;
+}
+
+// Request to store the progress of one sweep.
+message PutSweepProgressRequest {
+  // Connection the scope belongs to. Required.
+  string connection_id = 1;
+  // The run, or pass, the frame came on. Required.
+  string run_id = 2;
+  // ScopeProgress.scope; unset = the connection-level sweep.
+  EntityRef scope = 3;
+  // ScopeProgress.cursor; empty = remove the stored progress.
+  string cursor = 4;
+  // BeginPassResponse.position of the pass the sweep began in. Required.
+  int64 begin_position = 5;
+}
+
+// The entry after the progress was stored.
+message PutSweepProgressResponse {
+  // The scope's entry as stored; unset when it was left out.
+  ScopeCursor entry = 1;
+  // True when the progress was left out because the scope's row was
+  // deleted after begin_position.
+  bool skipped = 2;
 }
 
 // Request to record the outcome of one sink delivery.
@@ -813,11 +929,11 @@ message RecordDeliveryResponse {
   Asset asset = 1;
 }
 
-// Request to record a completed POST hook run.
+// Request to record how a POST hook ended on a row.
 message RecordHookRunRequest {
   // The entity the hook ran on.
   EntityRef ref = 1;
-  // The run to record. hook_id and revision_id are required.
+  // The outcome to record. hook_id, revision_id and result are required.
   HookRun hook_run = 2;
   // Asset.deleted_position of the row when the invocation started.
   int64 deleted_position = 3;

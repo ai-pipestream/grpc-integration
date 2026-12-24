@@ -31,8 +31,10 @@ import ai.pipestream.integration.v1.WatchRunResponse;
 import com.google.protobuf.Any;
 import com.google.protobuf.Duration;
 import com.google.protobuf.Timestamp;
+import com.google.rpc.ErrorInfo;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.grpc.protobuf.StatusProto;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -133,7 +135,7 @@ class ExtractRunTest {
         assertThat(done.getEntityCountsMap()).containsEntry("space", 1L).containsEntry("page", 2L);
         assertThat(done.getBeginPosition()).isPositive();
         assertThat(done.getLastSequence()).isEqualTo(7);
-        assertThat(done.getCursorsList()).extracting(ScopeCursor::getCursor).containsExactly("c1");
+        assertThat(done.getMergedEntries()).isEqualTo(1);
         assertThat(checkpoint()).extracting(ScopeCursor::getCursor).containsExactly("c1");
         assertThat(row("page", "P2").getRunId()).isEqualTo(started.getRunId());
         ExtractRequest sent = lastExtract();
@@ -234,6 +236,30 @@ class ExtractRunTest {
         assertThat(follow(run.getRunId(), 2)).isEqualTo(all.subList(2, all.size()));
         assertThat(core.stub.watchRun(WatchRunRequest.newBuilder().setRunId(run.getRunId()).setLiveOnly(true)
                 .build()).hasNext()).isFalse();
+    }
+
+    @Test
+    void aPrunedLogStartsAtTheOldestFrameKeptAndRefusesAnOlderPosition() throws Exception {
+        connector.extractFrames = List.of(change(page("P1", "v1", 1)), change(page("P2", "v1", 2)),
+                change(page("P3", "v1", 3)), passCompleted("c1"));
+        core.close();
+        core = CoreFixture.pruning(connector, 2);
+
+        Run run = startRun(request().build());
+        while (run(run.getRunId()).getState() == RunState.RUN_STATE_RUNNING) {
+            Thread.sleep(5);
+        }
+
+        Run done = run(run.getRunId());
+        assertThat(done.getFirstSequence()).isEqualTo(4);
+        assertThat(done.getLastSequence()).isEqualTo(5);
+        assertThat(follow(run.getRunId(), 0)).extracting(WatchRunResponse::getSequence).containsExactly(4L, 5L);
+        assertThat(follow(run.getRunId(), 3)).extracting(WatchRunResponse::getSequence).containsExactly(4L, 5L);
+        StatusRuntimeException pruned = assertThrows(StatusRuntimeException.class, () -> follow(run.getRunId(), 2));
+        assertThat(pruned.getStatus().getCode()).isEqualTo(Status.Code.OUT_OF_RANGE);
+        ErrorInfo info = StatusProto.fromThrowable(pruned).getDetails(0).unpack(ErrorInfo.class);
+        assertThat(info.getReason()).isEqualTo("RUN_LOG_PRUNED");
+        assertThat(info.getMetadataMap()).containsEntry("first_sequence", "4");
     }
 
     @Test

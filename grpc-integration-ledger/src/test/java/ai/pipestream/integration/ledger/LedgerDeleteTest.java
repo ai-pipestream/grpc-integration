@@ -5,6 +5,7 @@ import ai.pipestream.integration.v1.AssetPhase;
 import ai.pipestream.integration.v1.AssetStatus;
 import ai.pipestream.integration.v1.Checkpoint;
 import ai.pipestream.integration.v1.EntityRef;
+import ai.pipestream.integration.v1.HookResult;
 import ai.pipestream.integration.v1.HookRun;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.ScopeCursor;
@@ -16,7 +17,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.InstantSource;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
@@ -25,6 +25,7 @@ import static ai.pipestream.integration.ledger.LedgerFixtures.delete;
 import static ai.pipestream.integration.ledger.LedgerFixtures.derived;
 import static ai.pipestream.integration.ledger.LedgerFixtures.reconcile;
 import static ai.pipestream.integration.ledger.LedgerFixtures.ref;
+import static ai.pipestream.integration.ledger.LedgerFixtures.stored;
 import static ai.pipestream.integration.ledger.LedgerFixtures.time;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
@@ -119,7 +120,8 @@ class LedgerDeleteTest {
     @Test
     void aDeleteMarksTheRowWithNewPositionsAndEmptiesItsHookRuns() {
         Asset live = record(asset(SITE, "1").setCursor("old"));
-        ledger.recordHookRun(SITE, HookRun.newBuilder().setHookId("h").setRevisionId("1").build(), 0);
+        ledger.recordHookRun(SITE, HookRun.newBuilder().setResult(HookResult.HOOK_RESULT_COMPLETED)
+                .setHookId("h").setRevisionId("1").build(), 0);
 
         List<Ledger.Deleted> marked = delete(ledger, SITE, "run-2", "new", Optional.empty());
 
@@ -197,7 +199,7 @@ class LedgerDeleteTest {
 
         delete(ledger, SITE, "run-2", "", Optional.empty());
 
-        assertThat(ledger.checkpoint("c1").getCursorsList())
+        assertThat(stored(ledger).getCursorsList())
                 .containsExactly(cursor(null, "all"), cursor(OTHER_DRIVE, "d2"));
     }
 
@@ -224,15 +226,12 @@ class LedgerDeleteTest {
 
     @Test
     void aDatedDeleteOfAnUnknownEntityLeavesARowThatMakesOlderObservationsLate() {
-        List<Asset> streamed = new ArrayList<>();
-        ledger.watch(streamed::add);
 
         List<Ledger.Deleted> marked = delete(ledger, SITE, "run-2", "", Optional.of(time(200)));
         Ledger.Recorded older = ledger.record(asset(SITE, "1").setObservedAt(time(100)).build(),
                 Optional.empty());
 
         assertThat(marked).isEmpty();
-        assertThat(streamed).isEmpty();
         assertThat(older.late()).isTrue();
         Asset row = row(SITE);
         assertThat(row.getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_DELETED);
@@ -240,11 +239,9 @@ class LedgerDeleteTest {
         assertThat(row.getObservedAt()).isEqualTo(time(200));
         assertThat(ledger.undelivered(SITE.getConnectionId(), "b", List.of(), 0, false, 0, "").assets())
                 .isEmpty();
-        List<Ledger.SnapshotPage> snapshot = new ArrayList<>();
-        ledger.snapshot("", ListAssetsRequest.getDefaultInstance(), 10, snapshot::add);
-        assertThat(snapshot).hasSize(1);
-        assertThat(snapshot.get(0).rows()).isEmpty();
-        assertThat(snapshot.get(0).last()).isTrue();
+        Ledger.Written written = ledger.written("", "", 0);
+        assertThat(written.rows()).isEmpty();
+        assertThat(written.reached()).isEqualTo(row.getRowVersion());
     }
 
     @Test
@@ -365,7 +362,7 @@ class LedgerDeleteTest {
 
     @Test
     void aConnectionWithNoCheckpointReadsAsOneWithNoCursors() {
-        assertThat(ledger.checkpoint("c1"))
+        assertThat(stored(ledger))
                 .isEqualTo(Checkpoint.newBuilder().setConnectionId("c1").build());
     }
 
@@ -382,9 +379,9 @@ class LedgerDeleteTest {
         assertThat(merged.skippedScopes()).isEmpty();
         assertThat(merged.checkpoint().getRunId()).isEqualTo("run-2");
         assertThat(merged.checkpoint().hasUpdatedAt()).isTrue();
-        assertThat(merged.checkpoint().getCursorsList()).containsExactly(
-                cursor(null, "all-2"), cursor(DRIVE, "d-2"), cursor(OTHER_DRIVE, "d2-1"));
-        assertThat(ledger.checkpoint("c1")).isEqualTo(merged.checkpoint());
+        assertThat(merged.checkpoint().getCursorsList()).containsExactly(cursor(null, "all-2"), cursor(DRIVE, "d-2"));
+        assertThat(stored(ledger)).isEqualTo(merged.checkpoint().toBuilder().clearCursors().addAllCursors(List.of(
+                cursor(null, "all-2"), cursor(DRIVE, "d-2"), cursor(OTHER_DRIVE, "d2-1"))).build());
     }
 
     @Test
@@ -399,7 +396,7 @@ class LedgerDeleteTest {
 
         assertThat(merged.checkpoint().getCursorsList()).containsExactly(swept(cursor(null, "all-2"), 10),
                 swept(cursor(DRIVE, "d-2"), 20), cursor(OTHER_DRIVE, "d2-2"));
-        assertThat(ledger.checkpoint("c1")).isEqualTo(merged.checkpoint());
+        assertThat(stored(ledger)).isEqualTo(merged.checkpoint());
     }
 
     @Test
@@ -425,7 +422,7 @@ class LedgerDeleteTest {
         assertThat(merged.skippedScopes()).isEmpty();
         assertThat(merged.checkpoint().getCursorsList()).containsExactlyInAnyOrder(swept(cursor(null, "all-1"), 30),
                 swept(cursor(DRIVE, "d-1"), 30), swept(cursor(SITE, ""), 30));
-        assertThat(ledger.checkpoint("c1")).isEqualTo(merged.checkpoint());
+        assertThat(stored(ledger)).isEqualTo(merged.checkpoint());
 
         Ledger.Merged later = ledger.putCheckpoint(checkpoint("run-3", cursor(SITE, "s-1")), begin);
 
@@ -444,8 +441,9 @@ class LedgerDeleteTest {
 
         assertThat(merged.skippedScopes()).isEmpty();
         assertThat(merged.checkpoint().getRunId()).isEqualTo("run-2");
-        assertThat(merged.checkpoint().getCursorsList()).containsExactly(cursor(OTHER_DRIVE, "d2-1"));
-        assertThat(ledger.checkpoint("c1")).isEqualTo(merged.checkpoint());
+        assertThat(merged.checkpoint().getCursorsList()).isEmpty();
+        assertThat(stored(ledger)).isEqualTo(
+                merged.checkpoint().toBuilder().addCursors(cursor(OTHER_DRIVE, "d2-1")).build());
     }
 
     @Test
@@ -490,6 +488,96 @@ class LedgerDeleteTest {
 
         assertThat(merged.skippedScopes()).isEmpty();
         assertThat(merged.checkpoint().getCursorsList()).containsExactly(cursor(DRIVE, "d"));
+    }
+
+    /** The entry with the progress of a sweep that began at a position. */
+    private static ScopeCursor sweeping(ScopeCursor entry, String progress, long begin) {
+        return entry.toBuilder().setSweepCursor(progress).setSweepBeginPosition(begin).build();
+    }
+
+    private Ledger.Progress progress(EntityRef scope, String cursor, long begin) {
+        return ledger.putSweepProgress("c1", "run-1", Optional.ofNullable(scope), cursor, begin);
+    }
+
+    @Test
+    void theProgressOfASweepIsStoredBesideWhatItsScopesEntryHoldsAndReplacesTheOneBefore() {
+        recordTree();
+        long begin = ledger.takePosition();
+        ScopeCursor drive = swept(cursor(DRIVE, "d-1"), 20);
+        ledger.putCheckpoint(checkpoint("run-0", drive), begin);
+
+        assertThat(progress(DRIVE, "p-1", begin)).isEqualTo(
+                new Ledger.Progress(sweeping(drive, "p-1", begin), false));
+        progress(DRIVE, "p-2", begin);
+        progress(OTHER_DRIVE, "q-1", begin);
+        progress(null, "w-1", begin);
+
+        assertThat(stored(ledger).getRunId()).isEqualTo("run-1");
+        assertThat(stored(ledger).getCursorsList()).containsExactlyInAnyOrder(
+                sweeping(cursor(null, ""), "w-1", begin), sweeping(drive, "p-2", begin),
+                sweeping(cursor(OTHER_DRIVE, ""), "q-1", begin));
+    }
+
+    @Test
+    void anEmptyProgressRemovesTheProgressAloneAndTheEntryThatHoldsNothingElse() {
+        recordTree();
+        long begin = ledger.takePosition();
+        ScopeCursor drive = swept(cursor(DRIVE, "d-1"), 20);
+        ledger.putCheckpoint(checkpoint("run-0", drive), begin);
+        progress(DRIVE, "p-1", begin);
+        progress(OTHER_DRIVE, "q-1", begin);
+
+        assertThat(progress(DRIVE, "", begin)).isEqualTo(new Ledger.Progress(drive, false));
+        assertThat(progress(OTHER_DRIVE, "", begin)).isEqualTo(new Ledger.Progress(null, false));
+        assertThat(progress(SITE, "", begin)).isEqualTo(new Ledger.Progress(null, false));
+
+        assertThat(stored(ledger).getCursorsList()).containsExactly(drive);
+    }
+
+    @Test
+    void everyMergeRemovesTheProgressOfItsScopeAndIgnoresTheOneItIsSent() {
+        recordTree();
+        long begin = ledger.takePosition();
+        for (EntityRef scope : List.of(SITE, DRIVE, OTHER_SITE, OTHER_DRIVE)) {
+            progress(scope, "p", begin);
+        }
+
+        Ledger.Merged merged = ledger.putCheckpoint(checkpoint("run-2",
+                sweeping(cursor(SITE, "s-1"), "sent", 3), swept(cursor(DRIVE, ""), 20), cursor(OTHER_SITE, "")),
+                begin);
+
+        assertThat(merged.checkpoint().getCursorsList()).containsExactlyInAnyOrder(cursor(SITE, "s-1"),
+                swept(cursor(DRIVE, ""), 20));
+        assertThat(stored(ledger).getCursorsList()).containsExactlyInAnyOrder(cursor(SITE, "s-1"),
+                swept(cursor(DRIVE, ""), 20), sweeping(cursor(OTHER_DRIVE, ""), "p", begin));
+    }
+
+    @Test
+    void aDeletedScopeLosesItsProgressAndTheOneOfASweepThatBeganBeforeIsLeftOut() {
+        recordTree();
+        long begin = ledger.takePosition();
+        progress(DRIVE, "p-1", begin);
+        delete(ledger, SITE, "run-9", "", Optional.empty());
+        assertThat(stored(ledger).getCursorsList()).isEmpty();
+        record(asset(SITE, "1"));
+        record(asset(DRIVE, "1").setScope(SITE));
+
+        assertThat(progress(DRIVE, "p-2", begin)).isEqualTo(new Ledger.Progress(null, true));
+        assertThat(stored(ledger).getCursorsList()).isEmpty();
+        long next = ledger.takePosition();
+        assertThat(progress(DRIVE, "p-3", next).skipped()).isFalse();
+        assertThat(stored(ledger).getCursorsList()).containsExactly(sweeping(cursor(DRIVE, ""), "p-3", next));
+    }
+
+    @Test
+    void aProgressNeedsItsConnectionRunAndBeginPosition() {
+        assertThat(List.of(progressStatus("", "run-1", 1), progressStatus("c1", "", 1),
+                progressStatus("c1", "run-1", 0))).containsOnly(Status.Code.INVALID_ARGUMENT);
+    }
+
+    private Status.Code progressStatus(String connectionId, String runId, long begin) {
+        return catchThrowableOfType(StatusRuntimeException.class, () -> ledger.putSweepProgress(connectionId, runId,
+                Optional.empty(), "p", begin)).getStatus().getCode();
     }
 
     @Test

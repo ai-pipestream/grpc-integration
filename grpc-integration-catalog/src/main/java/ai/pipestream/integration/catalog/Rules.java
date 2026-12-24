@@ -115,7 +115,7 @@ final class Rules {
 
     /**
      * Checks a hook registration: its id, which phases its action accepts,
-     * the fields only a POST or a CUSTOM hook may set, and that each kind it
+     * the fields only a PRE, a POST or a CUSTOM hook may set, and that each kind it
      * emits has its payload type in the hook's own descriptor set or in the
      * connector's.
      *
@@ -150,11 +150,20 @@ final class Rules {
         if (!post && hook.getContentKeyed()) {
             throw new IllegalArgumentException(label + ": only a POST hook is content_keyed");
         }
+        if (!post && (hook.getBackfill() || hook.getMaxAttempts() != 0)) {
+            throw new IllegalArgumentException(label + ": backfill and max_attempts go with a POST hook only");
+        }
+        if (hook.getMaxAttempts() < 0) {
+            throw new IllegalArgumentException(label + ": max_attempts is negative");
+        }
         if (!hook.getCustomActionId().isEmpty() && action != Action.ACTION_CUSTOM) {
             throw new IllegalArgumentException(label + ": custom_action_id goes with the CUSTOM action only");
         }
         if (hook.getFailurePolicy() == HookFailurePolicy.UNRECOGNIZED) {
             throw new IllegalArgumentException(label + " has an unknown failure_policy");
+        }
+        if (post && hook.getFailurePolicy() != HookFailurePolicy.HOOK_FAILURE_POLICY_UNSPECIFIED) {
+            throw new IllegalArgumentException(label + ": failure_policy goes with a PRE hook only");
         }
         if (hook.hasTimeout() && (hook.getTimeout().getSeconds() < 0 || hook.getTimeout().getNanos() < 0
                 || hook.getTimeout().getSeconds() == 0 && hook.getTimeout().getNanos() == 0)) {

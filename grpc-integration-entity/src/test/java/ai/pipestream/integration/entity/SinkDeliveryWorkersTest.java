@@ -242,7 +242,7 @@ class SinkDeliveryWorkersTest {
         recorder.record(source, upsert("c1", page("P1", "r1", 1)));
 
         Instant before = Instant.now();
-        deliveries.deliverDue();
+        deliveries.runDue();
         Instant after = Instant.now();
 
         SinkBindingState first = state("b1");
@@ -257,7 +257,7 @@ class SinkDeliveryWorkersTest {
                 .doesNotContain("\tat ", "\n", "Exception", "cause=");
 
         await("the second try", () -> {
-            deliveries.deliverDue();
+            deliveries.runDue();
             return state("b1").getPause().getFailedTries() == 2;
         });
         DeliveryPause longer = state("b1").getPause();
@@ -266,7 +266,7 @@ class SinkDeliveryWorkersTest {
 
         sinkServers.add(InProcessServerBuilder.forName(sinkEndpoints.getFirst()).addService(sink).build().start());
         await("the row delivered once the sink is back", () -> {
-            deliveries.deliverDue();
+            deliveries.runDue();
             return delivered("b1") == 1;
         });
 
@@ -282,7 +282,7 @@ class SinkDeliveryWorkersTest {
         bind("b1", "fake-sink", binding -> binding.setDeliveryTimeout(Duration.newBuilder().setNanos(300_000_000)));
         recorder.record(source, upsert("c1", page("P1", "r1", 1)));
 
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         assertThat(state("b1").getState()).isEqualTo(DeliveryState.DELIVERY_STATE_PAUSED);
         assertThat(state("b1").getPause().getLastFailure()).isEqualTo(com.google.rpc.Status.newBuilder()
@@ -296,7 +296,7 @@ class SinkDeliveryWorkersTest {
         recorder.record(source, upsert("c1", page("P1", "r1", 1)));
         sink.answers.add(busy(retryIn(90), DebugInfo.newBuilder().addStackEntries("at sink.py:12").build()));
 
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         DeliveryPause pause = state("b1").getPause();
         assertThat(at(pause.getNextTryAt())).isEqualTo(at(pause.getFirstFailureAt()).plusSeconds(90));
@@ -312,9 +312,9 @@ class SinkDeliveryWorkersTest {
                 .setState(DeliveryState.DELIVERY_STATE_DELIVERING).build());
 
         Instant before = Instant.now();
-        deliveries.deliverDue();
+        deliveries.runDue();
         SinkBindingState delivered = state("b1");
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         assertThat(delivered.getState()).isEqualTo(DeliveryState.DELIVERY_STATE_DELIVERING);
         assertThat(delivered.hasPause()).isFalse();
@@ -331,8 +331,8 @@ class SinkDeliveryWorkersTest {
         }
         sink.answers.add(busy(retryIn(0)));
         sink.answers.add(busy(retryIn(0)));
-        deliveries.deliverDue();
-        deliveries.deliverDue();
+        deliveries.runDue();
+        deliveries.runDue();
         assertThat(state("b1").getPause().getFailedTries()).isEqualTo(2);
 
         sink.answers.add(SinkDeliveryTest::ack);
@@ -341,7 +341,7 @@ class SinkDeliveryWorkersTest {
             return SinkDeliveryTest.ack(request);
         });
         sink.answers.add(busy());
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         assertThat(during).singleElement().satisfies(state -> {
             assertThat(state.getState()).isEqualTo(DeliveryState.DELIVERY_STATE_DELIVERING);
@@ -364,7 +364,7 @@ class SinkDeliveryWorkersTest {
         recorder.record(source, upsert("c1", page("P1", "r1", 1)));
         recorder.record(source, upsert("c2", page("P2", "r1", 2)));
         sink.answers.add(busy(retryIn(0)));
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         sink.answers.add(request -> DeliverResponse.newBuilder().setDeliveryId(request.getDeliveryId())
                 .setError(com.google.rpc.Status.newBuilder().setCode(Code.INVALID_ARGUMENT_VALUE)).build());
@@ -372,7 +372,7 @@ class SinkDeliveryWorkersTest {
             during.add(state("b1"));
             return SinkDeliveryTest.ack(request);
         });
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         assertThat(during).containsExactly(SinkBindingState.newBuilder().setBindingId("b1")
                 .setState(DeliveryState.DELIVERY_STATE_DELIVERING).build());
@@ -499,7 +499,7 @@ class SinkDeliveryWorkersTest {
         connector.fetched = page("P1", "r1", 5);
 
         core.payloads.remove(assetId);
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         assertThat(delivered("b1")).isEqualTo(1);
         assertThat(delivered("b2")).isEqualTo(1);
@@ -507,7 +507,7 @@ class SinkDeliveryWorkersTest {
         bind("b1", "fake-sink", more -> more.addKinds("group"));
         connector.fetched = page("P1", "r2", 6);
         core.payloads.remove(assetId);
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         assertThat(delivered("b2")).isEqualTo(1);
         assertThat(connector.fetchDeadlines).hasSize(2);
@@ -555,7 +555,7 @@ class SinkDeliveryWorkersTest {
         recorder.record(source, upsert("c3", page("P1", "r1", 3)));
         recorder.record(source, upsert("c4", page("P2", "r2", 4)));
 
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         assertThat(nativeIds(sink.received)).containsExactly("P3", "P1", "P2");
         assertThat(sink.received.get(2).getChange().getEntity().getRevisionId()).isEqualTo("r2");
@@ -569,20 +569,20 @@ class SinkDeliveryWorkersTest {
                 .setObservedAt(READ_AT).setPayload(Any.pack(Timestamp.newBuilder().setSeconds(1).build())).build()));
         recorder.record(source, upsert("c1", page("P1", "r1", 5)));
 
-        deliveries.deliverDue();
+        deliveries.runDue();
         assertThat(nativeIds(sink.received)).containsExactly("P1");
 
         bind("b1", "fake-sink");
-        deliveries.deliverDue();
+        deliveries.runDue();
         assertThat(nativeIds(sink.received)).containsExactly("P1", "G1");
 
         bind("b1", "fake-sink", binding -> binding.addKinds("group"));
         recorder.record(source, upsert("c2", page("P1", "r2", 6)));
-        deliveries.deliverDue();
+        deliveries.runDue();
         assertThat(nativeIds(sink.received)).containsExactly("P1", "G1");
 
         bind("b1", "fake-sink");
-        deliveries.deliverDue();
+        deliveries.runDue();
         assertThat(nativeIds(sink.received)).containsExactly("P1", "G1", "P1");
     }
 
@@ -596,12 +596,12 @@ class SinkDeliveryWorkersTest {
                 .setDeliveryId(request.getDeliveryId()).setError(com.google.rpc.Status.newBuilder()
                         .setCode(com.google.rpc.Code.UNAVAILABLE_VALUE).setMessage("busy")).build());
 
-        deliveries.deliverDue();
+        deliveries.runDue();
         assertThat(sink.received).hasSize(2);
         assertThat(deliveries.backoff("b1")).contains(java.time.Duration.ofSeconds(2));
 
         core.catalog.deleteSinkBinding(DeleteSinkBindingRequest.newBuilder().setBindingId("b1").build());
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         assertThat(deliveries.backoff("b1")).isEmpty();
         assertThat(sink.received).hasSize(2);
@@ -650,7 +650,7 @@ class SinkDeliveryWorkersTest {
                 .setRunId("run-1").setObservedAt(READ_AT).setLineage(lineage)).build()).getAsset();
         core.payloads.put(row.getAssetId(), digest);
 
-        deliveries.deliverDue();
+        deliveries.runDue();
 
         assertThat(nativeIds(sink.received)).containsExactly("D1");
         assertThat(sink.received.getFirst().getSources(0).getRevision()).isEqualTo(subject);

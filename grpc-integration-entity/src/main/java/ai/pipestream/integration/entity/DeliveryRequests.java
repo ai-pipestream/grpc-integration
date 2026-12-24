@@ -30,7 +30,8 @@ import java.util.Set;
  * accessions of the lineage sources and, for a binding with resolve_access,
  * the guarding access-control entities. The envelope comes from the payload
  * store; content bytes it holds inline are left there, and the delivery
- * carries their claim check.
+ * carries their claim check. An access refresh for a sink that needs no
+ * payload for it carries what the row holds.
  */
 final class DeliveryRequests {
 
@@ -97,9 +98,12 @@ final class DeliveryRequests {
      * @param row the row, due for the binding
      * @param binding the binding
      * @param secrets the binding's stored secrets
-     * @return the request, or empty when the payload store holds no envelope of the row's revision
+     * @param refreshesAccess SinkDescriptor.refreshes_access: an access refresh is built from the row alone
+     * @return the request, or empty when it needs the envelope of the row's revision and the payload
+     *     store holds none
      */
-    Optional<DeliverRequest> request(String deliveryId, Asset row, SinkBinding binding, Any secrets) {
+    Optional<DeliverRequest> request(String deliveryId, Asset row, SinkBinding binding, Any secrets,
+            boolean refreshesAccess) {
         Change.Builder change = Change.newBuilder().setChangeId(row.getAssetId() + "@" + row.getRowVersion())
                 .setCursor(row.getCursor()).setSelfWrite(row.getSelfWrite()).setRowVersion(row.getRowVersion())
                 .setSource(row.hasLineage() ? ChangeSource.CHANGE_SOURCE_DERIVED : ChangeSource.CHANGE_SOURCE_UNSPECIFIED);
@@ -111,6 +115,9 @@ final class DeliveryRequests {
         if (row.hasDeletedAt()) {
             change.setOperation(ChangeOperation.CHANGE_OPERATION_DELETE);
             entity = Entity.newBuilder().setRef(row.getRef()).build();
+        } else if (refreshesAccess && last.getDeliveredRowVersion() >= row.getChangePosition()) {
+            change.setOperation(ChangeOperation.CHANGE_OPERATION_UPSERT).setAccessOnly(true);
+            entity = withoutPayload(row);
         } else {
             Optional<Entity> stored = payloads.get(row.getAssetId())
                     .filter(envelope -> envelope.getRevisionId().equals(row.getRevisionId()));
@@ -145,6 +152,22 @@ final class DeliveryRequests {
             entity = resolveAccess(entity, request);
         }
         return Optional.of(request.setChange(change.setEntity(entity)).build());
+    }
+
+    /** The entity of an access refresh: what identifies the row, its place and its access. */
+    private static Entity withoutPayload(Asset row) {
+        Entity.Builder entity = Entity.newBuilder().setRef(row.getRef()).setRevisionId(row.getRevisionId())
+                .setContentRevisionId(row.getContentRevisionId());
+        if (row.hasScope()) {
+            entity.setScope(row.getScope());
+        }
+        if (row.hasLineage()) {
+            entity.setLineage(row.getLineage());
+        }
+        if (row.hasAccess()) {
+            entity.setAccess(row.getAccess());
+        }
+        return entity.build();
     }
 
     /**

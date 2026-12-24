@@ -438,7 +438,8 @@ message Change {
   // equals the recorded one (the envelope may be full or partial) and its
   // access differs, or when an entity in its access controls got a new
   // revision or was deleted. The row's access is updated and the change is
-  // delivered to sinks as the recorded envelope with the new access; POST
+  // delivered to sinks as the recorded envelope with the new access; an
+  // access refresh may be delivered without the payload (sink.proto). POST
   // hooks and the supersede rule skip it.
   bool access_only = 9;
   // Core-set wherever the core hands out a recorded change (a delivery, a
@@ -552,8 +553,9 @@ message ConnectionContext {
   google.protobuf.Any secrets = 3;
 }
 
-// The resume state of one scope of a connection: its cursor and the time of
-// its last full sweep.
+// The resume state of one scope of a connection: its cursor, the time of
+// its last full sweep and, while a sweep of it has sent no marker, where
+// that sweep goes on.
 message ScopeCursor {
   // The container the entry belongs to; unset = the connection-wide entry.
   EntityRef scope = 1;
@@ -568,4 +570,14 @@ message ScopeCursor {
   // time. Filled by the core and sent back with the entry; unset = never.
   // A connector never sets it.
   google.protobuf.Timestamp full_sweep_at = 3;
+  // Where a sweep of the scope that has sent no marker goes on: the
+  // ScopeProgress.cursor the core last stored for it. A connector given it
+  // goes on with that sweep, or starts the scope's sweep over when the
+  // source no longer accepts it. Removed at the scope's marker, and when
+  // an entry of the scope is merged (PassCompleted.cursors). Empty = no
+  // sweep is in progress.
+  string sweep_cursor = 4;
+  // Core-set, beside sweep_cursor: BeginPassResponse.position of the pass
+  // that sweep began in. A connector neither reads nor sets it.
+  int64 sweep_begin_position = 5;
 }

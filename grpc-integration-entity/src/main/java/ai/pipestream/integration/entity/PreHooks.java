@@ -99,7 +99,7 @@ final class PreHooks {
      * The hooks registered on an action of a connector that pass a test, in run order.
      *
      * @param catalog where the hooks are registered
-     * @param connectorId the connector
+     * @param connectorId the connector; empty for every one
      * @param action the action
      * @param test which of them to keep
      * @return the hooks
@@ -141,8 +141,7 @@ final class PreHooks {
     }
 
     private HookOutcome invoke(HookRegistration hook, Call call, String runId) {
-        HookOutcome.Builder outcome = HookOutcome.newBuilder().setHookId(hook.getHookId())
-                .setPhase(HookPhase.HOOK_PHASE_PRE);
+        HookOutcome.Builder outcome = HookOutcome.newBuilder().setHookId(hook.getHookId());
         Duration timeout = timeout(hook, defaultTimeout);
         InvokeRequest request = InvokeRequest.newBuilder().setHookId(hook.getHookId()).setAction(call.action())
                 .setPhase(HookPhase.HOOK_PHASE_PRE).setConnectorId(call.connectorId())

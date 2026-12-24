@@ -202,12 +202,13 @@ class LedgerHoldTest {
     }
 
     @Test
-    void aPageOfUndeliveredRowsAndOfASnapshotIsNoLargerThanABatch() {
+    void aPageOfUndeliveredRowsAndOfTheRowsWrittenIsNoLargerThanABatch() {
         Ledger.Page due = ledger.undelivered("c1", "b1", List.of(), 0, false, Integer.MAX_VALUE, "");
 
         assertThat(due.assets()).hasSize(BATCH);
         assertThat(due.nextPageToken()).isNotEmpty();
-        assertThat(ledger.batchSize()).isEqualTo(BATCH);
+        assertThat(ledger.written("", "c1", 0).rows()).hasSize(BATCH);
+        assertThat(ledger.written("", "", 0).last()).isFalse();
     }
 
     @Test

@@ -188,7 +188,7 @@ class WatchRunTest {
         assertThat(started.getKind()).isEqualTo(RunKind.RUN_KIND_WATCH);
         assertThat(running.getState()).isEqualTo(RunState.RUN_STATE_RUNNING);
         assertThat(running.getEntityCountsMap()).containsEntry("space", 1L).containsEntry("page", 2L);
-        assertThat(running.getCursorsList()).extracting(ScopeCursor::getCursor).containsExactly("c2");
+        assertThat(running.getMergedEntries()).isEqualTo(2);
         assertThat(running.hasLastPassAt()).isTrue();
         assertThat(checkpoint()).extracting(ScopeCursor::getCursor).containsExactly("c2");
         assertThat(row("page", "P1").getRunId()).isEqualTo(started.getRunId() + "-pass-1");
@@ -228,10 +228,10 @@ class WatchRunTest {
         assertThat(row("page", "P9").getStatus()).isEqualTo(AssetStatus.ASSET_STATUS_DELETED);
         assertThat(row("page", "P1").getStatus()).isNotEqualTo(AssetStatus.ASSET_STATUS_DELETED);
         assertThat(passes).extracting(PassRecorded::getReconciled).containsExactly(0, 1, 0);
-        assertThat(passes).extracting(PassRecorded::getCursorsList).containsExactly(List.of(cursor("c1")),
-                List.of(swept("c2")), List.of(swept("c3")));
+        assertThat(passes).extracting(PassRecorded::getMergedEntries).as("the second merged one at its marker too")
+                .containsExactly(1L, 2L, 1L);
         assertThat(running.getReconciled()).isEqualTo(1);
-        assertThat(running.getCursorsList()).containsExactly(swept("c3"));
+        assertThat(running.getMergedEntries()).isEqualTo(4);
         assertThat(checkpoint()).containsExactly(swept("c3"));
         assertThat(opens(1).getFirst().getFullPassInterval().getSeconds()).isEqualTo(3600);
     }
@@ -245,7 +245,7 @@ class WatchRunTest {
         Run running = until(started.getRunId(), run -> run.getPasses() == 2);
 
         assertThat(row("page", "P9").getStatus()).isNotEqualTo(AssetStatus.ASSET_STATUS_DELETED);
-        assertThat(running.getCursorsList()).containsExactly(cursor("c2"));
+        assertThat(running.getMergedEntries()).isEqualTo(2);
         assertThat(checkpoint()).containsExactly(cursor("c2"));
     }
 

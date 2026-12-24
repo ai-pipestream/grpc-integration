@@ -37,6 +37,8 @@ import ai.pipestream.integration.v1.HookServiceGrpc;
 import ai.pipestream.integration.v1.InvokeRequest;
 import ai.pipestream.integration.v1.InvokeResponse;
 import ai.pipestream.integration.v1.LedgerServiceGrpc;
+import ai.pipestream.integration.v1.ListHooksRequest;
+import ai.pipestream.integration.v1.ListHookDueRequest;
 import ai.pipestream.integration.v1.LineageDirection;
 import ai.pipestream.integration.v1.LineageEdge;
 import ai.pipestream.integration.v1.PassCompleted;
@@ -69,6 +71,7 @@ import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -164,7 +167,7 @@ class LineageAndReconcileTest {
 
     private void startHost() throws Exception {
         host = IntegrationHost.start(new HostSettings(0, store("ledger"), 2, store("catalog"), store("runs"),
-                store("payloads"), key, TRANSPORT));
+                HostSettings.DEFAULT_RUN_LOG_FRAMES, store("payloads"), key, TRANSPORT));
         channel = TRANSPORT.channel("localhost:" + host.port()).build();
     }
 
@@ -204,7 +207,7 @@ class LineageAndReconcileTest {
                 .setOccurredAt(READ_AT).setEntity(entity)).build();
     }
 
-    /** Runs one Extract pass over the events to its end and returns the run id. */
+    /** Runs one Extract pass over the events, and the hook on what is due after it, and returns the run id. */
     private String extract(ExtractEvent... events) {
         List<ExtractEvent> pass = new ArrayList<>(List.of(events));
         pass.add(ExtractEvent.newBuilder().setPassCompleted(PassCompleted.getDefaultInstance()).build());
@@ -215,7 +218,22 @@ class LineageAndReconcileTest {
         entities().withDeadlineAfter(30, TimeUnit.SECONDS).watchRun(WatchRunRequest.newBuilder().setRunId(run)
                 .build()).forEachRemaining(log::add);
         assertThat(log.getLast().getCompleted().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+        awaitHooks();
         return run;
+    }
+
+    /** Waits until no row is due for the hook {@code summarize}. */
+    private void awaitHooks() {
+        HookRegistration hook = CatalogServiceGrpc.newBlockingStub(channel)
+                .listHooks(ListHooksRequest.getDefaultInstance()).getHooks(0);
+        ListHookDueRequest due = ListHookDueRequest.newBuilder().setConnectionId("conn-1")
+                .setHookId(hook.getHookId()).setHookVersion(hook.getVersion()).addAllKinds(hook.getKindsList())
+                .setContentKeyed(hook.getContentKeyed()).setAfterPosition(hook.getStartPosition()).build();
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (LedgerServiceGrpc.newBlockingStub(channel).listHookDue(due).getAssetsCount() > 0) {
+            assertThat(System.nanoTime()).as("waited 20 seconds").isLessThan(end);
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(20));
+        }
     }
 
     /** The marker of a space's sweep with its cursor and the kinds it listed in full. */
@@ -265,7 +283,7 @@ class LineageAndReconcileTest {
         ExtractCompleted completed = rest.getLast().getCompleted();
         assertThat(completed.getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
         assertThat(completed.getReconciled()).as("P2 and P9 with their summaries, across the restart").isEqualTo(4);
-        assertThat(completed.getCursorsList()).containsExactly(cursor("S1", "a2"), cursor("S2", "b1"));
+        assertThat(completed.getMergedEntries()).as("one before the restart, two after it").isEqualTo(3);
         assertThat(checkpoint()).containsExactly(cursor("S1", "a2"), cursor("S2", "b1"));
         assertThat(row("page", "P1").hasDeletedAt()).isFalse();
         assertThat(row("page", "P2").hasDeletedAt()).isTrue();

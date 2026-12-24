@@ -98,7 +98,7 @@ class LedgerDeliveryVolumeTest {
         Semaphore mutated = new Semaphore(0);
         AtomicBoolean recording = new AtomicBoolean(true);
         AtomicInteger delivered = new AtomicInteger();
-        Runnable unwatch = ledger.watch(row -> mutated.release());
+        Runnable unwatch = ledger.watch(mutated::release);
         Future<?> deliverer = executor.submit(() -> {
             while (recording.get() || delivered.get() < writes()) {
                 mutated.tryAcquire(10, TimeUnit.MILLISECONDS);

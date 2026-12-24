@@ -4,6 +4,7 @@ import ai.pipestream.integration.v1.Asset;
 import ai.pipestream.integration.v1.AssetStatus;
 import ai.pipestream.integration.v1.Checkpoint;
 import ai.pipestream.integration.v1.EntityRef;
+import ai.pipestream.integration.v1.HookResult;
 import ai.pipestream.integration.v1.HookRun;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.ScopeCursor;
@@ -31,6 +32,7 @@ import static ai.pipestream.integration.ledger.LedgerFixtures.delete;
 import static ai.pipestream.integration.ledger.LedgerFixtures.derived;
 import static ai.pipestream.integration.ledger.LedgerFixtures.reconcile;
 import static ai.pipestream.integration.ledger.LedgerFixtures.ref;
+import static ai.pipestream.integration.ledger.LedgerFixtures.stored;
 import static ai.pipestream.integration.ledger.LedgerFixtures.time;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -342,7 +344,8 @@ class LedgerBatchTest {
                 () -> assertThat(ledger.record(asset(page(7), "2").setScope(SPACE).setObservedAt(time(150)).build(),
                         Optional.empty()).late()).isTrue(),
                 () -> assertThat(ledger.markSeen(page(6), "run-3")).isFalse(),
-                () -> assertThat(ledger.recordHookRun(text, HookRun.newBuilder().setHookId("h").setRevisionId("1")
+                () -> assertThat(ledger.recordHookRun(text, HookRun.newBuilder().setResult(HookResult.HOOK_RESULT_COMPLETED)
+                        .setHookId("h").setRevisionId("1")
                         .build(), 0).recorded()).isFalse(),
                 () -> assertThat(ledger.record(derived(ref("text", "t4"), "1", page(4), "1").build(),
                         Optional.of(SourceGuard.newBuilder().setSource(page(4)).setRevisionId("1").build()))
@@ -387,7 +390,7 @@ class LedgerBatchTest {
                 .addCursors(ScopeCursor.newBuilder().setCursor("keep")).build(), begin).skippedScopes()));
 
         assertThat(skipped).containsExactly(page(7));
-        assertThat(ledger.checkpoint("c1").getCursorsList()).extracting(ScopeCursor::getCursor)
+        assertThat(stored(ledger).getCursorsList()).extracting(ScopeCursor::getCursor)
                 .containsExactly("keep");
     }
 
@@ -497,7 +500,8 @@ class LedgerBatchTest {
             case 1 -> ledger -> ledger.markSeen(page, "run-3");
             case 2 -> ledger -> ledger.markSeen(text, "run-3");
             case 3 -> ledger -> recorded(ledger, asset(scope, "2").setScope(OTHER_SPACE), Optional.empty());
-            case 4 -> ledger -> ledger.recordHookRun(page, HookRun.newBuilder().setHookId("h").setRevisionId("1")
+            case 4 -> ledger -> ledger.recordHookRun(page, HookRun.newBuilder().setResult(HookResult.HOOK_RESULT_COMPLETED)
+                    .setHookId("h").setRevisionId("1")
                     .build(), 0).recorded();
             default -> ledger -> recorded(ledger, derived(ref("text", "new"), "1", page, "1"),
                     Optional.of(SourceGuard.newBuilder().setSource(page).setRevisionId("1").build()));

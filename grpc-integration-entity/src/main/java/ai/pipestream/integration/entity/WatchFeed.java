@@ -1,6 +1,5 @@
 package ai.pipestream.integration.entity;
 
-import ai.pipestream.integration.v1.Action;
 import ai.pipestream.integration.v1.Asset;
 import ai.pipestream.integration.v1.Change;
 import ai.pipestream.integration.v1.ChangeOperation;
@@ -45,13 +44,14 @@ import java.util.concurrent.TimeUnit;
  * cursor and the time its last full sweep counts from, records every frame
  * of every pass and acks it; at a scope marker it reconciles the marker and
  * merges the cursor it carries, and the time it dates its scope with, into
- * the checkpoint, and after each pass_completed it begins the next pass,
+ * the checkpoint, at a progress frame it stores where the scope's sweep goes
+ * on, and after each pass_completed it begins the next pass,
  * merges the cursors of the pass_completed and logs PassRecorded.
  * The stream is opened again from the stored entries after UNAVAILABLE or
  * RESOURCE_EXHAUSTED (after RetryInfo's delay or a backoff), and when a
  * scope the run covers is deleted, by the stream itself or on the ledger,
  * or is left out of a checkpoint merge. A scope is covered when the request
- * names it or the stream holds a cursor of it. Every other failure ends the feed, a
+ * names it or the stream holds a cursor or the progress of it. Every other failure ends the feed, a
  * frame larger than the core accepts among them.
  */
 final class WatchFeed {
@@ -138,16 +138,18 @@ final class WatchFeed {
         StartWatchRequest request = current.getWatchRequest();
         Connectors.Resolved connection = connectors.saved(current.getConnectionId());
         PassSteps.Pass pass = begin(run, connection, current, current.getPasses() + 1);
+        long began = pass.begin();
         List<ScopeCursor> since = since(current);
         Stream stream = new Stream();
         request.getScopeList().forEach(scope -> stream.covered.add(key(scope)));
-        since.stream().filter(cursor -> !cursor.getCursor().isEmpty())
+        pass.goesOn(since);
+        since.stream().filter(cursor -> !cursor.getCursor().isEmpty() || !cursor.getSweepCursor().isEmpty())
                 .forEach(cursor -> stream.covered.add(key(cursor.getScope())));
         Context.CancellableContext streamContext = run.context.withCancellation();
         try {
             streamContext.run(() -> {
-                ledger.watch(WatchRequest.newBuilder().setConnectionId(current.getConnectionId()).build(),
-                        scopeWatcher(stream, streamContext));
+                ledger.watch(WatchRequest.newBuilder().setConnectionId(current.getConnectionId())
+                        .setAfterPosition(began).build(), scopeWatcher(stream, began, streamContext));
                 ConnectorServiceGrpc.newStub(connection.channel()).watchChanges(connectorObserver(stream));
             });
             stream.requests.onNext(WatchChangesRequest.newBuilder().setOpen(open(connection, current, since,
@@ -202,6 +204,12 @@ final class WatchFeed {
                     return null;
                 }
             }
+            case SCOPE_PROGRESS -> {
+                stream.covered.add(key(event.getScopeProgress().getScope()));
+                if (!steps.progress(pass, event.getScopeProgress())) {
+                    return null;
+                }
+            }
             case SOURCE_EVENT -> steps.frame(run, event);
             case PASS_COMPLETED -> {
                 steps.frame(run, event);
@@ -227,11 +235,10 @@ final class WatchFeed {
         completed.getCursorsList().forEach(cursor -> stream.covered.add(key(cursor.getScope())));
         boolean whole = steps.complete(pass, completed);
         Timestamp now = now();
-        run.update(builder -> builder.setPasses(number).setLastPassAt(now).clearCursors()
-                .addAllCursors(pass.cursors()));
+        run.update(builder -> builder.setPasses(number).setLastPassAt(now));
         log.store().put(run.snapshot());
         log.append(run.runId(), WatchRunResponse.newBuilder().setPassRecorded(PassRecorded.newBuilder()
-                .setPass(number).setPassRunId(pass.passRunId()).addAllCursors(pass.cursors())
+                .setPass(number).setPassRunId(pass.passRunId()).setMergedEntries(pass.merged())
                 .putAllEntityCounts(pass.counts()).setErrors(pass.errors()).setReconciled(pass.reconciled())
                 .setBeginPosition(pass.begin()).setFull(completed.getFull())));
         return whole ? next : null;
@@ -240,8 +247,8 @@ final class WatchFeed {
     /** The entries a stream opens from: the stored checkpoint once a pass was recorded, else as the run started. */
     private List<ScopeCursor> since(Run run) {
         StartWatchRequest request = run.getWatchRequest();
-        return run.getPasses() > 0 ? steps.stored(run.getConnectionId())
-                : steps.since(run, request.getSinceList(), request.getResume());
+        return run.getPasses() > 0 ? steps.stored(run.getConnectionId(), request.getScopeList())
+                : steps.since(run, request.getScopeList(), request.getSinceList(), request.getResume());
     }
 
     /** Begins a pass of the run under its own id. */
@@ -253,7 +260,7 @@ final class WatchFeed {
         return steps.begin(run, new EntityRecorder.Source(connection.registration(), current.getConnectionId(),
                 current.getRunId() + "-pass-" + number,
                 request.hasOptions() ? request.getOptions() : Any.getDefaultInstance()),
-                new PostHooks.Trigger(Action.ACTION_WATCH, request), reconciling);
+                reconciling);
     }
 
     private static WatchOpen open(Connectors.Resolved connection, Run run, List<ScopeCursor> since,
@@ -308,13 +315,14 @@ final class WatchFeed {
                 && stream.covered.contains(key(change.getEntity().getRef()));
     }
 
-    /** Asks for the stream to be opened again when the row of a covered scope is deleted. */
-    private static StreamObserver<WatchResponse> scopeWatcher(Stream stream, Context.CancellableContext context) {
+    /** Asks for the stream to be opened again when the row of a covered scope was deleted after a position. */
+    private static StreamObserver<WatchResponse> scopeWatcher(Stream stream, long position,
+            Context.CancellableContext context) {
         return new StreamObserver<>() {
             @Override
             public void onNext(WatchResponse response) {
                 Asset asset = response.getAsset();
-                if (asset.hasDeletedAt() && stream.covered.contains(key(asset.getRef()))) {
+                if (asset.getDeletedPosition() > position && stream.covered.contains(key(asset.getRef()))) {
                     stream.items.add(new Reopen());
                 }
             }

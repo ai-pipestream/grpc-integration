@@ -13,6 +13,7 @@ import ai.pipestream.integration.v1.PassCompleted;
 import ai.pipestream.integration.v1.Run;
 import ai.pipestream.integration.v1.RunKind;
 import ai.pipestream.integration.v1.RunState;
+import ai.pipestream.integration.v1.ScopeCursor;
 import ai.pipestream.integration.v1.StartExtractRequest;
 import ai.pipestream.integration.v1.StartWatchRequest;
 import ai.pipestream.integration.v1.WatchRunResponse;
@@ -46,8 +47,8 @@ import java.util.concurrent.TimeoutException;
  * RUNNING run per scope. A run the process stopped under stays RUNNING in
  * the store and starts again when the store is opened by the next process:
  * an Extract run reads its pass again and a watch run opens its feed again,
- * both from the stored cursors of the scopes the run had finished
- * ({@link PassSteps#since}). When a sink binding with resolve_access
+ * both from the stored cursors of the scopes the run had finished and the
+ * stored progress of the sweeps it had not ({@link PassSteps#since}). When a sink binding with resolve_access
  * delivers the connection, its stale access is refreshed before the run
  * reads anything.
  */
@@ -76,7 +77,6 @@ final class Runs implements AutoCloseable {
      *
      * @param connectors resolves the saved connections
      * @param hooks runs the PRE hooks
-     * @param postHooks runs the POST hooks on each recorded change
      * @param recorder records the changes
      * @param ledgerWrite begins passes, marks rows seen, reconciles and stores checkpoints
      * @param ledger reads the checkpoint
@@ -84,14 +84,14 @@ final class Runs implements AutoCloseable {
      * @param log the store and log of the runs
      * @param accessRefresh refreshes the connection's access when a run starts or resumes
      */
-    Runs(Connectors connectors, PreHooks hooks, PostHooks postHooks, EntityRecorder recorder,
+    Runs(Connectors connectors, PreHooks hooks, EntityRecorder recorder,
             LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite,
             LedgerServiceGrpc.LedgerServiceBlockingStub ledger, LedgerServiceGrpc.LedgerServiceStub ledgerWatch,
             RunLog log, AccessRefresh accessRefresh) {
         this.accessRefresh = accessRefresh;
         this.connectors = connectors;
         this.hooks = hooks;
-        this.steps = new PassSteps(recorder, postHooks, ledgerWrite, ledger, log);
+        this.steps = new PassSteps(recorder, ledgerWrite, ledger, log);
         this.feeds = new WatchFeed(connectors, steps, log, ledgerWatch);
         this.store = log.store();
         this.log = log;
@@ -172,16 +172,16 @@ final class Runs implements AutoCloseable {
         return all;
     }
 
-    /** The run as it stands; an active run's state and last sequence are read together under its lock. */
+    /** The run as it stands; an active run's state and the ends of its log are read together under its lock. */
     private Run withActive(Run stored) {
         ActiveRun running = active.get(stored.getRunId());
         if (running == null) {
             return stored;
         }
         synchronized (running) {
-            long lastSequence = store.get(stored.getRunId()).map(Run::getLastSequence)
-                    .orElse(stored.getLastSequence());
-            return running.snapshot().toBuilder().setLastSequence(lastSequence).build();
+            Run logged = store.get(stored.getRunId()).orElse(stored);
+            return running.snapshot().toBuilder().setFirstSequence(logged.getFirstSequence())
+                    .setLastSequence(logged.getLastSequence()).build();
         }
     }
 
@@ -329,12 +329,14 @@ final class Runs implements AutoCloseable {
         PassSteps.Pass pass = steps.begin(run, new EntityRecorder.Source(connection.registration(),
                 started.getConnectionId(), started.getRunId(),
                 request.hasOptions() ? request.getOptions() : Any.getDefaultInstance()),
-                new PostHooks.Trigger(Action.ACTION_EXTRACT, request), request.getReconcile()
+                request.getReconcile()
                         ? PassSteps.Reconciling.EVERY_MARKER : PassSteps.Reconciling.RESWEPT_SCOPES_ONLY);
+        List<ScopeCursor> since = PassSteps.withoutTimesAlone(steps.since(started, request.getScopeList(),
+                request.getSinceList(), request.getResume()));
+        pass.goesOn(since);
         ExtractRequest.Builder extract = ExtractRequest.newBuilder().setConnection(connection.context())
                 .addAllScope(request.getScopeList()).addAllKinds(request.getKindsList())
-                .addAllSince(PassSteps.withoutTimesAlone(
-                        steps.since(started, request.getSinceList(), request.getResume())))
+                .addAllSince(since)
                 .setMetadataOnly(request.getMetadataOnly())
                 .setRunId(started.getRunId()).setIncludeSecurity(request.getIncludeSecurity())
                 .setOnExpiredCursor(request.getOnExpiredCursor());
@@ -349,6 +351,7 @@ final class Runs implements AutoCloseable {
                 case CHANGE -> steps.record(pass, event.getChange());
                 case ENTITY_ERROR -> steps.entityError(pass, event.getEntityError());
                 case SCOPE_COMPLETED -> steps.marker(pass, event.getScopeCompleted());
+                case SCOPE_PROGRESS -> steps.progress(pass, event.getScopeProgress());
                 case PASS_COMPLETED -> {
                     completed = event.getPassCompleted();
                     steps.frame(run, event);
@@ -381,7 +384,7 @@ final class Runs implements AutoCloseable {
         boolean watch = done.getKind() == RunKind.RUN_KIND_WATCH;
         synchronized (run) {
             log.append(done.getRunId(), WatchRunResponse.newBuilder().setCompleted(ExtractCompleted.newBuilder()
-                    .setRunId(done.getRunId()).addAllCursors(done.getCursorsList())
+                    .setRunId(done.getRunId()).setMergedEntries(done.getMergedEntries())
                     .setCheckpointStored(watch ? done.getPasses() > 0 : done.getCheckpointStored())
                     .putAllEntityCounts(done.getEntityCountsMap()).setErrors(done.getErrors())
                     .setReconciled(done.getReconciled()).setState(state)

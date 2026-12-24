@@ -3,6 +3,7 @@ package ai.pipestream.integration.ledger;
 import ai.pipestream.integration.v1.Asset;
 import ai.pipestream.integration.v1.Checkpoint;
 import ai.pipestream.integration.v1.ListAssetsRequest;
+import ai.pipestream.integration.v1.ScopeCursor;
 
 import java.util.List;
 import java.util.Set;
@@ -69,6 +70,26 @@ class ForwardingStore implements LedgerStore {
     }
 
     @Override
+    public List<CheckpointEntry> checkpointEntries(String connectionId, String scopeId, int limit) {
+        return store.checkpointEntries(connectionId, scopeId, limit);
+    }
+
+    @Override
+    public ScopeCursor checkpointEntry(String connectionId, String scopeId) {
+        return store.checkpointEntry(connectionId, scopeId);
+    }
+
+    @Override
+    public void putCheckpointEntry(String connectionId, CheckpointEntry entry) {
+        store.putCheckpointEntry(connectionId, entry);
+    }
+
+    @Override
+    public boolean removeCheckpointEntry(String connectionId, String scopeId) {
+        return store.removeCheckpointEntry(connectionId, scopeId);
+    }
+
+    @Override
     public List<Listed> after(String assetId, ListAssetsRequest filter, int limit) {
         return store.after(assetId, filter, limit);
     }
@@ -120,18 +141,23 @@ class ForwardingStore implements LedgerStore {
     }
 
     @Override
-    public List<Versioned> versions(String connectionId, long rowVersion, Set<String> kinds, int limit) {
+    public List<Positioned> versions(String connectionId, long rowVersion, Set<String> kinds, int limit) {
         return store.versions(connectionId, rowVersion, kinds, limit);
     }
 
     @Override
-    public DeliveryMark deliveryMark(String bindingId, String connectionId) {
-        return store.deliveryMark(bindingId, connectionId);
+    public List<Positioned> changes(String connectionId, long changePosition, Set<String> kinds, int limit) {
+        return store.changes(connectionId, changePosition, kinds, limit);
     }
 
     @Override
-    public void putDeliveryMark(String bindingId, String connectionId, DeliveryMark mark) {
-        store.putDeliveryMark(bindingId, connectionId, mark);
+    public Mark mark(String reader, String connectionId) {
+        return store.mark(reader, connectionId);
+    }
+
+    @Override
+    public void putMark(String reader, String connectionId, Mark mark) {
+        store.putMark(reader, connectionId, mark);
     }
 
     @Override

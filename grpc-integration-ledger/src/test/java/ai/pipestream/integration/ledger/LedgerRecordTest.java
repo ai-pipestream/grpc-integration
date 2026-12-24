@@ -6,6 +6,7 @@ import ai.pipestream.integration.v1.AssetStatus;
 import ai.pipestream.integration.v1.EntityAccess;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.EntityRevision;
+import ai.pipestream.integration.v1.HookResult;
 import ai.pipestream.integration.v1.HookRun;
 import ai.pipestream.integration.v1.ListAssetsRequest;
 import ai.pipestream.integration.v1.SinkDelivery;
@@ -441,7 +442,8 @@ class LedgerRecordTest {
     @Test
     void aDeletedRowLivesAgainOnTheRevisionAndFingerprintItWasDeletedWith() {
         record(asset(PAGE, "1"));
-        ledger.recordHookRun(PAGE, HookRun.newBuilder().setHookId("h").setRevisionId("1").build(), 0);
+        ledger.recordHookRun(PAGE, HookRun.newBuilder().setResult(HookResult.HOOK_RESULT_COMPLETED)
+                .setHookId("h").setRevisionId("1").build(), 0);
         Asset deleted = delete(ledger, PAGE, "run-1", "", Optional.empty()).get(0).asset();
 
         Ledger.Recorded revived = record(asset(PAGE, "1"));
@@ -459,7 +461,7 @@ class LedgerRecordTest {
     // ---- rules 5 and 6 -------------------------------------------------------
 
     @Test
-    void aPartialEnvelopeOfTheCurrentRevisionIsHistoryOnlyAndNeverAConflict() {
+    void aPartialEnvelopeOfTheCurrentRevisionWritesNothingAndIsNeverAConflict() {
         Asset full = record(asset(PAGE, "1").setTitle("Full").setObservedAt(time(100))).asset();
 
         Ledger.Recorded partial = record(asset(PAGE, "1").setPartial(true).setFingerprint("other")
@@ -472,7 +474,7 @@ class LedgerRecordTest {
         assertThat(partial.asset().getTitle()).isEqualTo("Full");
         assertThat(partial.asset().getRowVersion()).isEqualTo(full.getRowVersion());
         assertThat(partial.asset().getObservedAt()).isEqualTo(time(200));
-        assertThat(history(PAGE)).extracting(Asset::getPartial).containsExactly(true, false);
+        assertThat(history(PAGE)).containsExactly(full);
     }
 
     @Test

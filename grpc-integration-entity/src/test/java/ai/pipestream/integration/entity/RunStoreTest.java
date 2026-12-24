@@ -2,6 +2,7 @@ package ai.pipestream.integration.entity;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.ExtractCompleted;
 import ai.pipestream.integration.v1.Run;
 import ai.pipestream.integration.v1.RunState;
@@ -15,9 +16,12 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Both run stores keep runs newest first, number each log from 1 and keep the
- * markers of a pass since it last began; SQLite keeps them across a reopen.
+ * markers of a pass since it last began and the scopes a run merged; SQLite keeps them across a reopen.
  */
 class RunStoreTest {
+
+    private static final EntityRef SPACE = EntityRef.newBuilder().setConnectorId("confluence")
+            .setConnectionId("conn-1").setKind("space").setNativeId("S1").build();
 
     @TempDir
     Path dir;
@@ -38,30 +42,59 @@ class RunStoreTest {
         store.append("run-a", completed("run-a"));
         store.append("run-a", completed("run-a"));
         store.beginPass("run-a", "conn-1", 5);
-        store.addMarker("run-a", marker("dropped"));
+        store.addMarker("run-a", marker("dropped", 5));
         store.beginPass("run-a", "conn-1", 7);
-        store.addMarker("run-a", marker("first"));
-        store.addMarker("run-a", marker("second"));
+        store.addMarker("run-a", marker("first", 7));
+        store.addMarker("run-a", marker("second", 5));
         store.beginPass("run-b-pass-1", "conn-2", 9);
+        store.addMergedScopes("run-a", List.of(EntityRef.getDefaultInstance(), SPACE));
+        store.addMergedScopes("run-a", List.of(SPACE));
+        store.addSweepingScope("run-a", SPACE);
+        store.addSweepingScope("run-a", SPACE);
+        store.addSweepingScope("run-b", EntityRef.getDefaultInstance());
     }
 
-    private static ScopeCompleted marker(String snapshotId) {
-        return ScopeCompleted.newBuilder().setSnapshotId(snapshotId).addEnumeratedKinds("page").build();
+    private static RunStore.Marker marker(String snapshotId, long beginPosition) {
+        return new RunStore.Marker(ScopeCompleted.newBuilder().setSnapshotId(snapshotId).addEnumeratedKinds("page")
+                .build(), beginPosition);
     }
 
     private static void check(RunStore store) {
         assertThat(store.all()).extracting(Run::getRunId).containsExactly("run-b", "run-a");
         assertThat(store.get("run-a").orElseThrow().getLastSequence()).isEqualTo(2);
+        assertThat(store.get("run-a").orElseThrow().getFirstSequence()).isEqualTo(1);
         assertThat(store.get("run-b").orElseThrow().getLastSequence()).isZero();
+        assertThat(store.get("run-b").orElseThrow().getFirstSequence()).isEqualTo(1);
         assertThat(store.get("run-c")).isEmpty();
         assertThat(store.after("run-a", 0, 10)).extracting(WatchRunResponse::getSequence).containsExactly(1L, 2L);
         assertThat(store.after("run-a", 1, 10)).extracting(WatchRunResponse::getSequence).containsExactly(2L);
         assertThat(store.after("run-a", 0, 1)).hasSize(1);
         assertThat(store.after("run-b", 0, 10)).isEmpty();
         assertThat(store.pass("run-a")).contains(new RunStore.Pass("run-a", "conn-1", 7,
-                List.of(marker("first"), marker("second"))));
+                List.of(marker("first", 7), marker("second", 5))));
         assertThat(store.pass("run-b-pass-1")).contains(new RunStore.Pass("run-b-pass-1", "conn-2", 9, List.of()));
         assertThat(store.pass("run-b")).isEmpty();
+        assertThat(store.mergedScopes("run-a")).containsExactlyInAnyOrder(EntityRef.getDefaultInstance(), SPACE);
+        assertThat(store.mergedScopes("run-b")).isEmpty();
+        assertThat(store.sweepingScopes("run-a")).containsExactly(SPACE);
+        assertThat(store.sweepingScopes("run-b")).containsExactly(EntityRef.getDefaultInstance());
+        assertThat(store.sweepingScopes("run-c")).isEmpty();
+    }
+
+    /** Prunes a log, which keeps its newest frame and its numbering. */
+    private static void prune(RunStore store) {
+        store.append("run-a", completed("run-a"));
+        store.prune("run-a", 1);
+        store.prune("run-b", 9);
+
+        assertThat(store.after("run-a", 0, 10)).extracting(WatchRunResponse::getSequence).containsExactly(2L, 3L);
+        assertThat(store.get("run-a").orElseThrow().getFirstSequence()).isEqualTo(2);
+        assertThat(store.all()).extracting(Run::getFirstSequence).containsExactly(1L, 2L);
+
+        store.prune("run-a", 9);
+
+        assertThat(store.after("run-a", 0, 10)).extracting(WatchRunResponse::getSequence).containsExactly(3L);
+        assertThat(store.append("run-a", completed("run-a")).getSequence()).isEqualTo(4);
     }
 
     @Test
@@ -69,6 +102,7 @@ class RunStoreTest {
         try (RunStore store = RunStore.open("")) {
             fill(store);
             check(store);
+            prune(store);
         }
     }
 
@@ -83,6 +117,7 @@ class RunStoreTest {
             check(reopened);
             reopened.put(run("run-a", 10).toBuilder().setState(RunState.RUN_STATE_COMPLETED).build());
             assertThat(reopened.get("run-a").orElseThrow().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+            prune(reopened);
         }
     }
 }

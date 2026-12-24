@@ -2,6 +2,7 @@ package ai.pipestream.integration.ledger;
 
 import ai.pipestream.integration.v1.AclCompleteness;
 import ai.pipestream.integration.v1.Asset;
+import ai.pipestream.integration.v1.Checkpoint;
 import ai.pipestream.integration.v1.EntityAccess;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.EntityRevision;
@@ -95,5 +96,10 @@ final class LedgerFixtures {
 
     static Timestamp time(long seconds) {
         return Timestamp.newBuilder().setSeconds(seconds).build();
+    }
+
+    /** The checkpoint of connection c1 with all its entries. */
+    static Checkpoint stored(Ledger ledger) {
+        return ledger.checkpoint("c1", List.of(), 100, "").checkpoint();
     }
 }

@@ -10,6 +10,8 @@ import ai.pipestream.integration.v1.DeliveryAck;
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.GetAssetRequest;
 import ai.pipestream.integration.v1.GetCheckpointRequest;
+import ai.pipestream.integration.v1.GetCheckpointResponse;
+import ai.pipestream.integration.v1.HookResult;
 import ai.pipestream.integration.v1.HookRun;
 import ai.pipestream.integration.v1.LedgerServiceGrpc;
 import ai.pipestream.integration.v1.LedgerWriteServiceGrpc;
@@ -21,6 +23,8 @@ import ai.pipestream.integration.v1.ListUndeliveredResponse;
 import ai.pipestream.integration.v1.MarkAssetSeenRequest;
 import ai.pipestream.integration.v1.PutCheckpointRequest;
 import ai.pipestream.integration.v1.PutCheckpointResponse;
+import ai.pipestream.integration.v1.PutSweepProgressRequest;
+import ai.pipestream.integration.v1.PutSweepProgressResponse;
 import ai.pipestream.integration.v1.ReconcileRequest;
 import ai.pipestream.integration.v1.ReconcileResponse;
 import ai.pipestream.integration.v1.ReconcileScopeRequest;
@@ -59,6 +63,8 @@ import java.time.InstantSource;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 
 import static ai.pipestream.integration.ledger.LedgerFixtures.access;
 import static ai.pipestream.integration.ledger.LedgerFixtures.asset;
@@ -71,8 +77,6 @@ import static org.assertj.core.api.Assertions.catchThrowableOfType;
 /** Both ledger services over in-process gRPC. */
 class LedgerGrpcServiceTest {
 
-    private static final int WATCH_BACKLOG = 2;
-    private static final int SNAPSHOT_PAGE = 2;
     private static final EntityRef SPACE = ref("space", "S1");
     private static final EntityRef PAGE = ref("page", "1");
 
@@ -95,7 +99,7 @@ class LedgerGrpcServiceTest {
         String name = InProcessServerBuilder.generateName();
         server = InProcessServerBuilder.forName(name)
                 .directExecutor()
-                .addService(new LedgerGrpcService(ledger, WATCH_BACKLOG, SNAPSHOT_PAGE))
+                .addService(new LedgerGrpcService(ledger))
                 .addService(new LedgerWriteGrpcService(ledger))
                 .build()
                 .start();
@@ -122,10 +126,10 @@ class LedgerGrpcServiceTest {
     /** A client that takes a server stream one message at a time, when the test asks. */
     private static final class Pull<Q, R> implements ClientResponseObserver<Q, R> {
 
-        private final List<R> received = new ArrayList<>();
+        private final List<R> received = new CopyOnWriteArrayList<>();
         private ClientCallStreamObserver<Q> call;
-        private Throwable error;
-        private boolean completed;
+        private volatile Throwable error;
+        private volatile boolean completed;
 
         @Override
         public void beforeStart(ClientCallStreamObserver<Q> requestStream) {
@@ -151,13 +155,22 @@ class LedgerGrpcServiceTest {
         void take(int count) {
             call.request(count);
         }
+
+        /** Waits until so many messages came; the ones after them are not waited for. */
+        List<R> await(int count) throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (received.size() < count && error == null && System.nanoTime() < deadline) {
+                Thread.sleep(2);
+            }
+            return List.copyOf(received);
+        }
     }
 
     /** The server side of a stream whose client is ready when the test says so. */
     private static final class Taken<T> extends ServerCallStreamObserver<T> {
 
-        private final List<T> sent = new ArrayList<>();
-        private boolean ready;
+        private final List<T> sent = new CopyOnWriteArrayList<>();
+        private volatile boolean ready;
         private Runnable onReady = () -> { };
         private Throwable error;
         private boolean completed;
@@ -508,6 +521,80 @@ class LedgerGrpcServiceTest {
                 .isEqualTo(Status.Code.INVALID_ARGUMENT);
     }
 
+    @Test
+    void theProgressOfASweepIsServedWithTheCheckpoint() {
+        record(asset(SPACE, "1"));
+        long begin = writes.beginPass(BeginPassRequest.newBuilder().setConnectionId("c1").setRunId("run-1")
+                .build()).getPosition();
+        PutSweepProgressRequest progress = PutSweepProgressRequest.newBuilder().setConnectionId("c1")
+                .setRunId("run-1").setScope(SPACE).setCursor("page-7").setBeginPosition(begin).build();
+        ScopeCursor stored = ScopeCursor.newBuilder().setScope(SPACE).setSweepCursor("page-7")
+                .setSweepBeginPosition(begin).build();
+
+        assertThat(writes.putSweepProgress(progress))
+                .isEqualTo(PutSweepProgressResponse.newBuilder().setEntry(stored).build());
+        assertThat(reads.getCheckpoint(GetCheckpointRequest.newBuilder().setConnectionId("c1").build())
+                .getCheckpoint().getCursorsList()).containsExactly(stored);
+
+        drain(writes.deleteAsset(DeleteAssetRequest.newBuilder().setRef(SPACE).build()));
+        assertThat(writes.putSweepProgress(progress))
+                .isEqualTo(PutSweepProgressResponse.newBuilder().setSkipped(true).build());
+        assertThat(code(() -> writes.putSweepProgress(PutSweepProgressRequest.getDefaultInstance())))
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+
+    private static ScopeCursor entry(EntityRef scope) {
+        return ScopeCursor.newBuilder().setScope(scope).setCursor("at-" + scope.getNativeId()).build();
+    }
+
+    /** Reads the entries of scopes page by page, and checks the size of every page but the last. */
+    private List<ScopeCursor> entries(int pageSize, EntityRef... scopes) {
+        List<ScopeCursor> entries = new ArrayList<>();
+        GetCheckpointRequest.Builder request = GetCheckpointRequest.newBuilder().setConnectionId("c1")
+                .addAllScopes(List.of(scopes)).setPageSize(pageSize);
+        do {
+            GetCheckpointResponse page = reads.getCheckpoint(request.build());
+            assertThat(page.getCheckpoint().getRunId()).isEqualTo("run-1");
+            if (!page.getNextPageToken().isEmpty()) {
+                assertThat(page.getCheckpoint().getCursorsCount()).isEqualTo(pageSize);
+            }
+            entries.addAll(page.getCheckpoint().getCursorsList());
+            request.setPageToken(page.getNextPageToken());
+        } while (!request.getPageToken().isEmpty());
+        return entries;
+    }
+
+    @Test
+    void aCheckpointIsReadInPagesAndForTheScopesNamedWithWhatIsRecordedUnderThem() {
+        EntityRef other = ref("space", "S2");
+        EntityRef child = ref("page", "P2");
+        EntityRef elsewhere = ref("page", "P3");
+        EntityRef unknown = ref("page", "P4");
+        record(asset(SPACE, "1"));
+        record(asset(other, "1"));
+        record(asset(PAGE, "1").setScope(SPACE));
+        record(asset(child, "1").setScope(PAGE));
+        record(asset(elsewhere, "1").setScope(other));
+        ScopeCursor all = ScopeCursor.newBuilder().setCursor("all").build();
+        writes.putCheckpoint(PutCheckpointRequest.newBuilder().setBeginPosition(1)
+                .setCheckpoint(Checkpoint.newBuilder().setConnectionId("c1").setRunId("run-1")
+                        .addCursors(entry(other)).addCursors(entry(elsewhere)).addCursors(entry(SPACE))
+                        .addCursors(entry(unknown)).addCursors(all).addCursors(entry(child))).build());
+
+        for (int pageSize : List.of(1, 2, 5, 6, 100)) {
+            assertThat(entries(pageSize)).as("pages of %d", pageSize).containsExactly(all, entry(child),
+                    entry(elsewhere), entry(unknown), entry(SPACE), entry(other));
+            assertThat(entries(pageSize, SPACE)).as("pages of %d", pageSize).containsExactly(all, entry(child),
+                    entry(unknown), entry(SPACE));
+            assertThat(entries(pageSize, elsewhere, ref("space", "S9"))).as("pages of %d", pageSize)
+                    .containsExactly(all, entry(elsewhere), entry(unknown));
+        }
+        assertThat(code(() -> reads.getCheckpoint(GetCheckpointRequest.newBuilder().setConnectionId("c1")
+                .setPageToken("nonsense").build()))).isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(code(() -> reads.getCheckpoint(GetCheckpointRequest.newBuilder().setConnectionId("c1")
+                .addScopes(EntityRef.getDefaultInstance()).build()))).isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+
     // ---- RecordDelivery, RecordHookRun, lists ----------------------------------
 
     @Test
@@ -548,7 +635,8 @@ class LedgerGrpcServiceTest {
     @Test
     void aHookRunIsRecordedOnlyWhileTheRowIsWhereTheRunStarted() {
         record(asset(PAGE, "1"));
-        HookRun run = HookRun.newBuilder().setHookId("parse").setHookVersion("1").setRevisionId("1")
+        HookRun run = HookRun.newBuilder().setResult(HookResult.HOOK_RESULT_COMPLETED)
+                .setHookId("parse").setHookVersion("1").setRevisionId("1")
                 .build();
 
         RecordHookRunResponse recorded = writes.recordHookRun(RecordHookRunRequest.newBuilder()
@@ -604,127 +692,122 @@ class LedgerGrpcServiceTest {
 
     // ---- Watch -----------------------------------------------------------------
 
+    /** The entity and revision of each row a watch sent. */
+    private static List<String> sent(List<WatchResponse> responses) {
+        return responses.stream().map(WatchResponse::getAsset)
+                .map(row -> row.getRef().getNativeId() + "@" + row.getRevisionId()).toList();
+    }
+
     @Test
-    void watchSendsTheSnapshotThenEveryMutationOfTheConnectionItAsksFor() {
+    void watchSendsTheRowsOfTheConnectionAsTheyAreAndThenEachAsItIsWritten() throws Exception {
         Asset before = record(asset(PAGE, "1")).getAsset();
         record(asset(ref("c2", "page", "1"), "1"));
         Pull<WatchRequest, WatchResponse> pull = new Pull<>();
 
-        asyncReads.watch(WatchRequest.newBuilder().setConnectionId("c1").setIncludeSnapshot(true)
-                .build(), pull);
+        asyncReads.watch(WatchRequest.newBuilder().setConnectionId("c1").build(), pull);
         pull.take(10);
+        assertThat(pull.await(1)).extracting(WatchResponse::getAsset).containsExactly(before);
         Asset written = record(asset(PAGE, "2")).getAsset();
+        assertThat(pull.await(2)).extracting(WatchResponse::getAsset).containsExactly(before, written);
         record(asset(ref("c2", "page", "1"), "2"));
         Asset deleted = drain(writes.deleteAsset(DeleteAssetRequest.newBuilder().setRef(PAGE).build()))
                 .get(0).getAsset();
 
-        assertThat(pull.received).extracting(WatchResponse::getAsset)
-                .containsExactly(before, written, deleted);
+        assertThat(pull.await(3)).extracting(WatchResponse::getAsset).containsExactly(before, written, deleted);
         assertThat(pull.completed).isFalse();
         assertThat(pull.error).isNull();
     }
 
     @Test
-    void aSnapshotLargerThanAPageIsReadAsTheClientTakesItWithMutationsInOrder() {
-        List<EntityRef> pages = List.of(ref("page", "a"), ref("page", "b"), ref("page", "c"),
-                ref("page", "d"), ref("page", "e"));
-        pages.forEach(page -> record(asset(page, "1")));
+    void aWatchGoesOnAfterThePositionItIsGivenInRowVersionOrder() throws Exception {
+        record(asset(ref("page", "a"), "1"));
+        long position = record(asset(ref("page", "b"), "1")).getAsset().getRowVersion();
+        record(asset(ref("page", "c"), "1"));
+        record(asset(ref("page", "a"), "2"));
         Pull<WatchRequest, WatchResponse> pull = new Pull<>();
 
-        asyncReads.watch(WatchRequest.newBuilder().setIncludeSnapshot(true).build(), pull);
-        pull.take(1);
-        Asset passed = record(asset(pages.get(0), "2")).getAsset();
-        Asset ahead = record(asset(pages.get(4), "2")).getAsset();
-        Asset added = record(asset(ref("page", "f"), "1")).getAsset();
-        pull.take(20);
-        Asset later = record(asset(pages.get(2), "2")).getAsset();
+        asyncReads.watch(WatchRequest.newBuilder().setConnectorId("confluence").setAfterPosition(position).build(),
+                pull);
+        pull.take(10);
 
-        assertThat(pull.received).extracting(response -> response.getAsset().getRef().getNativeId()
-                + "@" + response.getAsset().getRevisionId())
-                .containsExactly("a@1", "b@1", "a@2", "c@1", "d@1", "e@2", "f@1", "c@2");
-        assertThat(pull.received).extracting(WatchResponse::getAsset)
-                .contains(passed, ahead, added, later);
-        assertThat(pull.error).isNull();
+        assertThat(sent(pull.await(2))).containsExactly("c@1", "a@2");
     }
 
     @Test
-    void aWriteReadsNoSnapshotForAWatcher() {
-        HoldingStore store = new HoldingStore(new MemoryLedgerStore());
-        try (Ledger watched = new Ledger(store, new LedgerFixtures.TestClock(), 2)) {
-            for (int i = 0; i < 6; i++) {
-                watched.record(asset(ref("page", "p" + i), "1").build(), Optional.empty());
-            }
-            Taken<WatchResponse> watcher = new Taken<>(false);
-            new LedgerGrpcService(watched).watch(WatchRequest.newBuilder().setConnectionId("c1")
-                    .setIncludeSnapshot(true).build(), watcher);
-            watcher.ready = true;
-            store.reset();
+    void aSightingAnOutcomeAndAReceiptAreNotSent() throws Exception {
+        Asset written = record(asset(PAGE, "1")).getAsset();
+        Pull<WatchRequest, WatchResponse> pull = new Pull<>();
+        asyncReads.watch(WatchRequest.getDefaultInstance(), pull);
+        pull.take(10);
+        pull.await(1);
 
-            watched.record(asset(ref("page", "p3"), "2").build(), Optional.empty());
+        record(asset(PAGE, "1"));
+        writes.markAssetSeen(MarkAssetSeenRequest.newBuilder().setRef(PAGE).setRunId("run-2").build());
+        writes.recordDelivery(RecordDeliveryRequest.newBuilder().setRef(PAGE).setBindingId("b1")
+                .setRowVersion(written.getRowVersion()).setAck(DeliveryAck.getDefaultInstance()).build());
+        writes.recordHookRun(RecordHookRunRequest.newBuilder().setRef(PAGE)
+                .setHookRun(HookRun.newBuilder().setResult(HookResult.HOOK_RESULT_COMPLETED)
+                        .setHookId("parse").setRevisionId("1")).build());
+        writes.recordWriteReceipt(RecordWriteReceiptRequest.newBuilder().setReceipt(
+                WriteReceipt.newBuilder().setEntity(PAGE).setRevisionId("2")).build());
+        record(asset(ref("page", "2"), "1"));
 
-            assertThat(store.holds()).hasSize(1);
-            assertThat(store.holds().get(0).rows()).isEqualTo(2);
-            watcher.becomeReady();
-            assertThat(watcher.sent).extracting(row -> row.getAsset().getRef().getNativeId())
-                    .containsExactly("p0", "p1", "p2", "p3", "p4", "p5");
-            assertThat(watcher.sent.get(3).getAsset().getRevisionId()).isEqualTo("2");
-        }
+        assertThat(sent(pull.await(2))).containsExactly("1@1", "2@1");
     }
 
     @Test
-    void watchWithNoSnapshotSendsOnlyLaterMutations() {
+    void aLiveWatchSendsOnlyTheRowsWrittenAfterTheCall() throws Exception {
         record(asset(PAGE, "1"));
         Pull<WatchRequest, WatchResponse> pull = new Pull<>();
 
-        asyncReads.watch(WatchRequest.getDefaultInstance(), pull);
+        asyncReads.watch(WatchRequest.newBuilder().setAfterPosition(1).setLiveOnly(true).build(), pull);
         pull.take(10);
         Asset written = record(asset(PAGE, "2")).getAsset();
 
-        assertThat(pull.received).extracting(WatchResponse::getAsset).containsExactly(written);
+        assertThat(pull.await(1)).extracting(WatchResponse::getAsset).containsExactly(written);
     }
 
     @Test
-    void watchHoldsMutationsUntilTheClientTakesThemInOrder() {
-        Pull<WatchRequest, WatchResponse> pull = new Pull<>();
-        asyncReads.watch(WatchRequest.getDefaultInstance(), pull);
+    void aSlowWatcherIsSentEachRowOnceAsItIsWhenTheStreamReachesIt() throws Exception {
+        try (Ledger small = new Ledger(1)) {
+            Taken<WatchResponse> watcher = new Taken<>(false);
+            for (String id : List.of("a", "b", "c")) {
+                small.record(asset(ref("page", id), "1").build(), Optional.empty());
+            }
+            new LedgerGrpcService(small).watch(WatchRequest.getDefaultInstance(), watcher);
+            Thread.sleep(50);
 
-        Asset one = record(asset(PAGE, "1")).getAsset();
-        Asset two = record(asset(PAGE, "2")).getAsset();
-        int beforeAnyRequest = pull.received.size();
-        pull.take(1);
-        int afterOne = pull.received.size();
-        pull.take(1);
+            assertThat(watcher.sent).isEmpty();
+            small.record(asset(ref("page", "b"), "2").build(), Optional.empty());
+            small.record(asset(ref("page", "b"), "3").build(), Optional.empty());
+            watcher.becomeReady();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (watcher.sent.size() < 3 && System.nanoTime() < deadline) {
+                Thread.sleep(2);
+            }
 
-        assertThat(beforeAnyRequest).isZero();
-        assertThat(afterOne).isEqualTo(1);
-        assertThat(pull.received).extracting(WatchResponse::getAsset).containsExactly(one, two);
-    }
-
-    @Test
-    void aWatcherThatFallsBehindTheBacklogIsEndedAndTheLedgerGoesOn() {
-        Pull<WatchRequest, WatchResponse> pull = new Pull<>();
-        asyncReads.watch(WatchRequest.getDefaultInstance(), pull);
-
-        for (int revision = 1; revision <= WATCH_BACKLOG + 1; revision++) {
-            record(asset(PAGE, Integer.toString(revision)));
+            assertThat(sent(List.copyOf(watcher.sent))).containsExactly("a@1", "c@1", "b@3");
+            assertThat(watcher.error).isNull();
         }
-        RecordAssetResponse afterwards = record(asset(PAGE, "after"));
-
-        assertThat(pull.received).isEmpty();
-        assertThat(Status.fromThrowable(pull.error).getCode())
-                .isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
-        assertThat(afterwards.getWritten()).isTrue();
     }
 
     @Test
-    void aCancelledWatchStopsReceiving() {
+    void aWatchFromANegativePositionIsRefused() {
+        assertThat(code(() -> reads.watch(WatchRequest.newBuilder().setAfterPosition(-1).build()).hasNext()))
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+
+    @Test
+    void aCancelledWatchStopsReceiving() throws Exception {
         Pull<WatchRequest, WatchResponse> pull = new Pull<>();
         asyncReads.watch(WatchRequest.getDefaultInstance(), pull);
         pull.take(10);
         record(asset(PAGE, "1"));
+        pull.await(1);
 
         pull.call.cancel("done", null);
         record(asset(PAGE, "2"));
+        Thread.sleep(50);
 
         assertThat(pull.received).hasSize(1);
         assertThat(Status.fromThrowable(pull.error).getCode()).isEqualTo(Status.Code.CANCELLED);

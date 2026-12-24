@@ -13,7 +13,7 @@ import java.util.List;
  * Reconciles on the ledger what one scope marker of a pass listed in full,
  * at the marker and for a reconcile a caller asks for. The rows a
  * deleted access control guarded get their access refreshed. The deletes
- * reach the bound sinks from the ledger, and no POST hook runs on them.
+ * reach the bound sinks from the ledger.
  */
 final class MarkerReconciler {
 
@@ -48,35 +48,39 @@ final class MarkerReconciler {
 
     /**
      * Marks deleted the rows of a marker's scope (of no scope, for the
-     * connection-level marker) that no run has seen since the pass began.
+     * connection-level marker) that no run has seen since the pass its sweep
+     * began in.
      *
      * @param registration the connector that sent the marker
-     * @param pass the pass the marker belongs to; its id is recorded on the rows
-     * @param marker the marker
+     * @param connectionId the connection the pass read
+     * @param passRunId the pass the marker belongs to; recorded on the rows
+     * @param marker the marker, with the position its sweep began at
      * @param kinds the kinds to reconcile, of those the marker {@link #listed}
      * @return the rows marked deleted, cascades included
      */
-    int reconcile(ConnectorRegistration registration, RunStore.Pass pass, ScopeCompleted marker,
+    int reconcile(ConnectorRegistration registration, String connectionId, String passRunId, RunStore.Marker marker,
             List<String> kinds) {
         return recorder.deleting(registration, deleted -> {
-            reconcile(pass, marker, kinds, deleted);
+            reconcile(connectionId, passRunId, marker, kinds, deleted);
             return deleted.size();
         });
     }
 
-    private void reconcile(RunStore.Pass pass, ScopeCompleted marker, List<String> kinds, List<EntityRef> deleted) {
+    private void reconcile(String connectionId, String passRunId, RunStore.Marker swept, List<String> kinds,
+            List<EntityRef> deleted) {
+        ScopeCompleted marker = swept.completed();
         if (marker.hasScope()) {
             ReconcileScopeRequest.Builder scoped = ReconcileScopeRequest.newBuilder()
-                    .setConnectionId(pass.connectionId()).setRunId(pass.passRunId()).addAllKinds(kinds)
-                    .setScope(marker.getScope()).setBeginPosition(pass.beginPosition());
+                    .setConnectionId(connectionId).setRunId(passRunId).addAllKinds(kinds)
+                    .setScope(marker.getScope()).setBeginPosition(swept.beginPosition());
             if (marker.hasStartedAt()) {
                 scoped.setObservedAt(marker.getStartedAt());
             }
             ledger.reconcileScope(scoped.build()).forEachRemaining(row -> deleted.add(row.getAsset().getRef()));
         } else {
             ReconcileRequest.Builder whole = ReconcileRequest.newBuilder()
-                    .setConnectionId(pass.connectionId()).setRunId(pass.passRunId()).addAllKinds(kinds)
-                    .setBeginPosition(pass.beginPosition());
+                    .setConnectionId(connectionId).setRunId(passRunId).addAllKinds(kinds)
+                    .setBeginPosition(swept.beginPosition());
             if (marker.hasStartedAt()) {
                 whole.setObservedAt(marker.getStartedAt());
             }

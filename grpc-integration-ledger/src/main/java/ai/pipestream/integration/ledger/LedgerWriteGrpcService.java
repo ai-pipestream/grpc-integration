@@ -9,6 +9,8 @@ import ai.pipestream.integration.v1.MarkAssetSeenRequest;
 import ai.pipestream.integration.v1.MarkAssetSeenResponse;
 import ai.pipestream.integration.v1.PutCheckpointRequest;
 import ai.pipestream.integration.v1.PutCheckpointResponse;
+import ai.pipestream.integration.v1.PutSweepProgressRequest;
+import ai.pipestream.integration.v1.PutSweepProgressResponse;
 import ai.pipestream.integration.v1.ReconcileRequest;
 import ai.pipestream.integration.v1.ReconcileResponse;
 import ai.pipestream.integration.v1.ReconcileScopeRequest;
@@ -156,6 +158,25 @@ public final class LedgerWriteGrpcService extends LedgerWriteServiceGrpc.LedgerW
                     .setCheckpoint(merged.checkpoint())
                     .addAllSkippedScopes(merged.skippedScopes())
                     .build());
+            observer.onCompleted();
+        } catch (Throwable t) {
+            LedgerErrors.fail(observer, t);
+        }
+    }
+
+    @Override
+    public void putSweepProgress(PutSweepProgressRequest request,
+            StreamObserver<PutSweepProgressResponse> observer) {
+        try {
+            Ledger.Progress put = ledger.putSweepProgress(request.getConnectionId(), request.getRunId(),
+                    request.hasScope() ? Optional.of(request.getScope()) : Optional.empty(),
+                    request.getCursor(), request.getBeginPosition());
+            PutSweepProgressResponse.Builder response = PutSweepProgressResponse.newBuilder()
+                    .setSkipped(put.skipped());
+            if (put.entry() != null) {
+                response.setEntry(put.entry());
+            }
+            observer.onNext(response.build());
             observer.onCompleted();
         } catch (Throwable t) {
             LedgerErrors.fail(observer, t);

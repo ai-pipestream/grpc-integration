@@ -136,7 +136,9 @@ service CatalogService {
 
   // Register a hook exposed by any HookService endpoint. A hook a connector
   // declared changes only when that connector is registered again
-  // (FAILED_PRECONDITION).
+  // (FAILED_PRECONDITION). The first registration of a POST hook_id under
+  // a version fixes its start_position (HookRegistration.backfill); a
+  // later one under the same version keeps it.
   rpc RegisterHook(RegisterHookRequest) returns (RegisterHookResponse);
 
   // Remove a hook registration. A hook a connector declared goes only with

@@ -221,7 +221,8 @@ class IntegrationHostTest {
     }
 
     private IntegrationHost host(String ledger, String catalog, String runs) throws Exception {
-        return host(new HostSettings(0, ledger, Ledger.DEFAULT_BATCH_SIZE, catalog, runs, "", key, TRANSPORT));
+        return host(new HostSettings(0, ledger, Ledger.DEFAULT_BATCH_SIZE, catalog, runs,
+                HostSettings.DEFAULT_RUN_LOG_FRAMES, "", key, TRANSPORT));
     }
 
     private IntegrationHost host(HostSettings settings) throws Exception {
@@ -543,7 +544,7 @@ class IntegrationHostTest {
         assertThatThrownBy(() -> HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
                 GrpcTransport.ENV_MAX_MESSAGE_BYTES, "0")))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("GRPC_MAX_MESSAGE_BYTES");
-        assertThatThrownBy(() -> IntegrationHost.start(new HostSettings(0, "", 1, "", "", "",
+        assertThatThrownBy(() -> IntegrationHost.start(new HostSettings(0, "", 1, "", "", 1, "",
                 Base64.getEncoder().encodeToString(new byte[16]), TRANSPORT)))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("32 bytes");
         assertThatThrownBy(() -> IntegrationHost.start(HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,

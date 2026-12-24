@@ -5,7 +5,7 @@ import ai.pipestream.integration.v1.RefreshAccessRequest;
 import ai.pipestream.integration.v1.TakePositionRequest;
 import io.grpc.Channel;
 
-/** What the catalog asks of the ledger when a sink binding is first put. */
+/** What the catalog asks of the ledger when a sink binding is first put or a POST hook registered. */
 public interface LedgerPositions {
 
     /**

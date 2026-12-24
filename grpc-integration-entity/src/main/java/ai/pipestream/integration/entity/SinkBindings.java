@@ -35,17 +35,18 @@ final class SinkBindings {
     }
 
     /**
-     * Every saved connection.
+     * Every saved connection of a connector.
      *
      * @param catalog the catalog
+     * @param connectorId the connector; empty for every one
      * @return the connection ids in order
      */
-    static List<String> connections(Catalog catalog) {
+    static List<String> connections(Catalog catalog, String connectorId) {
         List<String> connections = new ArrayList<>();
         String token = "";
         do {
             ListConnectionsResponse page = catalog.listConnections(ListConnectionsRequest.newBuilder()
-                    .setPageToken(token).build());
+                    .setConnectorId(connectorId).setPageToken(token).build());
             page.getConnectionsList().stream().map(Connection::getConnectionId).forEach(connections::add);
             token = page.getNextPageToken();
         } while (!token.isEmpty());

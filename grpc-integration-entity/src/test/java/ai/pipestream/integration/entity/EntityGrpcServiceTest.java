@@ -263,7 +263,7 @@ class EntityGrpcServiceTest {
         stub.discoverEntities(request).forEachRemaining(frames::add);
 
         assertThat(frames.getFirst().getHook()).isEqualTo(HookOutcome.newBuilder().setHookId("audit")
-                .setPhase(HookPhase.HOOK_PHASE_PRE).setResult(HookResult.HOOK_RESULT_COMPLETED).build());
+                .setResult(HookResult.HOOK_RESULT_COMPLETED).build());
         assertThat(frames.subList(1, frames.size())).extracting(frame -> frame.getEntity().getRef().getNativeId())
                 .containsExactly("S1", "S2");
         InvokeRequest invoked = hookCalls.getFirst();

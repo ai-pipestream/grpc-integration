@@ -27,7 +27,7 @@ import java.util.Set;
 final class Reconciles {
 
     /** A marker of the pass and the kinds to reconcile after it. */
-    private record Sweep(ScopeCompleted marker, List<String> kinds) {
+    private record Sweep(RunStore.Marker marker, List<String> kinds) {
     }
 
     /** What one call did. */
@@ -110,7 +110,8 @@ final class Reconciles {
                 request), outcomes::add);
         int deleted = 0;
         for (Sweep sweep : sweeps) {
-            deleted += reconciler.reconcile(connection.registration(), pass, sweep.marker(), sweep.kinds());
+            deleted += reconciler.reconcile(connection.registration(), connectionId, passRunId, sweep.marker(),
+                    sweep.kinds());
         }
         return new Reconciled(deleted, outcomes);
     }
@@ -119,13 +120,14 @@ final class Reconciles {
     private static List<Sweep> sweeps(Connectors.Resolved connection, RunStore.Pass pass, Optional<EntityRef> scope,
             List<String> asked) {
         List<Sweep> sweeps = new ArrayList<>();
-        for (ScopeCompleted marker : pass.markers()) {
-            Optional<EntityRef> swept = marker.hasScope() ? Optional.of(marker.getScope()) : Optional.empty();
-            if (swept.equals(scope)) {
+        for (RunStore.Marker swept : pass.markers()) {
+            ScopeCompleted marker = swept.completed();
+            Optional<EntityRef> of = marker.hasScope() ? Optional.of(marker.getScope()) : Optional.empty();
+            if (of.equals(scope)) {
                 List<String> kinds = MarkerReconciler.listed(connection.registration(), marker).stream()
                         .filter(kind -> asked.isEmpty() || asked.contains(kind)).toList();
                 if (!kinds.isEmpty()) {
-                    sweeps.add(new Sweep(marker, kinds));
+                    sweeps.add(new Sweep(swept, kinds));
                 }
             }
         }

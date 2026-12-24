@@ -17,12 +17,12 @@ jobs:
         with:
           repository: ai-pipestream/grpc-confluence
           # Pin consumer revisions that build against this core.
-          ref: 1030fb96bfcdaff4ff5301439091fd5cc6868879
+          ref: 2a43fda40b6bbb83201711a45499f0d3953f618d
           path: grpc-confluence
       - uses: actions/checkout@v5
         with:
           repository: ai-pipestream/grpc-microsoft
-          ref: d5558fccfb5774ce3b879b26f0072d9b384a2b95
+          ref: 869188ecfc19acfaffd144def224437fde500ce1
           path: grpc-microsoft
       - uses: actions/setup-java@v5
         with:

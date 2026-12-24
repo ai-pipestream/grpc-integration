@@ -137,8 +137,9 @@ service ConnectorService {
   // credentials can see. Upstream pagination stays hidden.
   rpc Discover(DiscoverRequest) returns (stream DiscoverResponse);
 
-  // One bounded pass: zero or more changes and entity errors, one marker per
-  // completed scope, then exactly one terminal pass_completed. Never tails.
+  // One bounded pass: zero or more changes, entity errors and progress
+  // frames, one marker per completed scope, then exactly one terminal
+  // pass_completed. Never tails.
   rpc Extract(ExtractRequest) returns (stream ExtractResponse);
 
   // One entity: its envelope first, then content chunks when requested,
@@ -245,15 +246,20 @@ message ExtractRequest {
   repeated EntityRef scope = 2;
   // Kinds to emit; empty = every kind.
   repeated string kinds = 3;
-  // Cursors to resume from. On a resume these are all the stored checkpoint
-  // entries of the connection that hold a cursor, whatever `scope` names:
-  // the connector uses those of what it reads, such as the entry of a drive
-  // below a requested site, and ignores the others. An entry with an empty
-  // cursor and a ScopeCursor.full_sweep_at, which only dates its scope's
-  // full sweep, is left out. A scope no entry covers is swept in full, as
-  // after a pass that ended before it finished the scope. Empty = full
-  // pass. A cursor the source no longer accepts is handled by
-  // on_expired_cursor.
+  // Checkpoint entries to resume from. On a resume the core sends the
+  // stored entries of the scopes `scope` names, of every scope recorded
+  // under them, of every scope the ledger cannot place, and the
+  // connection-wide entry (GetCheckpointRequest.scopes); with `scope`
+  // empty, every stored entry of the connection. The connector uses those
+  // of what it reads, such as the entry of a drive below a requested site,
+  // and ignores the others. An entry that only dates its scope's full sweep
+  // (an empty cursor, a ScopeCursor.full_sweep_at and no sweep_cursor) is
+  // left out. A scope no entry covers is swept in full, as after a pass
+  // that ended before it finished the scope and stored no progress for
+  // it. A scope whose entry holds a sweep_cursor goes on with that sweep
+  // (ScopeProgress). Empty = full pass. A cursor the source no longer
+  // accepts is handled by on_expired_cursor; a sweep_cursor it no longer
+  // accepts starts the scope's sweep over.
   repeated ScopeCursor since = 4;
   // When true, large text bodies may be left out of payloads and every
   // emitted entity is marked partial. Content bytes are never inlined on
@@ -282,6 +288,9 @@ message ExtractRequest {
 // Marker for one completed sweep of a pass: one scope (one space, one
 // drive), or with `scope` unset what belongs to no container (the spaces or
 // sites themselves, users, groups). A sweep that was cut short sends none.
+// A sweep that went on from a ScopeCursor.sweep_cursor sends the marker of
+// the whole sweep: what it sent on the streams before counts as sent
+// before this marker.
 // A scope marker lists kinds with EntityKind.scoped only and the
 // connection-level marker lists the others only; the core ignores a kind
 // listed on the wrong marker.
@@ -292,19 +301,21 @@ message ScopeCompleted {
   string snapshot_id = 2;
   // Entities emitted per kind.
   map<string, int64> entity_counts = 3;
-  // When the scope sweep started.
+  // When the scope sweep started: on the stream it began on, for a sweep
+  // that went on from a sweep_cursor.
   google.protobuf.Timestamp started_at = 4;
   // When it completed.
   google.protobuf.Timestamp completed_at = 5;
   // The kinds the sweep listed in full: everything the scope holds of the
-  // kind was emitted or reported as an EntityError before this marker. The
-  // core reconciles exactly these kinds for this scope, at the marker. Left
-  // out: a kind read only as changes since a cursor, a kind the pass did
-  // not read (lists without the option that sweeps them, security kinds
-  // without include_security), and a kind for which any listing call
-  // failed. Empty = nothing to reconcile. A kind may be listed in full
-  // while others are incremental (permission records read again on every
-  // pass).
+  // kind was emitted or reported as an EntityError before this marker, on
+  // this stream or, for a sweep that went on from a sweep_cursor, on the
+  // streams the sweep ran on before. The core reconciles exactly these
+  // kinds for this scope, at the marker. Left out: a kind read only as
+  // changes since a cursor, a kind the pass did not read (lists without the
+  // option that sweeps them, security kinds without include_security), and
+  // a kind for which any listing call failed. Empty = nothing to
+  // reconcile. A kind may be listed in full while others are incremental
+  // (permission records read again on every pass).
   repeated string enumerated_kinds = 6;
   // Connector-typed detail of the sweep (one of ConnectorDescriptor
   // .event_types); unset when there is none.
@@ -316,12 +327,16 @@ message ScopeCompleted {
   // Position the next pass resumes this scope from: the same kind of value
   // as ScopeCursor.cursor, for `scope` (unset = the connection-wide
   // cursor). It covers only what the stream sent before this marker. Once
-  // that is recorded and its POST hooks have ended, the core reconciles the
-  // marker when it is one it reconciles (the run's `reconcile`, `reswept`,
-  // `full_sweep_at`), then merges the cursor into the stored checkpoint, so
-  // a pass that fails or is cancelled later keeps it. When the reconcile
-  // fails, the pass fails and the cursor is not merged. Empty = the scope's
-  // cursor comes with PassCompleted.cursors, or the scope has none.
+  // that is recorded, the core reconciles the marker when it is one it
+  // reconciles (the run's `reconcile`, `reswept`, `full_sweep_at`), then
+  // merges the cursor into the stored checkpoint, so a pass that fails or
+  // is cancelled later keeps it. The core reconciles and merges with the
+  // position of the pass the sweep began in: in the first pass of a stream
+  // that was sent the scope's sweep_cursor the stored
+  // ScopeCursor.sweep_begin_position, otherwise that of the pass in
+  // progress. When the reconcile fails, the pass fails and the cursor is
+  // not merged. Empty = the scope's cursor comes with
+  // PassCompleted.cursors, or the scope has none.
   string cursor = 9;
   // Set when this pass of a WatchChanges stream swept the scope in full
   // with no cursor (`scope` unset = the connection-level sweep): the pass
@@ -345,6 +360,23 @@ message ScopeCompleted {
   google.protobuf.Timestamp full_sweep_at = 10;
   // Extensible key-value metadata (extension-metadata map - see convention).
   map<string, string> attributes = 99;
+}
+
+// Where the sweep of one scope stands, sent while the sweep runs so that a
+// later stream goes on with it. A connector sends it as often as it likes,
+// or never: a sweep that was cut short and sent none starts over.
+message ScopeProgress {
+  // The scope being swept; unset = the connection-level sweep.
+  EntityRef scope = 1;
+  // Position a later stream goes on with this sweep from. It covers only
+  // what the stream sent before this frame, and holds what the connector
+  // needs to end the sweep as it would have ended: where it reads on, when
+  // the sweep started, and which kinds it still lists in full. Once the
+  // frames before it are recorded, the core stores it as the scope's
+  // ScopeCursor.sweep_cursor (LedgerWriteService.PutSweepProgress), in
+  // place of the one stored before, and sends it back in `since`. The core
+  // may skip a frame when a later one of the scope follows.
+  string cursor = 2;
 }
 
 // One entity the pass could not read, or could not send because it is larger
@@ -413,7 +445,7 @@ message PassCompleted {
 // and the core run stream so clients parse them the same way.
 message ExtractEvent {
   // Exactly one of a change, an entity error, a scope marker, a pass
-  // marker, or a source event.
+  // marker, a source event, or the progress of a sweep.
   oneof event {
     // One upsert or delete.
     Change change = 1;
@@ -426,6 +458,8 @@ message ExtractEvent {
     PassCompleted pass_completed = 4;
     // WatchChanges only: a source event passed on with no change.
     SourceEvent source_event = 5;
+    // Where the sweep of one scope stands.
+    ScopeProgress scope_progress = 6;
   }
 }
 
@@ -495,12 +529,16 @@ message WatchOpen {
   repeated EntityRef scope = 2;
   // Kinds to emit; empty = every kind.
   repeated string kinds = 3;
-  // The stored checkpoint entries to start from: a scope's cursor and the
-  // time its last full sweep counts from (ScopeCursor.full_sweep_at). An
-  // entry with an empty cursor names no position: it only dates the full
-  // sweep of a scope that has no cursor, and nothing is read from it. A
-  // pass sweeps a scope no entry holds a cursor for in full. Empty = the
-  // first pass sweeps every scope in full.
+  // The stored checkpoint entries to start from, chosen as
+  // ExtractRequest.since: a scope's cursor, the time its last full sweep
+  // counts from (ScopeCursor.full_sweep_at) and where a sweep of it that
+  // was cut short goes on (ScopeCursor.sweep_cursor). An entry with an
+  // empty cursor names no position: it only dates the full sweep of a
+  // scope that has no cursor, and nothing is read from it. A pass sweeps a
+  // scope no entry holds a cursor for in full. A scope whose entry holds a
+  // sweep_cursor goes on with that sweep in the first pass, whether or not
+  // its full sweep is due. Empty = the first pass sweeps every scope in
+  // full.
   repeated ScopeCursor since = 4;
   // Same meaning as ExtractRequest.metadata_only, for every pass.
   bool metadata_only = 5;
@@ -535,8 +573,7 @@ message WatchOpen {
 }
 
 // The caller is done with every frame up to one sequence: each change is
-// recorded, every POST hook invocation on it has ended, and the
-// FAIL_ACTION ones completed.
+// recorded.
 message WatchAck {
   // WatchChangesResponse.sequence of the last such frame. The connector
   // may now acknowledge upstream the source events behind the frames up to
