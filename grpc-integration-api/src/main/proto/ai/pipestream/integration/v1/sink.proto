@@ -84,6 +84,9 @@ option java_package = "ai.pipestream.integration.v1";
 //   the binding (SinkDelivery.failed_row_version, Asset.status FAILED) and
 //   the row is not sent to that binding again until it is due at a larger
 //   position.
+// - The core sends a binding several deliveries of different entities before
+//   the first is answered. A failure that ends the stream names no delivery;
+//   the core sends each that was in flight again on a stream of its own.
 // - Each binding is delivered on its own, so a sink that is slow or down
 //   delays only its bindings. A delivery the sink does not answer within
 //   SinkBinding.delivery_timeout is cancelled and sent again after a

@@ -104,6 +104,9 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     /** The newest frames a run's log keeps when no number is given. */
     public static final int DEFAULT_RUN_LOG_FRAMES = 1_000_000;
 
+    /** The most deliveries of a sink binding in flight at once when no number is given. */
+    public static final int DEFAULT_DELIVERIES_IN_FLIGHT = SinkDeliveries.DEFAULT_IN_FLIGHT;
+
     /** The actions one rpc runs for every kind, with that rpc. */
     private static final Map<Action, MethodDescriptor<?, ?>> SERVED = Map.of(
             Action.ACTION_PROBE, EntityServiceGrpc.getProbeConnectionMethod(),
@@ -144,9 +147,11 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
      * @param payloads where the envelopes of the rows written are kept; closed by the caller
      * @param endpoints gives a channel for a connector's, a hook's or a sink's gRPC target
      * @param hookTimeout the deadline of a hook that names no timeout of its own
+     * @param deliveriesInFlight the most deliveries of a sink binding in flight at once
      */
     public EntityGrpcService(Catalog catalog, Channel ledger, RunStore runs, int runLogFrames,
-            PayloadStore payloads, Function<String, ManagedChannel> endpoints, Duration hookTimeout) {
+            PayloadStore payloads, Function<String, ManagedChannel> endpoints, Duration hookTimeout,
+            int deliveriesInFlight) {
         this.catalog = catalog;
         this.connectors = new Connectors(catalog, endpoints);
         this.hooks = new PreHooks(catalog, connectors::channel, hookTimeout);
@@ -173,7 +178,8 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
                 new Supersedes(LedgerServiceGrpc.newBlockingStub(ledger), recorder));
         this.deliveries = new SinkDeliveries(catalog, connectors, recorder, refetches, payloads,
                 LedgerServiceGrpc.newBlockingStub(ledger), LedgerServiceGrpc.newStub(ledger),
-                LedgerWriteServiceGrpc.newBlockingStub(ledger), accessRefresh, LedgerWorkers.DEFAULT_POLL);
+                LedgerWriteServiceGrpc.newBlockingStub(ledger), accessRefresh, deliveriesInFlight,
+                LedgerWorkers.DEFAULT_POLL);
     }
 
     /** Runs again the pass of every run the store holds as RUNNING: runs a stopped process left behind. */

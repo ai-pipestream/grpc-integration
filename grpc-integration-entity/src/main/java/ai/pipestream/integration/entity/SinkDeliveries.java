@@ -15,22 +15,17 @@ import ai.pipestream.integration.v1.RecordDeliveryRequest;
 import ai.pipestream.integration.v1.SinkBinding;
 import ai.pipestream.integration.v1.SinkBindingState;
 import ai.pipestream.integration.v1.SinkRegistration;
-import ai.pipestream.integration.v1.SinkServiceGrpc;
 import ai.pipestream.server.GrpcTransport;
 import com.google.protobuf.Any;
-import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.protobuf.StatusProto;
-import io.grpc.stub.StreamObserver;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.TimeUnit;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -40,13 +35,17 @@ import java.util.stream.Collectors;
  * slow or does not answer delays only its binding. A worker reads the rows
  * of the connections its binding delivers that are due for it
  * (LedgerService.ListUndelivered), oldest row version first, skips a
- * derived row while a row it derives from is due, and sends the rest one at
- * a time on one Deliver stream to the sink, recording each outcome
- * (RecordDelivery). An UNAVAILABLE or RESOURCE_EXHAUSTED answer pauses the
- * binding for RetryInfo's delay or a backoff, and so does an answer that
- * does not come within the binding's delivery_timeout, or a sink or
+ * derived row while a row it derives from is due, and sends the rest on one
+ * Deliver stream to the sink, several in flight at once but never two of one
+ * row, recording each outcome as it is answered (RecordDelivery). A round
+ * begins with one delivery in flight and adds one with each answer, so a sink
+ * that is down is asked with one row. An UNAVAILABLE or RESOURCE_EXHAUSTED
+ * answer pauses the binding for RetryInfo's delay or a backoff, and so does
+ * an answer that does not come within the binding's delivery_timeout, or a sink or
  * connector that refuses the core's call token; any other status, and a
- * delivery larger than the sink accepts, fails the delivery for good.
+ * delivery larger than the sink accepts, fails the delivery for good. Such a
+ * status that ends the stream names no delivery: with several in flight, each
+ * is sent again on a stream of its own.
  * When the payload store holds no envelope of a row's revision, the entity
  * is fetched again through its connector and recorded (a NOT_FOUND as a
  * delete), and that is delivered; a Fetch that does not end within the
@@ -60,6 +59,9 @@ final class SinkDeliveries extends LedgerWorkers<SinkDeliveries.Assignment> {
 
     /** Deadline of a delivery's answer, and of a Fetch for one, for a binding that names no delivery_timeout. */
     static final Duration DEFAULT_DELIVERY_TIMEOUT = Duration.ofMinutes(10);
+
+    /** The most deliveries of a binding in flight at once when no number is given. */
+    static final int DEFAULT_IN_FLIGHT = 16;
 
     private static final System.Logger LOG = System.getLogger(SinkDeliveries.class.getName());
 
@@ -75,6 +77,7 @@ final class SinkDeliveries extends LedgerWorkers<SinkDeliveries.Assignment> {
     private final LedgerServiceGrpc.LedgerServiceBlockingStub ledger;
     private final LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite;
     private final AccessRefresh accessRefresh;
+    private final int inFlight;
 
     /**
      * Creates the deliverer; nothing is delivered until {@link #start}.
@@ -88,13 +91,14 @@ final class SinkDeliveries extends LedgerWorkers<SinkDeliveries.Assignment> {
      * @param ledgerWatch the ledger's async stub, watched for the rows written
      * @param ledgerWrite records the outcomes
      * @param accessRefresh refreshes the connections of bindings with resolve_access after a restart
+     * @param inFlight the most deliveries of a binding in flight at once
      * @param poll the longest time between two rounds
      */
     SinkDeliveries(Catalog catalog, Connectors connectors, EntityRecorder recorder, Refetches refetches,
             PayloadStore payloads, LedgerServiceGrpc.LedgerServiceBlockingStub ledger,
             LedgerServiceGrpc.LedgerServiceStub ledgerWatch,
             LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite, AccessRefresh accessRefresh,
-            Duration poll) {
+            int inFlight, Duration poll) {
         super("binding", ledgerWatch, poll);
         this.catalog = catalog;
         this.connectors = connectors;
@@ -104,6 +108,7 @@ final class SinkDeliveries extends LedgerWorkers<SinkDeliveries.Assignment> {
         this.ledger = ledger;
         this.ledgerWrite = ledgerWrite;
         this.accessRefresh = accessRefresh;
+        this.inFlight = inFlight;
     }
 
     /** Refreshes the access the bindings with resolve_access need. */
@@ -157,53 +162,11 @@ final class SinkDeliveries extends LedgerWorkers<SinkDeliveries.Assignment> {
         return assignments;
     }
 
-    /**
-     * Delivers the due rows of the connections to one binding, on one stream
-     * opened at the first. A round that settled a row after it held one back
-     * wakes the worker again, since no write of the ledger tells of it.
-     */
+    /** Delivers the due rows of the connections to one binding. */
     @Override
     void round(Worker worker, Assignment assignment) {
-        SinkBinding binding = assignment.binding();
-        Any secrets = null;
-        DeliverStream stream = null;
-        boolean held = false;
-        boolean settled = false;
-        try {
-            for (String connectionId : assignment.connections()) {
-                String token = "";
-                do {
-                    ListUndeliveredResponse page = ledger.listUndelivered(due(binding, connectionId, token));
-                    for (Asset row : page.getAssetsList()) {
-                        if (worker.superseded(assignment)) {
-                            return;
-                        }
-                        if (requests.held(row, binding, assignment.connections())) {
-                            held = true;
-                            continue;
-                        }
-                        if (secrets == null) {
-                            secrets = catalog.bindingSecrets(binding.getBindingId());
-                        }
-                        if (stream == null || stream.broken) {
-                            if (stream != null) {
-                                stream.close();
-                            }
-                            stream = new DeliverStream(assignment.sink().getEndpoint(), timeout(binding));
-                        }
-                        deliverRow(worker, stream, row, assignment, secrets);
-                        settled |= held;
-                    }
-                    token = page.getNextPageToken();
-                } while (!token.isEmpty() && !worker.superseded(assignment));
-            }
-        } finally {
-            if (stream != null) {
-                stream.close();
-            }
-            if (settled) {
-                worker.wake();
-            }
+        try (Round round = new Round(worker, assignment)) {
+            round.run();
         }
     }
 
@@ -218,66 +181,6 @@ final class SinkDeliveries extends LedgerWorkers<SinkDeliveries.Assignment> {
     private static Duration timeout(SinkBinding binding) {
         return binding.hasDeliveryTimeout() ? Duration.ofSeconds(binding.getDeliveryTimeout().getSeconds(),
                 binding.getDeliveryTimeout().getNanos()) : DEFAULT_DELIVERY_TIMEOUT;
-    }
-
-    /** Sends one row and records the outcome; a failure that is not the row's ends the binding's round. */
-    private void deliverRow(Worker worker, DeliverStream stream, Asset row, Assignment assignment, Any secrets) {
-        SinkBinding binding = assignment.binding();
-        Optional<Delivery> delivery = built(stream.nextId(), row, assignment, secrets);
-        if (delivery.isEmpty()) {
-            return;
-        }
-        Asset sent = delivery.get().row();
-        DeliverResponse answer;
-        try {
-            answer = send(stream, delivery.get().request());
-        } catch (StatusRuntimeException e) {
-            if (closed() || waits(e)) {
-                throw e;
-            }
-            fail(sent, binding, (GrpcTransport.messageTooLarge(e.getStatus())
-                    ? "the delivery is larger than the sink accepts: "
-                    : "the Deliver stream failed: ") + e.getStatus().getCode() + ": " + e.getStatus().getDescription());
-            worker.lift();
-            return;
-        }
-        switch (answer.getOutcomeCase()) {
-            case ACK -> {
-                record(sent, binding, answer.getAck());
-                worker.done();
-            }
-            case ERROR -> {
-                StatusRuntimeException error = StatusProto.toStatusRuntimeException(answer.getError());
-                if (Retries.retryable(error.getStatus())) {
-                    throw error;
-                }
-                fail(sent, binding, error.getStatus().getCode() + ": " + answer.getError().getMessage());
-                worker.lift();
-            }
-            default -> {
-                fail(sent, binding, "the sink answered delivery " + answer.getDeliveryId() + " with no outcome");
-                worker.lift();
-            }
-        }
-    }
-
-    /**
-     * Sends one delivery. A gRPC server that refuses a message on a stream it
-     * has already answered on resets the stream without a reason (CANCELLED);
-     * such a delivery is sent once more, alone on a new stream, where the
-     * refusal carries its status.
-     */
-    private DeliverResponse send(DeliverStream stream, DeliverRequest request) {
-        try {
-            return stream.send(request);
-        } catch (StatusRuntimeException e) {
-            if (closed() || !stream.answered || e.getStatus().getCode() != Status.Code.CANCELLED) {
-                throw e;
-            }
-        }
-        try (DeliverStream alone = new DeliverStream(stream.endpoint, stream.timeout)) {
-            return alone.send(request);
-        }
     }
 
     /** A delivery and the row as it was when the delivery was built. */
@@ -338,97 +241,212 @@ final class SinkDeliveries extends LedgerWorkers<SinkDeliveries.Assignment> {
                 .build());
     }
 
-    /** One Deliver stream to a sink, one delivery in flight at a time. */
-    private final class DeliverStream implements AutoCloseable {
+    /**
+     * One round of a binding, on one stream opened at the first delivery. A
+     * round that settled a row after it held one back wakes the worker again,
+     * since no write of the ledger tells of it, and so does one that passed
+     * over a row written again while its earlier version was in flight.
+     */
+    private final class Round implements AutoCloseable {
 
-        private final Context.CancellableContext call = call();
-        private final BlockingQueue<Object> answers = new LinkedBlockingQueue<>();
-        private final StreamObserver<DeliverRequest> sent;
-        private final String endpoint;
-        private final Duration timeout;
-        private long deliveries;
-        private boolean answered;
-        private boolean broken;
+        private final Worker worker;
+        private final Assignment assignment;
+        private final SinkBinding binding;
+        /** How many deliveries may be in flight now. */
+        private int window = 1;
+        private Any secrets;
+        private DeliverStream<Asset> stream;
+        private boolean held;
+        private boolean again;
 
-        DeliverStream(String endpoint, Duration timeout) {
-            this.endpoint = endpoint;
-            this.timeout = timeout;
-            SinkServiceGrpc.SinkServiceStub sink = SinkServiceGrpc.newStub(connectors.channel(endpoint));
-            Context previous = call.attach();
+        Round(Worker worker, Assignment assignment) {
+            this.worker = worker;
+            this.assignment = assignment;
+            this.binding = assignment.binding();
+        }
+
+        /** Delivers until nothing is due; a failure that is not a row's ends the round. */
+        void run() {
             try {
-                sent = sink.deliver(new StreamObserver<DeliverResponse>() {
-                    @Override
-                    public void onNext(DeliverResponse answer) {
-                        answers.add(answer);
-                    }
-
-                    @Override
-                    public void onError(Throwable failure) {
-                        answers.add(failure);
-                    }
-
-                    @Override
-                    public void onCompleted() {
-                        answers.add(Status.INTERNAL.withDescription("the sink ended the Deliver stream")
-                                .asRuntimeException());
-                    }
-                });
-            } finally {
-                call.detach(previous);
+                for (String connectionId : assignment.connections()) {
+                    deliver(connectionId);
+                }
+                while (unanswered() > 0) {
+                    settleNext();
+                }
+            } catch (RuntimeException e) {
+                settleRest(e);
+                throw e;
             }
         }
 
-        String nextId() {
-            return Long.toString(++deliveries);
+        private void deliver(String connectionId) {
+            String token = "";
+            do {
+                // What the page says of a row whose earlier version is in flight is out of date once that is answered.
+                Set<String> inFlightBefore = stream == null ? Set.of() : stream.unanswered().stream()
+                        .map(sent -> sent.kept().getAssetId()).collect(Collectors.toSet());
+                ListUndeliveredResponse page = ledger.listUndelivered(due(binding, connectionId, token));
+                for (Asset row : page.getAssetsList()) {
+                    while (unanswered() > 0 && (stream.ready() || unanswered() >= window)) {
+                        settleNext();
+                    }
+                    if (worker.superseded(assignment)) {
+                        return;
+                    }
+                    if (inFlightBefore.contains(row.getAssetId())) {
+                        again = true;
+                    } else if (requests.held(row, binding, assignment.connections())) {
+                        held = true;
+                    } else {
+                        send(row);
+                    }
+                }
+                token = page.getNextPageToken();
+            } while (!token.isEmpty() && !worker.superseded(assignment));
+        }
+
+        private int unanswered() {
+            return stream == null ? 0 : stream.size();
+        }
+
+        private DeliverStream<Asset> open() {
+            return new DeliverStream<>(connectors.channel(assignment.sink().getEndpoint()), call(),
+                    timeout(binding), SinkDeliveries.this::closed);
+        }
+
+        private void send(Asset row) {
+            if (secrets == null) {
+                secrets = catalog.bindingSecrets(binding.getBindingId());
+            }
+            // With nothing in flight, what can be read is the end of the stream.
+            if (stream != null && (stream.broken() || stream.size() == 0 && stream.ready())) {
+                stream.close();
+                stream = null;
+            }
+            if (stream == null) {
+                stream = open();
+            }
+            Optional<Delivery> delivery = built(stream.nextId(), row, assignment, secrets);
+            if (delivery.isPresent()) {
+                stream.send(delivery.get().request(), delivery.get().row());
+            }
+        }
+
+        /** Waits for an answer and records its outcome. */
+        private void settleNext() {
+            DeliverStream.Answered<Asset> answer;
+            try {
+                answer = stream.next();
+            } catch (StatusRuntimeException e) {
+                if (closed() || waits(e)) {
+                    throw e;
+                }
+                streamFailed(e);
+                return;
+            }
+            settle(answer);
         }
 
         /**
-         * Sends one delivery and waits for its answer.
-         *
-         * @throws Overdue when the sink does not answer within the timeout; the stream is cancelled
+         * Settles the deliveries that were in flight on a stream that ended
+         * with a status that is not retried. One alone is at fault, unless a
+         * gRPC server reset the stream without a reason (CANCELLED), as it
+         * does when it refuses a message on a stream it has answered on. That
+         * one, and each of several, is sent again alone on a new stream, where
+         * the refusal carries its status.
          */
-        DeliverResponse send(DeliverRequest request) {
-            sent.onNext(request);
-            long deadline = System.nanoTime() + timeout.toNanos();
-            Object answer;
-            try {
-                do {
-                    long left = deadline - System.nanoTime();
-                    if (left <= 0) {
-                        broken = true;
-                        call.cancel(null);
-                        throw new Overdue("the sink did not answer delivery " + request.getDeliveryId()
-                                + " of binding " + request.getBindingId() + " within " + timeout, null);
+        private void streamFailed(StatusRuntimeException failure) {
+            List<DeliverStream.Sent<Asset>> sent = stream.unanswered();
+            if (sent.size() == 1
+                    && !(stream.answered() && failure.getStatus().getCode() == Status.Code.CANCELLED)) {
+                refused(sent.getFirst().kept(), failure);
+            } else {
+                sent.forEach(this::sendAlone);
+            }
+            stream.close();
+            stream = null;
+        }
+
+        private void sendAlone(DeliverStream.Sent<Asset> sent) {
+            DeliverStream.Answered<Asset> answer;
+            try (DeliverStream<Asset> alone = open()) {
+                alone.send(sent.request(), sent.kept());
+                answer = alone.next();
+            } catch (StatusRuntimeException e) {
+                if (closed() || waits(e)) {
+                    throw e;
+                }
+                refused(sent.kept(), e);
+                return;
+            }
+            settle(answer);
+        }
+
+        /** Records the failure of a row whose delivery ended its stream. */
+        private void refused(Asset row, StatusRuntimeException failure) {
+            Status status = failure.getStatus();
+            failed(row, (GrpcTransport.messageTooLarge(status) ? "the delivery is larger than the sink accepts: "
+                    : "the Deliver stream failed: ") + status.getCode() + ": " + status.getDescription());
+        }
+
+        private void settle(DeliverStream.Answered<Asset> answer) {
+            Asset row = answer.delivery();
+            DeliverResponse response = answer.response();
+            switch (response.getOutcomeCase()) {
+                case ACK -> {
+                    record(row, binding, response.getAck());
+                    worker.done();
+                    settled();
+                }
+                case ERROR -> {
+                    StatusRuntimeException error = StatusProto.toStatusRuntimeException(response.getError());
+                    if (Retries.retryable(error.getStatus())) {
+                        throw error;
                     }
-                    answer = answers.poll(Math.min(left, TimeUnit.SECONDS.toNanos(1)), TimeUnit.NANOSECONDS);
-                    if (closed()) {
-                        throw Status.CANCELLED.withDescription("deliveries stopped").asRuntimeException();
+                    failed(row, error.getStatus().getCode() + ": " + response.getError().getMessage());
+                }
+                default -> failed(row, "the sink answered delivery " + response.getDeliveryId()
+                        + " with no outcome");
+            }
+        }
+
+        private void failed(Asset row, String message) {
+            fail(row, binding, message);
+            worker.lift();
+            settled();
+        }
+
+        private void settled() {
+            again |= held;
+            window = Math.min(inFlight, window + 1);
+        }
+
+        /**
+         * Records the answers to what is still in flight when the round fails,
+         * so that a row the sink has taken is not sent again; a delivery that
+         * is not answered well stays due.
+         */
+        private void settleRest(RuntimeException failure) {
+            while (!closed() && unanswered() > 0 && !stream.broken()) {
+                try {
+                    settle(stream.next());
+                } catch (RuntimeException e) {
+                    if (e != failure) {
+                        failure.addSuppressed(e);
                     }
-                } while (answer == null);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw Status.CANCELLED.withDescription("interrupted").asRuntimeException();
+                }
             }
-            if (answer instanceof Throwable failure) {
-                broken = true;
-                throw Status.fromThrowable(failure).asRuntimeException(Status.trailersFromThrowable(failure));
-            }
-            DeliverResponse response = (DeliverResponse) answer;
-            if (!response.getDeliveryId().equals(request.getDeliveryId())) {
-                broken = true;
-                throw Status.INTERNAL.withDescription("the sink answered delivery " + response.getDeliveryId()
-                        + " while " + request.getDeliveryId() + " was in flight").asRuntimeException();
-            }
-            answered = true;
-            return response;
         }
 
         @Override
         public void close() {
-            if (!broken) {
-                sent.onCompleted();
+            if (stream != null) {
+                stream.close();
             }
-            call.cancel(null);
+            if (again) {
+                worker.wake();
+            }
         }
     }
 }
