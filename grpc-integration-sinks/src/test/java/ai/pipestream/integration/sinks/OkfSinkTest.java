@@ -3,7 +3,6 @@ package ai.pipestream.integration.sinks;
 import static ai.pipestream.integration.sinks.SinkTestSupport.change;
 import static ai.pipestream.integration.sinks.SinkTestSupport.ref;
 import static ai.pipestream.integration.sinks.SinkTestSupport.request;
-import static ai.pipestream.integration.sinks.SinkTestSupport.seal;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.tuple;
 
@@ -117,7 +116,7 @@ class OkfSinkTest {
             return !id.equals("bare");
         };
         Files.createDirectories(directory);
-        state = OkfState.open("jdbc:sqlite:" + directory.resolve("okf.db"), seal());
+        state = OkfStates.open(directory.resolve("okf.db"));
         okf = new OkfSink(state, List.of(OkfTestRules.fake()), content, clock, writers);
         sink = new SinkTestSupport(okf);
     }
