@@ -14,6 +14,6 @@ class SqliteLedgerBatchTest extends LedgerBatchTest {
 
     @Override
     LedgerStore openStore() throws Exception {
-        return SqliteLedgerStore.open("jdbc:sqlite:" + directory.resolve("ledger" + stores++ + ".db"));
+        return SqliteStores.open(directory.resolve("ledger" + stores++ + ".db"));
     }
 }

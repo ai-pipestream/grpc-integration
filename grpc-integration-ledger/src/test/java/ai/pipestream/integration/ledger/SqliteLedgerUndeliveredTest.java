@@ -19,7 +19,7 @@ class SqliteLedgerUndeliveredTest extends LedgerUndeliveredTest {
 
     @Override
     LedgerStore openStore() throws Exception {
-        return SqliteLedgerStore.open("jdbc:sqlite:" + directory.resolve("ledger.db"));
+        return SqliteStores.open(directory.resolve("ledger.db"));
     }
 
     @Test

@@ -136,7 +136,11 @@ final class OkfState implements AutoCloseable {
      * @throws IllegalStateException when the seal does not open the secrets in it
      */
     static OkfState open(String jdbcUrl, SecretSeal seal) throws SQLException {
-        Connection db = connect(jdbcUrl);
+        return over(connect(jdbcUrl), jdbcUrl, seal);
+    }
+
+    /** {@link #open} on a connection to the database, which the state closes. */
+    static OkfState over(Connection db, String jdbcUrl, SecretSeal seal) throws SQLException {
         try {
             try (Statement statement = db.createStatement()) {
                 try (ResultSet main = statement.executeQuery(
@@ -167,7 +171,8 @@ final class OkfState implements AutoCloseable {
         }
     }
 
-    private static Connection connect(String jdbcUrl) throws SQLException {
+    /** Connects to the database. */
+    static Connection connect(String jdbcUrl) throws SQLException {
         Connection db = DriverManager.getConnection(jdbcUrl);
         try (Statement statement = db.createStatement()) {
             statement.execute("PRAGMA busy_timeout=5000");

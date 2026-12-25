@@ -58,7 +58,7 @@ class OkfStateTest {
 
     @BeforeEach
     void open() throws Exception {
-        state = OkfState.open(url(), seal());
+        state = OkfStates.open(file());
     }
 
     @AfterEach
@@ -66,8 +66,12 @@ class OkfStateTest {
         state.close();
     }
 
+    private Path file() {
+        return root.resolve("okf.db");
+    }
+
     private String url() {
-        return "jdbc:sqlite:" + root.resolve("okf.db");
+        return "jdbc:sqlite:" + file();
     }
 
     private static OkfEntry entry(String path, String title) {
@@ -112,7 +116,7 @@ class OkfStateTest {
         keep(P2, "pages/P2.md", "other");
         state.close();
 
-        state = OkfState.open(url(), seal());
+        state = OkfStates.open(file());
 
         assertThat(state.unwritten()).containsExactly(Map.entry(BUNDLE, BINDING));
         try (OkfSnapshot snapshot = state.snapshot(BUNDLE)) {
@@ -183,7 +187,7 @@ class OkfStateTest {
     private OkfSnapshot changedWith(OkfBinding binding) throws Exception {
         state.keep(BUNDLE, binding, P1, entry("pages/P1.md", "P1"), false, null);
         state.close();
-        state = OkfState.open(url(), seal());
+        state = OkfStates.open(file());
         return state.snapshot(BUNDLE);
     }
 
@@ -371,7 +375,7 @@ class OkfStateTest {
         unfinished.write(bytes);
         assertThat(count("SELECT COUNT(*) FROM okf_chunks")).isEqualTo(5);
         state.close();
-        state = OkfState.open(url(), seal());
+        state = OkfStates.open(file());
         assertThat(count("SELECT COUNT(*) FROM okf_chunks")).as("the unfinished content is gone").isEqualTo(3);
     }
 

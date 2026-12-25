@@ -49,7 +49,7 @@ class SqliteLedgerGrowthTest {
     /** A ledger with a space and pages in it, each guarded by one control and with a text derived from the first page. */
     private HoldingStore ledgerOf(int pages) throws Exception {
         Connection db = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("ledger" + pages + ".db"));
-        SqliteLedgerStore sqlite = SqliteLedgerStore.over(db);
+        SqliteLedgerStore sqlite = SqliteStores.over(db);
         List<Asset> rows = new ArrayList<>();
         long last;
         try (Ledger source = new Ledger(BATCH)) {

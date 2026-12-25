@@ -63,7 +63,22 @@ final class RunLog {
      * @return the frame as logged
      */
     WatchRunResponse append(String runId, WatchRunResponse.Builder frame) {
-        WatchRunResponse logged = store.append(runId, frame.build());
+        return logged(runId, store.append(runId, frame.build()));
+    }
+
+    /**
+     * Stores a run in its terminal state together with its terminal frame,
+     * then prunes and wakes as {@link #append} does.
+     *
+     * @param run the run in its terminal state
+     * @param frame the terminal frame; the sequence is assigned
+     * @return the frame as logged
+     */
+    WatchRunResponse end(Run run, WatchRunResponse.Builder frame) {
+        return logged(run.getRunId(), store.end(run, frame.build()));
+    }
+
+    private WatchRunResponse logged(String runId, WatchRunResponse logged) {
         if (logged.getSequence() > frames && logged.getSequence() % pruned == 0) {
             store.prune(runId, logged.getSequence() - frames);
         }

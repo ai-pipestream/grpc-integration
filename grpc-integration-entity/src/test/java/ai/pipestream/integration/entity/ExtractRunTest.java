@@ -35,10 +35,14 @@ import com.google.rpc.ErrorInfo;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.protobuf.StatusProto;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -204,6 +208,72 @@ class ExtractRunTest {
         connector.extractFrames = List.of(passCompleted("c1"));
         follow(startRun(request().build()).getRunId(), 0);
         assertThat(checkpoint()).extracting(ScopeCursor::getCursor).containsExactly("c1");
+    }
+
+    @Test
+    void aRunIsStoredAsEndedAsSoonAsItsTerminalFrameCanBeRead() {
+        connector.extractFrames = List.of(change(page("P1", "v1", 1)), passCompleted("c1"));
+        List<RunState> withTerminalFrame = new CopyOnWriteArrayList<>();
+        core.afterRunStoreCall = (method, store) -> {
+            for (Run run : store.all()) {
+                if (store.after(run.getRunId(), 0, 10).stream().anyMatch(WatchRunResponse::hasCompleted)) {
+                    withTerminalFrame.add(store.get(run.getRunId()).orElseThrow().getState());
+                }
+            }
+        };
+
+        Run run = startRun(request().build());
+        follow(run.getRunId(), 0);
+
+        assertThat(run(run.getRunId()).getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+        assertThat(withTerminalFrame).isNotEmpty().containsOnly(RunState.RUN_STATE_COMPLETED);
+    }
+
+    @Test
+    void aCancelThatMeetsTheEndOfARunEndsItOnce() {
+        CountDownLatch goOn = new CountDownLatch(1);
+        List<ExtractEvent> frames = List.of(change(page("P1", "v1", 1)), passCompleted("c1"));
+        connector.extractFrames = new AbstractList<>() {
+            @Override
+            public ExtractEvent get(int index) {
+                if (index == 1) {
+                    awaitLatch(goOn);
+                }
+                return frames.get(index);
+            }
+
+            @Override
+            public int size() {
+                return frames.size();
+            }
+        };
+        Run run = startRun(request().build());
+        CancelRunRequest cancel = CancelRunRequest.newBuilder().setRunId(run.getRunId()).build();
+        AtomicBoolean first = new AtomicBoolean(true);
+        core.afterRunStoreCall = (method, store) -> {
+            // the cancel has read the run; it ends before the cancel goes on
+            if (method.equals("get") && first.compareAndSet(true, false)) {
+                goOn.countDown();
+                follow(run.getRunId(), 0);
+                core.stub.cancelRun(cancel);
+            }
+        };
+
+        Run answered = core.stub.cancelRun(cancel).getRun();
+
+        List<WatchRunResponse> terminal = core.runs.after(run.getRunId(), 0, 10).stream()
+                .filter(WatchRunResponse::hasCompleted).toList();
+        assertThat(terminal).hasSize(1);
+        assertThat(answered.getState()).isEqualTo(terminal.getFirst().getCompleted().getState());
+        assertThat(run(run.getRunId()).getState()).isEqualTo(answered.getState());
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(10, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     @Test

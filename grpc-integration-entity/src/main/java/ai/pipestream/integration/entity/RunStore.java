@@ -81,6 +81,16 @@ public interface RunStore extends AutoCloseable {
     WatchRunResponse append(String runId, WatchRunResponse frame);
 
     /**
+     * Ends a run: stores it as {@link #put} does and appends its terminal
+     * frame as {@link #append} does, both or neither.
+     *
+     * @param run the run in its terminal state
+     * @param frame the terminal frame; its sequence is ignored
+     * @return the frame with the sequence it was given
+     */
+    WatchRunResponse end(Run run, WatchRunResponse frame);
+
+    /**
      * Reads a run's log.
      *
      * @param runId the run
