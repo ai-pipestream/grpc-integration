@@ -37,9 +37,8 @@ jobs:
 
       - uses: actions/setup-java@v6
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: '25'
-          verify-signature: true
           # Without a dependency cache, v6 keeps no copy of the JDK unless told to.
           cache-jdk: true
 
