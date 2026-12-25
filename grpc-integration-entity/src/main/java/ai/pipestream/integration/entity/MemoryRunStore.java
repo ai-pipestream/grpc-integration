@@ -64,6 +64,12 @@ final class MemoryRunStore implements RunStore {
     }
 
     @Override
+    public synchronized WatchRunResponse end(Run run, WatchRunResponse frame) {
+        put(run);
+        return append(run.getRunId(), frame);
+    }
+
+    @Override
     public synchronized List<WatchRunResponse> after(String runId, long afterSequence, int limit) {
         TreeMap<Long, WatchRunResponse> log = logs.get(runId);
         return log == null ? List.of() : log.tailMap(afterSequence, false).values().stream().limit(limit).toList();

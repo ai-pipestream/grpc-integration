@@ -1,6 +1,7 @@
 package ai.pipestream.integration.entity;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import ai.pipestream.integration.v1.EntityRef;
 import ai.pipestream.integration.v1.ExtractCompleted;
@@ -10,6 +11,9 @@ import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.WatchRunResponse;
 import com.google.protobuf.Timestamp;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.Statement;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -97,12 +101,27 @@ class RunStoreTest {
         assertThat(store.append("run-a", completed("run-a")).getSequence()).isEqualTo(4);
     }
 
+    /** Ends run-b, whose state and terminal frame are then both there. */
+    private static void end(RunStore store) {
+        assertThat(store.end(ended("run-b"), completed("run-b")).getSequence()).isEqualTo(1);
+
+        assertThat(store.get("run-b").orElseThrow()).isEqualTo(ended("run-b").toBuilder().setFirstSequence(1)
+                .setLastSequence(1).build());
+        assertThat(store.after("run-b", 0, 10)).containsExactly(completed("run-b").toBuilder().setSequence(1)
+                .build());
+    }
+
+    private static Run ended(String id) {
+        return run(id, 20).toBuilder().setState(RunState.RUN_STATE_COMPLETED).build();
+    }
+
     @Test
     void theMemoryStoreKeepsRunsAndLogs() throws Exception {
         try (RunStore store = RunStore.open("")) {
             fill(store);
             check(store);
             prune(store);
+            end(store);
         }
     }
 
@@ -118,6 +137,32 @@ class RunStoreTest {
             reopened.put(run("run-a", 10).toBuilder().setState(RunState.RUN_STATE_COMPLETED).build());
             assertThat(reopened.get("run-a").orElseThrow().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
             prune(reopened);
+            end(reopened);
+        }
+    }
+
+    @Test
+    void theSqliteStoreEndsARunWithItsTerminalFrameOrNotAtAll() throws Exception {
+        String url = "jdbc:sqlite:" + dir.resolve("runs.db");
+        try (RunStore store = RunStore.open(url); Connection db = DriverManager.getConnection(url);
+                Statement statement = db.createStatement()) {
+            store.put(run("run-b", 20));
+            for (String write : List.of("INSERT ON run_frames", "UPDATE ON runs")) {
+                statement.execute("CREATE TRIGGER refuse BEFORE " + write
+                        + " BEGIN SELECT RAISE(ABORT, 'refused'); END");
+
+                assertThatThrownBy(() -> store.end(ended("run-b"), completed("run-b")))
+                        .hasStackTraceContaining("refused");
+
+                assertThat(store.get("run-b").orElseThrow().getState()).isEqualTo(RunState.RUN_STATE_RUNNING);
+                assertThat(store.after("run-b", 0, 10)).isEmpty();
+                statement.execute("DROP TRIGGER refuse");
+            }
+            end(store);
+        }
+        try (RunStore reopened = RunStore.open(url)) {
+            assertThat(reopened.get("run-b").orElseThrow().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
+            assertThat(reopened.after("run-b", 0, 10)).hasSize(1);
         }
     }
 }

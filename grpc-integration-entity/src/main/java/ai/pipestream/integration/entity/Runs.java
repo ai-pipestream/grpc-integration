@@ -192,15 +192,17 @@ final class Runs implements AutoCloseable {
      * @return the run, CANCELLED or in the terminal state it had reached
      */
     Run cancel(String runId) {
-        Run stored = current(runId);
-        ActiveRun running = active.get(runId);
-        if (running == null) {
-            if (stored.getState() == RunState.RUN_STATE_RUNNING) {
-                ActiveRun interrupted = new ActiveRun(stored);
-                interrupted.cancelled = true;
-                finish(interrupted, RunState.RUN_STATE_CANCELLED, null);
+        ActiveRun running;
+        synchronized (active) {
+            running = active.get(runId);
+            if (running == null) {
+                // read after the look at the active runs, which a run leaves only once it is stored as ended
+                Run stored = current(runId);
+                if (stored.getState() == RunState.RUN_STATE_RUNNING) {
+                    finish(new ActiveRun(stored), RunState.RUN_STATE_CANCELLED, null);
+                }
+                return current(runId);
             }
-            return current(runId);
         }
         running.cancelled = true;
         running.context.cancel(null);
@@ -371,8 +373,8 @@ final class Runs implements AutoCloseable {
     }
 
     /**
-     * Ends a run: releases its scope, logs its terminal frame and sets its
-     * terminal state together under the run's lock, then stores it.
+     * Ends a run: releases its scope, then stores its terminal state with its
+     * terminal frame and takes it off the active runs under the run's lock.
      */
     private void finish(ActiveRun run, RunState state, com.google.rpc.Status error) {
         run.ended = true;
@@ -383,16 +385,15 @@ final class Runs implements AutoCloseable {
         Run done = ended.build();
         boolean watch = done.getKind() == RunKind.RUN_KIND_WATCH;
         synchronized (run) {
-            log.append(done.getRunId(), WatchRunResponse.newBuilder().setCompleted(ExtractCompleted.newBuilder()
+            log.end(done, WatchRunResponse.newBuilder().setCompleted(ExtractCompleted.newBuilder()
                     .setRunId(done.getRunId()).setMergedEntries(done.getMergedEntries())
                     .setCheckpointStored(watch ? done.getPasses() > 0 : done.getCheckpointStored())
                     .putAllEntityCounts(done.getEntityCountsMap()).setErrors(done.getErrors())
                     .setReconciled(done.getReconciled()).setState(state)
                     .setPasses(watch ? done.getPasses() : state == RunState.RUN_STATE_COMPLETED ? 1 : 0)));
             run.update(builder -> builder.clear().mergeFrom(done));
+            active.remove(done.getRunId(), run);
         }
-        store.put(done);
-        active.remove(done.getRunId());
     }
 
     private static Timestamp now() {

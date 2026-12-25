@@ -180,6 +180,28 @@ final class SqliteRunStore implements RunStore {
     }
 
     @Override
+    public synchronized WatchRunResponse end(Run run, WatchRunResponse frame) {
+        try (Statement transaction = db.createStatement()) {
+            transaction.execute("BEGIN IMMEDIATE");
+            try {
+                put(run);
+                WatchRunResponse logged = append(run.getRunId(), frame);
+                transaction.execute("COMMIT");
+                return logged;
+            } catch (SQLException | RuntimeException e) {
+                try {
+                    transaction.execute("ROLLBACK");
+                } catch (SQLException ended) {
+                    e.addSuppressed(ended);
+                }
+                throw e;
+            }
+        } catch (SQLException e) {
+            throw failed("end a run", e);
+        }
+    }
+
+    @Override
     public synchronized List<WatchRunResponse> after(String runId, long afterSequence, int limit) {
         try (PreparedStatement statement = db.prepareStatement(
                 "SELECT payload FROM run_frames WHERE run_id = ? AND seq > ? ORDER BY seq LIMIT ?")) {

@@ -31,6 +31,8 @@ import io.grpc.Status;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.security.SecureRandom;
 import java.sql.SQLException;
 import java.util.Base64;
@@ -39,6 +41,7 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -64,7 +67,9 @@ final class CoreFixture implements AutoCloseable {
     final EntityServiceGrpc.EntityServiceBlockingStub stub;
     final LedgerServiceGrpc.LedgerServiceBlockingStub ledger;
     final LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite;
-    final RunStore runs = new MemoryRunStore();
+    final RunStore runs = observed(new MemoryRunStore());
+    /** Called with the run store after each of its methods returned, on the caller's thread. */
+    volatile BiConsumer<String, RunStore> afterRunStoreCall = (method, store) -> { };
     final PayloadStore payloads = new MemoryPayloadStore();
     /** The name of every LedgerWriteService call made, in order. */
     final List<String> ledgerWrites = new CopyOnWriteArrayList<>();
@@ -211,6 +216,20 @@ final class CoreFixture implements AutoCloseable {
                 }, headers);
             }
         };
+    }
+
+    private RunStore observed(RunStore store) {
+        return (RunStore) Proxy.newProxyInstance(RunStore.class.getClassLoader(), new Class<?>[] {RunStore.class},
+                (proxy, method, arguments) -> {
+                    Object answer;
+                    try {
+                        answer = method.invoke(store, arguments);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                    afterRunStoreCall.accept(method.getName(), store);
+                    return answer;
+                });
     }
 
     private static Status refused(String name) {
