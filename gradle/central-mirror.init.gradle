@@ -1,0 +1,20 @@
+// For image builds on GitHub's runners (container-smoke.yml). Maven Central
+// answers their shared addresses with 429 Too Many Requests at times, for
+// longer than the retries in gradle.properties last, and an image build starts
+// with an empty Gradle cache. This puts Google's copy of Maven Central first:
+// - for libraries, ahead of the build's own repositories;
+// - for plugins, ahead of the Gradle plugin portal, which sends requests for
+//   the plugins' own libraries on to Central.
+// What the copy lacks comes from the next repository.
+beforeSettings { settings ->
+    def copy = { repositories ->
+        repositories.maven {
+            name = 'mavenCentralCopy'
+            url = 'https://maven-central.storage-download.googleapis.com/maven2/'
+        }
+    }
+    copy(settings.pluginManagement.repositories)
+    // the default, until a repository is named
+    settings.pluginManagement.repositories.gradlePluginPortal()
+    copy(settings.dependencyResolutionManagement.repositories)
+}

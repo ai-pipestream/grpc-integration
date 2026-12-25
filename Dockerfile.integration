@@ -10,8 +10,9 @@ COPY . .
 # On the Forgejo runners, container-smoke.yml passes the runner image's Gradle
 # policy (init.d/forgejo-maven.gradle) as the gradle-init secret, so Maven
 # Central and the plugin portal resolve through the Reposilite cache
-# (maven.rokkon.com) as they do outside Docker. Without it, the build
-# resolves from Central directly.
+# (maven.rokkon.com) as they do outside Docker. On GitHub's runners it passes
+# gradle/central-mirror.init.gradle. Without either, the
+# build resolves from Central directly.
 RUN --mount=type=cache,target=/root/.gradle \
     --mount=type=secret,id=gradle-init,target=/root/.gradle/init.d/forgejo-maven.gradle \
     ./gradlew --no-daemon --max-workers=${GRADLE_MAX_WORKERS} build :grpc-integration-host:installDist && \
