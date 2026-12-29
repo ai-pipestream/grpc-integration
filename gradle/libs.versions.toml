@@ -12,7 +12,7 @@ mcp = "2.2.1"
 # mcp-core 2.2.0 declares reactor-core 3.9.0-RC1; the GA release train
 # replaces it.
 reactor = "2026.0.0"
-awssdk = "2.60.4"
+awssdk = "2.61.8"
 opennlp = "3.0.1"
 
 [libraries]
