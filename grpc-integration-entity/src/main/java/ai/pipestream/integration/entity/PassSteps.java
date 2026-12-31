@@ -192,7 +192,7 @@ final class PassSteps {
     Pass begin(ActiveRun run, EntityRecorder.Source source, Reconciling reconciling) {
         long begin = ledgerWrite.beginPass(BeginPassRequest.newBuilder().setConnectionId(source.connectionId())
                 .setRunId(source.runId()).build()).getPosition();
-        log.store().beginPass(source.runId(), source.connectionId(), begin);
+        log.store().beginPass(source.runId(), run.runId(), source.connectionId(), begin);
         run.update(builder -> builder.setBeginPosition(begin));
         return new Pass(run, source, reconciling, begin);
     }

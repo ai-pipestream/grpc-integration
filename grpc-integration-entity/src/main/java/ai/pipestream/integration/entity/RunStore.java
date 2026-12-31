@@ -5,6 +5,8 @@ import ai.pipestream.integration.v1.Run;
 import ai.pipestream.integration.v1.ScopeCompleted;
 import ai.pipestream.integration.v1.WatchRunResponse;
 import java.sql.SQLException;
+import java.time.Instant;
+import java.time.InstantSource;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
@@ -12,7 +14,8 @@ import java.util.Set;
 
 /**
  * Where runs, their event logs and what each pass listed in full are kept: in
- * memory, or in SQLite so that they outlive the process.
+ * memory, or in SQLite so that they outlive the process. Frames and passes are
+ * dated when they are stored, a run by its finished_at.
  */
 public interface RunStore extends AutoCloseable {
 
@@ -46,13 +49,15 @@ public interface RunStore extends AutoCloseable {
      * @throws SQLException when the database cannot be opened
      */
     static RunStore open(String jdbcUrl) throws SQLException {
-        return jdbcUrl.isEmpty() ? new MemoryRunStore() : SqliteRunStore.open(jdbcUrl);
+        return jdbcUrl.isEmpty() ? new MemoryRunStore(InstantSource.system())
+                : SqliteRunStore.open(jdbcUrl, InstantSource.system());
     }
 
     /**
      * Stores a run, replacing the one of the same id.
      *
-     * @param run the run; its first_sequence and last_sequence are not stored
+     * @param run the run; its first_sequence and last_sequence are not stored.
+     *     It has ended when it has a finished_at
      */
     void put(Run run);
 
@@ -109,14 +114,28 @@ public interface RunStore extends AutoCloseable {
     void prune(String runId, long throughSequence);
 
     /**
+     * Removes some of what is older than a time: the runs that ended before
+     * it, with all that is kept of them, and of the runs that have not ended
+     * the frames logged before it, but never a log's newest frame, and the
+     * passes that were followed by another pass before it.
+     *
+     * @param before what is older than this is removed
+     * @param most about how many frames, or passes, one call removes, from 1;
+     *     other calls to the store wait no longer than that takes
+     * @return true when the call removed something and more may be left
+     */
+    boolean removeBefore(Instant before, int most);
+
+    /**
      * Keeps where a pass began, with no markers, in place of what was kept
      * under its id.
      *
      * @param passRunId the pass
+     * @param runId the run it is a pass of
      * @param connectionId the connection it reads
      * @param beginPosition BeginPassResponse.position
      */
-    void beginPass(String passRunId, String connectionId, long beginPosition);
+    void beginPass(String passRunId, String runId, String connectionId, long beginPosition);
 
     /**
      * Adds a scope marker to a pass.
@@ -130,7 +149,7 @@ public interface RunStore extends AutoCloseable {
      * Reads what is kept of a pass.
      *
      * @param passRunId the pass
-     * @return the pass, or empty when none began under that id
+     * @return the pass, or empty when none began under that id or it was removed
      */
     Optional<Pass> pass(String passRunId);
 

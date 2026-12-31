@@ -11,6 +11,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Types;
+import java.time.Instant;
+import java.time.InstantSource;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
@@ -18,24 +21,33 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /** A {@link RunStore} in a SQLite database: a table each for the runs, their logs, their passes, the markers and the scopes merged. */
 final class SqliteRunStore implements RunStore {
 
-    private final Connection db;
+    /** Deletes, of the oldest frames of a run, those a condition added to it names. */
+    private static final String OLDEST_FRAMES = """
+            DELETE FROM run_frames WHERE run_id = ? AND seq IN
+              (SELECT seq FROM run_frames WHERE run_id = ? ORDER BY seq LIMIT ?)""";
 
-    private SqliteRunStore(Connection db) {
+    private final Connection db;
+    private final InstantSource clock;
+
+    private SqliteRunStore(Connection db, InstantSource clock) {
         this.db = db;
+        this.clock = clock;
     }
 
     /**
      * Opens the database and creates the tables it lacks.
      *
      * @param jdbcUrl {@code jdbc:sqlite:<file>}
+     * @param clock dates the frames and the passes
      * @return the open store
      * @throws SQLException when the database cannot be opened
      */
-    static SqliteRunStore open(String jdbcUrl) throws SQLException {
+    static SqliteRunStore open(String jdbcUrl, InstantSource clock) throws SQLException {
         Objects.requireNonNull(jdbcUrl, "jdbcUrl");
         Connection db = DriverManager.getConnection(jdbcUrl);
         try {
@@ -46,13 +58,16 @@ final class SqliteRunStore implements RunStore {
                 statement.execute("""
                         CREATE TABLE IF NOT EXISTS runs (
                           run_id TEXT PRIMARY KEY,
+                          finished_at INTEGER,
                           payload BLOB NOT NULL
                         )
                         """);
+                statement.execute("CREATE INDEX IF NOT EXISTS runs_finished ON runs (finished_at)");
                 statement.execute("""
                         CREATE TABLE IF NOT EXISTS run_frames (
                           run_id TEXT NOT NULL,
                           seq INTEGER NOT NULL,
+                          logged_at INTEGER NOT NULL,
                           payload BLOB NOT NULL,
                           PRIMARY KEY (run_id, seq)
                         )
@@ -60,10 +75,13 @@ final class SqliteRunStore implements RunStore {
                 statement.execute("""
                         CREATE TABLE IF NOT EXISTS run_passes (
                           pass_run_id TEXT PRIMARY KEY,
+                          run_id TEXT NOT NULL,
                           connection_id TEXT NOT NULL,
-                          begin_position INTEGER NOT NULL
+                          begin_position INTEGER NOT NULL,
+                          began_at INTEGER NOT NULL
                         )
                         """);
+                statement.execute("CREATE INDEX IF NOT EXISTS run_passes_began ON run_passes (run_id, began_at)");
                 statement.execute("""
                         CREATE TABLE IF NOT EXISTS run_pass_markers (
                           pass_run_id TEXT NOT NULL,
@@ -88,7 +106,7 @@ final class SqliteRunStore implements RunStore {
                         )
                         """);
             }
-            return new SqliteRunStore(db);
+            return new SqliteRunStore(db, clock);
         } catch (SQLException e) {
             db.close();
             throw e;
@@ -98,11 +116,17 @@ final class SqliteRunStore implements RunStore {
     @Override
     public synchronized void put(Run run) {
         try (PreparedStatement statement = db.prepareStatement("""
-                INSERT INTO runs (run_id, payload) VALUES (?, ?)
-                ON CONFLICT (run_id) DO UPDATE SET payload = excluded.payload
+                INSERT INTO runs (run_id, finished_at, payload) VALUES (?, ?, ?)
+                ON CONFLICT (run_id) DO UPDATE SET finished_at = excluded.finished_at, payload = excluded.payload
                 """)) {
             statement.setString(1, run.getRunId());
-            statement.setBytes(2, run.toBuilder().clearFirstSequence().clearLastSequence().build().toByteArray());
+            if (run.hasFinishedAt()) {
+                statement.setLong(2, Instant.ofEpochSecond(run.getFinishedAt().getSeconds(),
+                        run.getFinishedAt().getNanos()).toEpochMilli());
+            } else {
+                statement.setNull(2, Types.INTEGER);
+            }
+            statement.setBytes(3, run.toBuilder().clearFirstSequence().clearLastSequence().build().toByteArray());
             statement.executeUpdate();
         } catch (SQLException e) {
             throw failed("write a run", e);
@@ -168,10 +192,11 @@ final class SqliteRunStore implements RunStore {
     public synchronized WatchRunResponse append(String runId, WatchRunResponse frame) {
         WatchRunResponse logged = frame.toBuilder().setSequence(last(runId) + 1).build();
         try (PreparedStatement statement = db.prepareStatement(
-                "INSERT INTO run_frames (run_id, seq, payload) VALUES (?, ?, ?)")) {
+                "INSERT INTO run_frames (run_id, seq, logged_at, payload) VALUES (?, ?, ?, ?)")) {
             statement.setString(1, runId);
             statement.setLong(2, logged.getSequence());
-            statement.setBytes(3, logged.toByteArray());
+            statement.setLong(3, clock.millis());
+            statement.setBytes(4, logged.toByteArray());
             statement.executeUpdate();
         } catch (SQLException e) {
             throw failed("append to a run's log", e);
@@ -181,13 +206,20 @@ final class SqliteRunStore implements RunStore {
 
     @Override
     public synchronized WatchRunResponse end(Run run, WatchRunResponse frame) {
+        return transaction("end a run", () -> {
+            put(run);
+            return append(run.getRunId(), frame);
+        });
+    }
+
+    /** Runs writes that are stored together or not at all. */
+    private <T> T transaction(String what, Supplier<T> writes) {
         try (Statement transaction = db.createStatement()) {
             transaction.execute("BEGIN IMMEDIATE");
             try {
-                put(run);
-                WatchRunResponse logged = append(run.getRunId(), frame);
+                T answer = writes.get();
                 transaction.execute("COMMIT");
-                return logged;
+                return answer;
             } catch (SQLException | RuntimeException e) {
                 try {
                     transaction.execute("ROLLBACK");
@@ -197,7 +229,7 @@ final class SqliteRunStore implements RunStore {
                 throw e;
             }
         } catch (SQLException e) {
-            throw failed("end a run", e);
+            throw failed(what, e);
         }
     }
 
@@ -232,20 +264,97 @@ final class SqliteRunStore implements RunStore {
         }
     }
 
+    @Override
+    public synchronized boolean removeBefore(Instant before, int most) {
+        long cutoff = before.toEpochMilli();
+        return transaction("remove what is past its time", () -> {
+            List<String> ended = ids("SELECT run_id FROM runs WHERE finished_at < ? LIMIT 1", cutoff);
+            if (!ended.isEmpty()) {
+                removeEnded(ended.getFirst(), most);
+                return true;
+            }
+            for (String runId : ids("SELECT run_id FROM runs WHERE finished_at IS NULL")) {
+                if (delete(OLDEST_FRAMES + " AND logged_at < ? AND seq < ?", runId, runId, most, cutoff,
+                        last(runId)) == most || removePasses("""
+                        SELECT pass_run_id FROM run_passes WHERE run_id = ? AND began_at <
+                          (SELECT MAX(began_at) FROM run_passes WHERE run_id = ? AND began_at < ?) LIMIT ?
+                        """, runId, runId, cutoff, most) == most) {
+                    return true;
+                }
+            }
+            return false;
+        });
+    }
+
+    /** Removes the oldest frames or some passes of an ended run, or the run with the rest when few are left. */
+    private void removeEnded(String runId, int most) {
+        if (delete(OLDEST_FRAMES, runId, runId, most) == most
+                || removePasses("SELECT pass_run_id FROM run_passes WHERE run_id = ? LIMIT ?", runId, most) == most) {
+            return;
+        }
+        delete("DELETE FROM run_merged_scopes WHERE run_id = ?", runId);
+        delete("DELETE FROM run_sweeping_scopes WHERE run_id = ?", runId);
+        delete("DELETE FROM runs WHERE run_id = ?", runId);
+    }
+
+    /** Removes the passes a query names, with their markers. */
+    private int removePasses(String passes, Object... values) {
+        List<String> removed = ids(passes, values);
+        for (String passRunId : removed) {
+            delete("DELETE FROM run_pass_markers WHERE pass_run_id = ?", passRunId);
+            delete("DELETE FROM run_passes WHERE pass_run_id = ?", passRunId);
+        }
+        return removed.size();
+    }
+
+    private int delete(String sql, Object... values) {
+        try (PreparedStatement statement = db.prepareStatement(sql)) {
+            bind(statement, values);
+            return statement.executeUpdate();
+        } catch (SQLException e) {
+            throw failed("remove what is past its time", e);
+        }
+    }
+
+    private List<String> ids(String sql, Object... values) {
+        try (PreparedStatement statement = db.prepareStatement(sql)) {
+            bind(statement, values);
+            List<String> ids = new ArrayList<>();
+            try (ResultSet result = statement.executeQuery()) {
+                while (result.next()) {
+                    ids.add(result.getString(1));
+                }
+            }
+            return ids;
+        } catch (SQLException e) {
+            throw failed("read what is past its time", e);
+        }
+    }
+
+    private static void bind(PreparedStatement statement, Object... values) throws SQLException {
+        for (int i = 0; i < values.length; i++) {
+            statement.setObject(i + 1, values[i]);
+        }
+    }
+
     /** Drops the markers kept under the id before the new position is stored, so no marker is ever read with it. */
     @Override
-    public synchronized void beginPass(String passRunId, String connectionId, long beginPosition) {
+    public synchronized void beginPass(String passRunId, String runId, String connectionId, long beginPosition) {
         try (PreparedStatement markers = db.prepareStatement("DELETE FROM run_pass_markers WHERE pass_run_id = ?");
                 PreparedStatement pass = db.prepareStatement("""
-                        INSERT INTO run_passes (pass_run_id, connection_id, begin_position) VALUES (?, ?, ?)
-                        ON CONFLICT (pass_run_id) DO UPDATE SET connection_id = excluded.connection_id,
-                          begin_position = excluded.begin_position
+                        INSERT INTO run_passes (pass_run_id, run_id, connection_id, begin_position, began_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT (pass_run_id) DO UPDATE SET run_id = excluded.run_id,
+                          connection_id = excluded.connection_id, begin_position = excluded.begin_position,
+                          began_at = excluded.began_at
                         """)) {
             markers.setString(1, passRunId);
             markers.executeUpdate();
             pass.setString(1, passRunId);
-            pass.setString(2, connectionId);
-            pass.setLong(3, beginPosition);
+            pass.setString(2, runId);
+            pass.setString(3, connectionId);
+            pass.setLong(4, beginPosition);
+            pass.setLong(5, clock.millis());
             pass.executeUpdate();
         } catch (SQLException e) {
             throw failed("begin a pass", e);

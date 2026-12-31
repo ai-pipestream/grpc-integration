@@ -33,6 +33,12 @@ subprojects {
     group = "ai.pipestream.integration"
     version = "0.1.0-SNAPSHOT"
 
+    // Snapshots (protomolt's from Central) are checked again on every build, so a
+    // new snapshot is used at once; a restored Gradle cache keeps the old one for 24 h.
+    configurations.configureEach {
+        resolutionStrategy.cacheChangingModulesFor(0, "seconds")
+    }
+
     plugins.withType<JavaPlugin> {
         apply(plugin = "maven-publish")
 

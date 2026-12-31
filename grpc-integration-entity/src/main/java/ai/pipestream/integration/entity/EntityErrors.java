@@ -47,6 +47,17 @@ final class EntityErrors {
     }
 
     /**
+     * A run, or a pass of a watch run, that the run store does not hold.
+     *
+     * @param runId the id the request names
+     * @return NOT_FOUND
+     */
+    static StatusRuntimeException noRun(String runId) {
+        return Status.NOT_FOUND.withDescription("run " + runId
+                + " not found: it never was, or it is older than runs are kept").asRuntimeException();
+    }
+
+    /**
      * A failure with a reason of the contract's table.
      *
      * @param code the status code

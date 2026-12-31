@@ -222,7 +222,8 @@ class IntegrationHostTest {
 
     private IntegrationHost host(String ledger, String catalog, String runs) throws Exception {
         return host(new HostSettings(0, ledger, Ledger.DEFAULT_BATCH_SIZE, catalog, runs,
-                HostSettings.DEFAULT_RUN_LOG_FRAMES, HostSettings.DEFAULT_DELIVERIES_IN_FLIGHT, "", key, TRANSPORT));
+                HostSettings.DEFAULT_RUN_LOG_FRAMES, HostSettings.DEFAULT_RUN_RETENTION,
+                HostSettings.DEFAULT_DELIVERIES_IN_FLIGHT, "", key, TRANSPORT));
     }
 
     private IntegrationHost host(HostSettings settings) throws Exception {
@@ -548,6 +549,22 @@ class IntegrationHostTest {
     }
 
     @Test
+    void theRunRetentionIsAWholeNumberOfSecondsFromOneOnAndHasADefault() {
+        Map<String, String> env = new HashMap<>(Map.of(HostSettings.ENV_SECRET_KEY, key,
+                GrpcTransport.ENV_SECURITY, "plaintext"));
+
+        assertThat(HostSettings.from(env).runRetention()).isEqualTo(java.time.Duration.ofDays(7));
+        env.put(HostSettings.ENV_RUN_RETENTION_SECONDS, " 90 ");
+        assertThat(HostSettings.from(env).runRetention()).isEqualTo(java.time.Duration.ofSeconds(90));
+        for (String unusable : List.of("0", "-1", "a week")) {
+            env.put(HostSettings.ENV_RUN_RETENTION_SECONDS, unusable);
+            assertThatThrownBy(() -> HostSettings.from(env)).as(unusable)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(HostSettings.ENV_RUN_RETENTION_SECONDS);
+        }
+    }
+
+    @Test
     void theProcessDoesNotStartWithoutAUsableKeyPortMessageLimitOrTransport() {
         assertThatThrownBy(() -> HostSettings.from(Map.of()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(HostSettings.ENV_SECRET_KEY);
@@ -560,7 +577,8 @@ class IntegrationHostTest {
         assertThatThrownBy(() -> HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
                 GrpcTransport.ENV_MAX_MESSAGE_BYTES, "0")))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("GRPC_MAX_MESSAGE_BYTES");
-        assertThatThrownBy(() -> IntegrationHost.start(new HostSettings(0, "", 1, "", "", 1, 1, "",
+        assertThatThrownBy(() -> IntegrationHost.start(new HostSettings(0, "", 1, "", "", 1,
+                HostSettings.DEFAULT_RUN_RETENTION, 1, "",
                 Base64.getEncoder().encodeToString(new byte[16]), TRANSPORT)))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("32 bytes");
         assertThatThrownBy(() -> IntegrationHost.start(HostSettings.from(Map.of(HostSettings.ENV_SECRET_KEY, key,
