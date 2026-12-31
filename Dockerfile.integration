@@ -1,4 +1,8 @@
 # syntax=docker/dockerfile:1
+# Gradle downloads of earlier builds, passed as a named build context in CI
+# (.github/actions/gradle-downloads). It replaces this empty stage.
+FROM scratch AS gradle-downloads
+
 FROM amazoncorretto:25-al2023 AS build
 # Amazon's image has neither xargs, which the Gradle wrapper needs, nor find,
 # which the test count below needs.
@@ -14,8 +18,11 @@ COPY . .
 # gradle/central-mirror.init.gradle. Without either, the
 # build resolves from Central directly.
 RUN --mount=type=cache,target=/root/.gradle \
+    --mount=type=bind,from=gradle-downloads,target=/gradle-downloads \
     --mount=type=secret,id=gradle-init,target=/root/.gradle/init.d/forgejo-maven.gradle \
+    cp -an /gradle-downloads/. /root/.gradle/ && touch /tmp/build-start && \
     ./gradlew --no-daemon --max-workers=${GRADLE_MAX_WORKERS} build :grpc-integration-host:installDist && \
+    echo "GRADLE_FILES_DOWNLOADED $(find /root/.gradle/caches/modules-2/files-2.1 -type f -newer /tmp/build-start | wc -l)" && \
     test -n "$(find . -path '*/build/test-results/test/TEST-*.xml' -print -quit)" && \
     find . -path '*/build/test-results/test/TEST-*.xml' -exec awk -F '"' \
     '/<testsuite / { for (i=1; i<NF; i++) { if ($i ~ / tests=$/) tests+=$(i+1); if ($i ~ / failures=$/) failures+=$(i+1); if ($i ~ / errors=$/) errors+=$(i+1); if ($i ~ / skipped=$/) skipped+=$(i+1) } } END { printf "CONTAINER_TEST_TOTAL tests=%d failures=%d errors=%d skipped=%d\n", tests, failures, errors, skipped; if (tests == 0 || failures != 0 || errors != 0) exit 1 }' {} +
