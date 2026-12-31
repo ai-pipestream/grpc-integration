@@ -28,6 +28,9 @@ jobs:
         with:
           path: service
       - uses: docker/setup-buildx-action@v3
+      - uses: ./service/.github/actions/gradle-downloads
+        with:
+          image-context: 'true'
       - name: Build full release image including tests
         working-directory: service
         env:
@@ -41,6 +44,7 @@ jobs:
           init="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/forgejo-maven.gradle"
           if [ ! -f "$init" ]; then init=gradle/central-mirror.init.gradle; fi
           docker buildx build --load --progress plain --secret "id=gradle-init,src=$init" \
+            --build-context "gradle-downloads=$GRADLE_DOWNLOADS" \
             -f "$DOCKERFILE" -t local/split-smoke:ci .
       - name: Boot image and verify protocol readiness
         working-directory: service

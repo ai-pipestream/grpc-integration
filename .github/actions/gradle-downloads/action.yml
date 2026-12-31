@@ -1,0 +1,85 @@
+name: Keep Gradle downloads
+description: >-
+  Start a Gradle build on a GitHub runner with the libraries, plugins and Gradle
+  itself that an earlier build downloaded, so Maven Central is asked only for
+  what is new. The Forgejo runners have the Reposilite cache instead, and there
+  this action does nothing.
+inputs:
+  name:
+    description: The cache to start from. Jobs that resolve the same build share one.
+    required: false
+    default: build
+  save:
+    description: >-
+      Save what this job downloaded for later builds. Set it on one job for each
+      name. Pull requests never save.
+    required: false
+    default: 'false'
+  image-context:
+    description: >-
+      Also put the downloads in a directory, named by the environment variable
+      GRADLE_DOWNLOADS, for the gradle-downloads build context of an image build.
+    required: false
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Name the cache
+      if: github.server_url == 'https://github.com'
+      shell: bash
+      env:
+        CACHE_NAME: gradle-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-
+        BUILD_HASH: ${{ hashFiles('**/*.gradle.kts', '**/libs.versions.toml', '**/gradle-wrapper.properties') }}
+      run: |
+        # A saved cache never changes, and a snapshot can be published again
+        # without a change here, so each week starts a new one.
+        {
+          echo "GRADLE_DOWNLOADS_NAME=$CACHE_NAME"
+          echo "GRADLE_DOWNLOADS_KEY=$CACHE_NAME$BUILD_HASH-$(date -u +%G-W%V)"
+        } >> "$GITHUB_ENV"
+
+    # With another key, the newest cache of the same name is restored: a changed
+    # Gradle file costs only the downloads that are new. journal-1 tells Gradle
+    # which files no build has used for 30 days, so it can delete them.
+    - name: Restore the downloads
+      if: github.server_url == 'https://github.com' && (inputs.save != 'true' || github.event_name == 'pull_request')
+      uses: actions/cache/restore@v5
+      with:
+        path: |
+          ~/.gradle/caches/modules-2
+          ~/.gradle/caches/journal-1
+          ~/.gradle/wrapper/dists
+        key: ${{ env.GRADLE_DOWNLOADS_KEY }}
+        restore-keys: ${{ env.GRADLE_DOWNLOADS_NAME }}
+
+    - name: Restore the downloads, and save them after the job
+      if: github.server_url == 'https://github.com' && inputs.save == 'true' && github.event_name != 'pull_request'
+      uses: actions/cache@v5
+      with:
+        path: |
+          ~/.gradle/caches/modules-2
+          ~/.gradle/caches/journal-1
+          ~/.gradle/wrapper/dists
+        key: ${{ env.GRADLE_DOWNLOADS_KEY }}
+        restore-keys: ${{ env.GRADLE_DOWNLOADS_NAME }}
+
+    - name: Take Google's copy of Maven Central first
+      if: github.server_url == 'https://github.com'
+      shell: bash
+      run: |
+        mkdir -p ~/.gradle/init.d
+        cp "$GITHUB_ACTION_PATH/../../../gradle/central-mirror.init.gradle" ~/.gradle/init.d/
+
+    - name: Put the downloads in a build context
+      if: inputs.image-context == 'true'
+      shell: bash
+      run: |
+        context="$RUNNER_TEMP/gradle-downloads"
+        mkdir -p "$context/caches" "$context/wrapper"
+        # Gradle's cache can be copied without its lock files.
+        if [ -d ~/.gradle/caches/modules-2 ] && [ "$GITHUB_SERVER_URL" = https://github.com ]; then
+          cp -a ~/.gradle/caches/modules-2 "$context/caches/"
+          find "$context/caches" \( -name '*.lock' -o -name gc.properties \) -delete
+          cp -a ~/.gradle/wrapper/dists "$context/wrapper/"
+        fi
+        echo "GRADLE_DOWNLOADS=$context" >> "$GITHUB_ENV"

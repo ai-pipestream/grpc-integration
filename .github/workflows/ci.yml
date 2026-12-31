@@ -28,7 +28,10 @@ jobs:
         with:
           distribution: corretto
           java-version: "25"
-          cache: gradle
+      - uses: ./grpc-integration/.github/actions/gradle-downloads
+        with:
+          name: published-consumers
+          save: 'true'
       - name: Build consumers from published artifacts without composites
         run: ./scripts/verify-published-consumers.sh ../grpc-confluence ../grpc-microsoft
         working-directory: grpc-integration
@@ -41,7 +44,9 @@ jobs:
         with:
           distribution: corretto
           java-version: "25"
-          cache: gradle
+      - uses: ./.github/actions/gradle-downloads
+        with:
+          save: 'true'
       - run: ./gradlew --no-daemon build
 
   buf:
