@@ -220,7 +220,9 @@ enum RunState {
   RUN_STATE_CANCELLED = 4;
 }
 
-// One run.
+// One run. The core removes an ended run, with its log and its markers, once
+// it ended longer ago than the core's retention configuration says; every
+// rpc that names it then answers NOT_FOUND.
 message Run {
   // Run id, core-assigned.
   string run_id = 1;
@@ -639,8 +641,9 @@ message ListRunsResponse {
 // resumes from after_sequence and, for a run still in progress, continues
 // live. A run interrupted by a restart opens its connector stream again
 // (see the top of this file) and appends to the same log. The core prunes
-// the oldest frames of a log by its retention configuration;
-// Run.first_sequence is the oldest one kept.
+// the oldest frames of a log by their number and age, as its retention
+// configuration says; Run.first_sequence is the oldest one kept. No run
+// resumes from its log, so a pruned one resumes the same.
 message WatchRunRequest {
   // The run.
   string run_id = 1;
@@ -750,6 +753,9 @@ message ReconcileEntitiesRequest {
   // recorded on the rows deleted. What survives is every row seen since
   // that position, by any run. FAILED_PRECONDITION when its
   // connection-level sweep listed none of the asked kinds in full.
+  // NOT_FOUND once the core removed what it kept of the run or pass: of a
+  // RUNNING watch run, a pass that ended longer ago than the core's
+  // retention configuration says.
   string run_id = 2;
   // Kinds; empty = the enumerated_kinds of the run's connection-level
   // sweep. Asked kinds the sweep did not list in full are left out.

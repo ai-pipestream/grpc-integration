@@ -69,6 +69,7 @@ import io.grpc.MethodDescriptor;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.time.Duration;
+import java.time.InstantSource;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -104,6 +105,9 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     /** The newest frames a run's log keeps when no number is given. */
     public static final int DEFAULT_RUN_LOG_FRAMES = 1_000_000;
 
+    /** How long an ended run, a frame and a pass are kept when no time is given. */
+    public static final Duration DEFAULT_RUN_RETENTION = Duration.ofDays(7);
+
     /** The most deliveries of a sink binding in flight at once when no number is given. */
     public static final int DEFAULT_DELIVERIES_IN_FLIGHT = SinkDeliveries.DEFAULT_IN_FLIGHT;
 
@@ -130,6 +134,7 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     private final WriteEntities writes;
     private final RunLog runLog;
     private final Runs runs;
+    private final RunRetention runRetention;
     private final Reconciles reconciles;
     private final LineageWalk lineage;
     private final PostHooks postHooks;
@@ -143,14 +148,15 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
      * @param catalog the catalog the connections, connectors and hooks come from
      * @param ledger a channel serving {@code LedgerService} and {@code LedgerWriteService}
      * @param runs where the runs and their logs are kept; closed by the caller
-     * @param runLogFrames the newest frames each run's log always keeps; older ones are pruned
+     * @param runLogFrames the most frames each run's log keeps, the newest; older ones are pruned
+     * @param runRetention how long an ended run is kept, and the frames and passes of a run that goes on
      * @param payloads where the envelopes of the rows written are kept; closed by the caller
      * @param endpoints gives a channel for a connector's, a hook's or a sink's gRPC target
      * @param hookTimeout the deadline of a hook that names no timeout of its own
      * @param deliveriesInFlight the most deliveries of a sink binding in flight at once
      */
     public EntityGrpcService(Catalog catalog, Channel ledger, RunStore runs, int runLogFrames,
-            PayloadStore payloads, Function<String, ManagedChannel> endpoints, Duration hookTimeout,
+            Duration runRetention, PayloadStore payloads, Function<String, ManagedChannel> endpoints, Duration hookTimeout,
             int deliveriesInFlight) {
         this.catalog = catalog;
         this.connectors = new Connectors(catalog, endpoints);
@@ -170,6 +176,7 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         AccessRefresh accessRefresh = new AccessRefresh(catalog, LedgerWriteServiceGrpc.newBlockingStub(ledger));
         this.runs = new Runs(connectors, hooks, recorder, LedgerWriteServiceGrpc.newBlockingStub(ledger),
                 LedgerServiceGrpc.newBlockingStub(ledger), LedgerServiceGrpc.newStub(ledger), runLog, accessRefresh);
+        this.runRetention = new RunRetention(runs, runRetention, InstantSource.system());
         this.reconciles = new Reconciles(connectors, hooks, runs,
                 new MarkerReconciler(LedgerWriteServiceGrpc.newBlockingStub(ledger), recorder));
         this.transforms = new Transforms(catalog, hooks, recorder,
@@ -185,6 +192,11 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
     /** Runs again the pass of every run the store holds as RUNNING: runs a stopped process left behind. */
     public void resumeRuns() {
         runs.resumeInterrupted();
+    }
+
+    /** Starts removing the runs, frames and passes older than the retention time. */
+    public void startRunRetention() {
+        runRetention.start();
     }
 
     /**
@@ -224,6 +236,7 @@ public final class EntityGrpcService extends EntityServiceGrpc.EntityServiceImpl
         postHooks.close();
         deliveries.close();
         runs.close();
+        runRetention.close();
         connectors.close();
     }
 

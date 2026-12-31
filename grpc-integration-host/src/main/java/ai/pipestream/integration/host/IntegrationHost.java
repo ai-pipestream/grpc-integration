@@ -96,8 +96,8 @@ public final class IntegrationHost implements AutoCloseable {
             PayloadStore payloads = PayloadStore.open(settings.payloadJdbcUrl());
             opened.push(payloads);
             EntityGrpcService entities = new EntityGrpcService(built, ledgerChannel, runs,
-                    settings.runLogFrames(), payloads, endpoints, EntityGrpcService.DEFAULT_HOOK_TIMEOUT,
-                    settings.deliveriesInFlight());
+                    settings.runLogFrames(), settings.runRetention(), payloads, endpoints,
+                    EntityGrpcService.DEFAULT_HOOK_TIMEOUT, settings.deliveriesInFlight());
             opened.push(entities);
             ExecutorService calls = Executors.newVirtualThreadPerTaskExecutor();
             opened.push(calls::shutdownNow);
@@ -112,6 +112,7 @@ public final class IntegrationHost implements AutoCloseable {
                     .build().start();
             opened.push(() -> stop(server));
             entities.resumeRuns();
+            entities.startRunRetention();
             entities.startPostHooks();
             entities.startDeliveries();
             health.setStatus("", HealthCheckResponse.ServingStatus.SERVING);

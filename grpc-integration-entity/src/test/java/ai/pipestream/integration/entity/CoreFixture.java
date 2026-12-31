@@ -35,6 +35,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.security.SecureRandom;
 import java.sql.SQLException;
+import java.time.InstantSource;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -67,7 +68,7 @@ final class CoreFixture implements AutoCloseable {
     final EntityServiceGrpc.EntityServiceBlockingStub stub;
     final LedgerServiceGrpc.LedgerServiceBlockingStub ledger;
     final LedgerWriteServiceGrpc.LedgerWriteServiceBlockingStub ledgerWrite;
-    final RunStore runs = observed(new MemoryRunStore());
+    final RunStore runs = observed(new MemoryRunStore(InstantSource.system()));
     /** Called with the run store after each of its methods returned, on the caller's thread. */
     volatile BiConsumer<String, RunStore> afterRunStoreCall = (method, store) -> { };
     final PayloadStore payloads = new MemoryPayloadStore();
@@ -175,8 +176,8 @@ final class CoreFixture implements AutoCloseable {
                 .setConnectionId(CONNECTION).setConnectorId("fake").setDisplayName("One")
                 .setSettings(Any.pack(Duration.newBuilder().setSeconds(30).build()))
                 .setSecrets(Any.pack(secrets))).build());
-        service = new EntityGrpcService(catalog, ledgerChannel, runs, runLogFrames, payloads, endpoints, hookTimeout,
-                deliveriesInFlight);
+        service = new EntityGrpcService(catalog, ledgerChannel, runs, runLogFrames,
+                EntityGrpcService.DEFAULT_RUN_RETENTION, payloads, endpoints, hookTimeout, deliveriesInFlight);
         String name = InProcessServerBuilder.generateName();
         server = InProcessServerBuilder.forName(name).executor(executor)
                 .addService(ServerInterceptors.intercept(service, new HookChain())).build().start();

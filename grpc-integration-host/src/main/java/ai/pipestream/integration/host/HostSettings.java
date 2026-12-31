@@ -3,6 +3,7 @@ package ai.pipestream.integration.host;
 import ai.pipestream.integration.entity.EntityGrpcService;
 import ai.pipestream.integration.ledger.Ledger;
 import ai.pipestream.server.GrpcTransport;
+import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
 
@@ -14,15 +15,16 @@ import java.util.Objects;
  * @param ledgerBatchSize the most rows the ledger reads or changes before it serves the next call that waits
  * @param catalogJdbcUrl the catalog's {@code jdbc:sqlite:} URL, or empty to keep the catalog in memory
  * @param runJdbcUrl the runs' {@code jdbc:sqlite:} URL, or empty to keep the runs and their logs in memory
- * @param runLogFrames the newest frames each run's log always keeps; older ones are pruned
+ * @param runLogFrames the most frames each run's log keeps, the newest; older ones are pruned
+ * @param runRetention how long an ended run is kept, and the frames and passes of a run that goes on
  * @param deliveriesInFlight the most deliveries a sink binding has in flight at once
  * @param payloadJdbcUrl the payload store's {@code jdbc:sqlite:} URL, or empty to keep the envelopes in memory
  * @param secretKey the base64 AES-256 key the catalog seals stored secrets with
  * @param transport builds and secures the process's gRPC server and its channels to connectors, hooks and sinks
  */
 public record HostSettings(int port, String ledgerJdbcUrl, int ledgerBatchSize, String catalogJdbcUrl,
-        String runJdbcUrl, int runLogFrames, int deliveriesInFlight, String payloadJdbcUrl, String secretKey,
-        GrpcTransport transport) {
+        String runJdbcUrl, int runLogFrames, Duration runRetention, int deliveriesInFlight, String payloadJdbcUrl,
+        String secretKey, GrpcTransport transport) {
 
     /** Environment variable for the gRPC listen port. */
     public static final String ENV_GRPC_PORT = "INTEGRATION_GRPC_PORT";
@@ -34,8 +36,10 @@ public record HostSettings(int port, String ledgerJdbcUrl, int ledgerBatchSize, 
     public static final String ENV_CATALOG_JDBC_URL = "INTEGRATION_CATALOG_JDBC_URL";
     /** Environment variable for the runs' {@code jdbc:sqlite:} URL. */
     public static final String ENV_RUN_JDBC_URL = "INTEGRATION_RUN_JDBC_URL";
-    /** Environment variable for the newest frames each run's log always keeps. */
+    /** Environment variable for the newest frames each run's log keeps. */
     public static final String ENV_RUN_LOG_FRAMES = "INTEGRATION_RUN_LOG_FRAMES";
+    /** Environment variable for the seconds an ended run is kept, and the frames and passes of a run that goes on. */
+    public static final String ENV_RUN_RETENTION_SECONDS = "INTEGRATION_RUN_RETENTION_SECONDS";
     /** Environment variable for the most deliveries a sink binding has in flight at once. */
     public static final String ENV_DELIVERIES_IN_FLIGHT = "INTEGRATION_DELIVERIES_IN_FLIGHT";
     /** Environment variable for the payload store's {@code jdbc:sqlite:} URL. */
@@ -48,6 +52,8 @@ public record HostSettings(int port, String ledgerJdbcUrl, int ledgerBatchSize, 
     public static final int DEFAULT_LEDGER_BATCH_SIZE = Ledger.DEFAULT_BATCH_SIZE;
     /** Frames each run's log keeps when {@link #ENV_RUN_LOG_FRAMES} is unset. */
     public static final int DEFAULT_RUN_LOG_FRAMES = EntityGrpcService.DEFAULT_RUN_LOG_FRAMES;
+    /** How long runs are kept when {@link #ENV_RUN_RETENTION_SECONDS} is unset. */
+    public static final Duration DEFAULT_RUN_RETENTION = EntityGrpcService.DEFAULT_RUN_RETENTION;
     /** Deliveries a sink binding has in flight at once when {@link #ENV_DELIVERIES_IN_FLIGHT} is unset. */
     public static final int DEFAULT_DELIVERIES_IN_FLIGHT = EntityGrpcService.DEFAULT_DELIVERIES_IN_FLIGHT;
 
@@ -55,12 +61,13 @@ public record HostSettings(int port, String ledgerJdbcUrl, int ledgerBatchSize, 
      * Checks the settings.
      *
      * @throws IllegalArgumentException when the port is out of range, the batch size, the frames kept or the
-     *     deliveries in flight are less than 1, or the key is blank
+     *     deliveries in flight are less than 1, the run retention is under a second, or the key is blank
      */
     public HostSettings {
         Objects.requireNonNull(ledgerJdbcUrl, "ledgerJdbcUrl");
         Objects.requireNonNull(catalogJdbcUrl, "catalogJdbcUrl");
         Objects.requireNonNull(runJdbcUrl, "runJdbcUrl");
+        Objects.requireNonNull(runRetention, "runRetention");
         Objects.requireNonNull(payloadJdbcUrl, "payloadJdbcUrl");
         Objects.requireNonNull(secretKey, "secretKey");
         Objects.requireNonNull(transport, "transport");
@@ -72,6 +79,9 @@ public record HostSettings(int port, String ledgerJdbcUrl, int ledgerBatchSize, 
         }
         if (runLogFrames < 1) {
             throw new IllegalArgumentException(ENV_RUN_LOG_FRAMES + " must be at least 1");
+        }
+        if (runRetention.toSeconds() < 1) {
+            throw new IllegalArgumentException(ENV_RUN_RETENTION_SECONDS + " must be at least 1");
         }
         if (deliveriesInFlight < 1) {
             throw new IllegalArgumentException(ENV_DELIVERIES_IN_FLIGHT + " must be at least 1");
@@ -95,6 +105,8 @@ public record HostSettings(int port, String ledgerJdbcUrl, int ledgerBatchSize, 
                 number(env, ENV_LEDGER_BATCH_SIZE, DEFAULT_LEDGER_BATCH_SIZE),
                 env.getOrDefault(ENV_CATALOG_JDBC_URL, "").strip(), env.getOrDefault(ENV_RUN_JDBC_URL, "").strip(),
                 number(env, ENV_RUN_LOG_FRAMES, DEFAULT_RUN_LOG_FRAMES),
+                Duration.ofSeconds(number(env, ENV_RUN_RETENTION_SECONDS,
+                        Math.toIntExact(DEFAULT_RUN_RETENTION.toSeconds()))),
                 number(env, ENV_DELIVERIES_IN_FLIGHT, DEFAULT_DELIVERIES_IN_FLIGHT),
                 env.getOrDefault(ENV_PAYLOAD_JDBC_URL, "").strip(), env.getOrDefault(ENV_SECRET_KEY, ""),
                 GrpcTransport.from(env));
@@ -115,12 +127,13 @@ public record HostSettings(int port, String ledgerJdbcUrl, int ledgerBatchSize, 
     /**
      * The settings with every secret left out.
      *
-     * @return port, store URLs, batch size, frames kept, deliveries in flight and transport
+     * @return port, store URLs, batch size, frames kept, run retention, deliveries in flight and transport
      */
     @Override
     public String toString() {
         return "HostSettings[port=" + port + ", ledgerJdbcUrl=" + ledgerJdbcUrl + ", ledgerBatchSize="
                 + ledgerBatchSize + ", catalogJdbcUrl=" + catalogJdbcUrl + ", runJdbcUrl=" + runJdbcUrl
-                + ", runLogFrames=" + runLogFrames + ", deliveriesInFlight=" + deliveriesInFlight + ", payloadJdbcUrl=" + payloadJdbcUrl + ", transport=" + transport + "]";
+                + ", runLogFrames=" + runLogFrames + ", runRetention=" + runRetention + ", deliveriesInFlight="
+                + deliveriesInFlight + ", payloadJdbcUrl=" + payloadJdbcUrl + ", transport=" + transport + "]";
     }
 }
