@@ -1,0 +1,57 @@
+# The stores the S3, Kafka and OKF sinks write to, for the tests of
+# scripts/stores-test.sh: RustFS, an S3-compatible store, and Apache Kafka.
+#
+#   docker compose -f compose/stores.yml up -d --wait
+#
+# S3 answers on 127.0.0.1:${STORES_S3_PORT} (9000) to the key id stores-test
+# with the secret stores-test-secret. Kafka answers in plaintext on
+# 127.0.0.1:${STORES_KAFKA_PORT} (9092), where every caller may do everything,
+# and with SASL/PLAIN on 127.0.0.1:${STORES_KAFKA_SASL_PORT} (9094) to the
+# users writer (writer-secret) and stranger (stranger-secret), who may do what
+# an ACL allows them. It makes no topic by itself. Nothing is kept once the
+# containers are removed.
+services:
+  s3:
+    image: rustfs/rustfs:1.1.0
+    environment:
+      RUSTFS_ACCESS_KEY: stores-test
+      RUSTFS_SECRET_KEY: stores-test-secret
+      RUSTFS_CONSOLE_ENABLE: "false"
+    ports:
+      - 127.0.0.1:${STORES_S3_PORT:-9000}:9000
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+
+  kafka:
+    image: apache/kafka:4.4.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://localhost:9093,SASL://:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:${STORES_KAFKA_PORT:-9092},SASL://localhost:${STORES_KAFKA_SASL_PORT:-9094}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,SASL:SASL_PLAINTEXT
+      KAFKA_SASL_ENABLED_MECHANISMS: PLAIN
+      KAFKA_LISTENER_NAME_SASL_PLAIN_SASL_JAAS_CONFIG: >-
+        org.apache.kafka.common.security.plain.PlainLoginModule required
+        user_writer="writer-secret" user_stranger="stranger-secret";
+      KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
+      KAFKA_SUPER_USERS: User:ANONYMOUS
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    ports:
+      - 127.0.0.1:${STORES_KAFKA_PORT:-9092}:9092
+      - 127.0.0.1:${STORES_KAFKA_SASL_PORT:-9094}:9094
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9092"]
+      interval: 1s
+      timeout: 2s
+      retries: 60

@@ -45,3 +45,16 @@ protobuf {
 application {
     mainClass = "ai.pipestream.integration.sinks.SinkServer"
 }
+
+tasks.register<Test>("storesTest") {
+    description = "Runs the S3, Kafka and OKF sinks against the S3 store and the Kafka broker of compose/stores.yml, which scripts/stores-test.sh starts"
+    group = "verification"
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    filter {
+        includeTestsMatching("*IT")
+    }
+    systemProperty("stores.test", "true")
+    // The stores are not an input Gradle sees.
+    outputs.upToDateWhen { false }
+}

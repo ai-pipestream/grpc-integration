@@ -10,12 +10,12 @@ import com.google.protobuf.Message;
 import io.grpc.Status;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.util.Set;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.exception.SdkClientException;
-import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3ClientBuilder;
@@ -26,6 +26,12 @@ final class S3Targets implements OutputTargets {
 
     /** The sink id. */
     static final String SINK_ID = "s3";
+
+    /** The codes of S3's 400 answers that are about the credentials, the bucket or the connection. */
+    private static final Set<String> STORE_ERRORS = Set.of("AuthorizationHeaderMalformed", "BadDigest",
+            "ExpiredToken", "IllegalLocationConstraintException", "IncompleteBody", "IncorrectEndpoint",
+            "InvalidBucketName", "InvalidSignature", "InvalidToken", "RequestTimeout", "TokenRefreshRequired",
+            "UnsupportedSignature");
 
     @Override
     public SinkDescriptor descriptor() {
@@ -103,19 +109,16 @@ final class S3Targets implements OutputTargets {
 
     @Override
     public Status status(Exception failure) {
-        if (failure instanceof S3Exception s3) {
-            int code = s3.statusCode();
-            if (code == 429 || code >= 500) {
-                return Status.UNAVAILABLE.withDescription(s3.getMessage()).withCause(failure);
-            }
-            if (code == 401 || code == 403) {
-                return Status.PERMISSION_DENIED.withDescription(s3.getMessage()).withCause(failure);
-            }
+        if (failure instanceof S3Exception s3 && refusesObject(s3)) {
             return Status.FAILED_PRECONDITION.withDescription(s3.getMessage()).withCause(failure);
         }
-        if (failure instanceof SdkException sdk && !sdk.retryable() && !(sdk instanceof SdkClientException)) {
-            return Status.FAILED_PRECONDITION.withDescription(sdk.getMessage()).withCause(failure);
-        }
         return Status.UNAVAILABLE.withDescription(SinkFailure.describe(failure)).withCause(failure);
+    }
+
+    /** True when S3 refuses the object itself, not the keys, the bucket or a request that broke off. */
+    private static boolean refusesObject(S3Exception failure) {
+        int code = failure.statusCode();
+        String error = failure.awsErrorDetails() == null ? null : failure.awsErrorDetails().errorCode();
+        return code == 413 || code == 400 && (error == null || !STORE_ERRORS.contains(error));
     }
 }

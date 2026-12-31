@@ -7,7 +7,6 @@ import com.google.protobuf.Any;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.grpc.Status;
 import java.io.IOException;
-import java.nio.file.AccessDeniedException;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 
@@ -46,9 +45,6 @@ final class FilesystemTargets implements OutputTargets {
 
     @Override
     public Status status(Exception failure) {
-        if (failure instanceof AccessDeniedException) {
-            return Status.PERMISSION_DENIED.withDescription(SinkFailure.describe(failure)).withCause(failure);
-        }
         return Status.UNAVAILABLE.withDescription(SinkFailure.describe(failure)).withCause(failure);
     }
 }

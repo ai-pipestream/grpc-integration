@@ -28,7 +28,8 @@ interface OutputTargets {
      * The status a failed write is answered with.
      *
      * @param failure what the store threw
-     * @return UNAVAILABLE for what may pass, another code for what will not
+     * @return another code than UNAVAILABLE only when the store refuses the object itself, which the core then does
+     *     not send again
      */
     Status status(Exception failure);
 }

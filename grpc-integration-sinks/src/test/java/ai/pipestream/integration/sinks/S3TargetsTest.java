@@ -10,6 +10,7 @@ import com.google.protobuf.Any;
 import io.grpc.Status;
 import java.io.IOException;
 import org.junit.jupiter.api.Test;
+import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 
@@ -59,15 +60,21 @@ class S3TargetsTest {
     }
 
     @Test
-    void throttlingServerErrorsAndNetworkFailuresAreUnavailableAndTheRestFailForGood() {
-        assertThat(code(S3Exception.builder().statusCode(503).message("slow down").build()))
-                .isEqualTo(Status.Code.UNAVAILABLE);
-        assertThat(code(S3Exception.builder().statusCode(429).build())).isEqualTo(Status.Code.UNAVAILABLE);
+    void onlyAnObjectS3RefusesFailsForGood() {
+        for (int status : new int[] {301, 401, 403, 404, 409, 429, 500, 503}) {
+            assertThat(code(s3(status, "Any"))).as("status %s", status).isEqualTo(Status.Code.UNAVAILABLE);
+        }
+        assertThat(code(s3(400, "ExpiredToken"))).isEqualTo(Status.Code.UNAVAILABLE);
+        assertThat(code(s3(400, "RequestTimeout"))).isEqualTo(Status.Code.UNAVAILABLE);
         assertThat(code(SdkClientException.create("connection refused"))).isEqualTo(Status.Code.UNAVAILABLE);
-        assertThat(code(S3Exception.builder().statusCode(403).message("denied").build()))
-                .isEqualTo(Status.Code.PERMISSION_DENIED);
-        assertThat(code(S3Exception.builder().statusCode(404).message("NoSuchBucket").build()))
-                .isEqualTo(Status.Code.FAILED_PRECONDITION);
+        assertThat(code(s3(400, "KeyTooLongError"))).isEqualTo(Status.Code.FAILED_PRECONDITION);
+        assertThat(code(S3Exception.builder().statusCode(400).build())).isEqualTo(Status.Code.FAILED_PRECONDITION);
+        assertThat(code(s3(413, "EntityTooLarge"))).isEqualTo(Status.Code.FAILED_PRECONDITION);
+    }
+
+    private static Exception s3(int status, String code) {
+        return S3Exception.builder().statusCode(status).awsErrorDetails(AwsErrorDetails.builder().errorCode(code)
+                .build()).message(code).build();
     }
 
     @Test
