@@ -102,6 +102,23 @@ class KafkaStoreIT {
         }
     }
 
+    /** The first requests to a partition that is still being made fail and are sent again. */
+    @Test
+    void topicsThatWereJustMadeTakeEveryRecord() throws Exception {
+        for (int i = 0; i < 40; i++) {
+            String fresh = Stores.unique("fresh");
+            Stores.createTopic(fresh, PARTITIONS);
+            KafkaSinkSettings quick = settings.toBuilder().setTopic(fresh).putProperties("delivery.timeout.ms", "5000")
+                    .putProperties("request.timeout.ms", "4000").build();
+            List<DeliverRequest> round = new ArrayList<>();
+            for (int page = 0; page < 40; page++) {
+                round.add(request("P" + page, quick, change(UPSERT, ref("page", "P" + page), 1)));
+            }
+            assertThat(sink.deliver(round.toArray(DeliverRequest[]::new))).hasSize(40)
+                    .allSatisfy(answer -> assertThat(answer.hasAck()).as(answer.toString()).isTrue());
+        }
+    }
+
     @Test
     void everyCompressionArrivesAsSent() throws Exception {
         List<Change> sent = new ArrayList<>();

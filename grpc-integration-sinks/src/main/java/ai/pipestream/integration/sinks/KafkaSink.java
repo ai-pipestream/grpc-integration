@@ -33,7 +33,8 @@ import org.apache.kafka.common.serialization.StringSerializer;
  * Sends each delivery to a Kafka topic: the key is the entity's asset id, so
  * an entity's changes stay in order on one partition, and the value is the
  * {@code SinkRecord}'s bytes. The ack's receipt is {@code topic/partition@offset}.
- * Each binding has its own idempotent producer with {@code acks=all}.
+ * Each binding has its own idempotent producer with {@code acks=all}, which
+ * sends a broker one request at a time.
  */
 final class KafkaSink implements DeliverySink {
 
@@ -43,6 +44,7 @@ final class KafkaSink implements DeliverySink {
     /** Producer properties the sink sets itself. */
     static final Set<String> OWN_PROPERTIES = Set.of(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG,
             ProducerConfig.ACKS_CONFIG, ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG,
+            ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION,
             ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG);
 
     /**
@@ -144,6 +146,8 @@ final class KafkaSink implements DeliverySink {
         properties.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, config.getBootstrapServers());
         properties.put(ProducerConfig.ACKS_CONFIG, "all");
         properties.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, "true");
+        // KAFKA-19880: when a partition's first request fails and the second is taken, the first never is.
+        properties.put(ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION, "1");
         if (!properties.containsKey(ProducerConfig.MAX_REQUEST_SIZE_CONFIG)) {
             String largest = String.valueOf(DEFAULT_MAX_REQUEST_BYTES);
             properties.put(ProducerConfig.MAX_REQUEST_SIZE_CONFIG, largest);

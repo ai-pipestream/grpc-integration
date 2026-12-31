@@ -80,7 +80,8 @@ class KafkaSinkTest {
         assertThat(SinkRecord.parseFrom(sent.value()).getChange()).isEqualTo(delivery.getChange());
         Properties first = built.getFirst();
         assertThat(first).containsEntry("bootstrap.servers", "broker:9092").containsEntry("acks", "all")
-                .containsEntry("enable.idempotence", "true").containsEntry("compression.type", "zstd")
+                .containsEntry("enable.idempotence", "true")
+                .containsEntry("max.in.flight.requests.per.connection", "1").containsEntry("compression.type", "zstd")
                 .containsEntry("sasl.jaas.config", "secret");
     }
 
