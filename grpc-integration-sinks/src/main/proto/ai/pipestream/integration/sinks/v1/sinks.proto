@@ -82,7 +82,11 @@ message KafkaSinkSettings {
   string topic = 2;
   // Further producer properties (security.protocol, sasl.mechanism,
   // compression.type, ...). The sink sets acks=all, idempotence and the
-  // serializers itself; these keys are refused here.
+  // serializers itself; these keys are refused here. Without
+  // max.request.size the producer takes records of up to nearly 100 MiB, the
+  // most a broker accepts by default (socket.request.max.bytes), and
+  // buffer.memory is as large; the topic's max.message.bytes decides which
+  // of them are stored.
   map<string, string> properties = 3;
 }
 

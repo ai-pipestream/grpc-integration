@@ -49,6 +49,21 @@ jobs:
           save: 'true'
       - run: ./gradlew --no-daemon build
 
+  # The S3, Kafka and OKF sinks against RustFS and Apache Kafka in containers.
+  stores:
+    # The tests need the containers on the localhost of the job; not tried on the Forgejo runners.
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v6
+        with:
+          distribution: corretto
+          java-version: "25"
+      - uses: ./.github/actions/gradle-downloads
+      - run: ./scripts/stores-test.sh --no-daemon
+
   buf:
     runs-on: ubuntu-latest
     steps:

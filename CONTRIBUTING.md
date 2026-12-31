@@ -9,6 +9,7 @@ comments that pass lint, tests that do not need the internet.
 ```
 ./gradlew build          # unit tests + javadoc (-Xdoclint:all -Xwerror)
 buf lint                 # STANDARD + COMMENTS on every module in buf.yaml
+scripts/stores-test.sh   # after a change to a sink or an output store; needs Docker
 ```
 
 `buf` is not a Gradle plugin here (codegen stays protoc). Install from
