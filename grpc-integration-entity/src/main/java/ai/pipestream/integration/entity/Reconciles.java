@@ -148,6 +148,6 @@ final class Reconciles {
                         + " is a watch run: name one of its passes (PassRecorded.pass_run_id)")
                 : Status.FAILED_PRECONDITION.withDescription("run " + runId + " has begun no pass")
                         .asRuntimeException())
-                .orElseGet(() -> EntityErrors.notFound("run " + runId));
+                .orElseGet(() -> EntityErrors.noRun(runId));
     }
 }

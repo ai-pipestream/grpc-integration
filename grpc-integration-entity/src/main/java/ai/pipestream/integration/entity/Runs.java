@@ -155,7 +155,7 @@ final class Runs implements AutoCloseable {
      * @return the run, with its counts so far while it runs
      */
     Run current(String runId) {
-        Run stored = store.get(runId).orElseThrow(() -> EntityErrors.notFound("run " + runId));
+        Run stored = store.get(runId).orElseThrow(() -> EntityErrors.noRun(runId));
         return withActive(stored);
     }
 

@@ -15,9 +15,9 @@ import java.util.function.Function;
 /**
  * The event logs of the runs: frames are appended to the store and the
  * watchers of a run are woken, so {@code WatchRun} replays a log and then
- * follows it until the run's terminal frame. A log keeps at least its newest
- * frames, as many as it is told to; the older ones are pruned a batch at a
- * time as frames are appended, and a watcher that would miss one is refused.
+ * follows it until the run's terminal frame. Past the number of frames a log
+ * is told to keep, the oldest are pruned a batch at a time as frames are
+ * appended; {@link RunRetention} removes them by age. A watcher that would miss one is refused.
  */
 final class RunLog {
 
@@ -34,7 +34,7 @@ final class RunLog {
      * Creates the log over a store.
      *
      * @param store where the runs and their frames are kept
-     * @param frames the newest frames each log always keeps, from 1
+     * @param frames the newest frames each log keeps, from 1
      */
     RunLog(RunStore store, int frames) {
         if (frames < 1) {

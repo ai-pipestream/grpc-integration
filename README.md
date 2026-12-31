@@ -406,6 +406,7 @@ INTEGRATION_LEDGER_BATCH_SIZE=500                           # default 500
 INTEGRATION_CATALOG_JDBC_URL=jdbc:sqlite:/data/catalog.db   # unset: in memory
 INTEGRATION_RUN_JDBC_URL=jdbc:sqlite:/data/runs.db          # unset: in memory
 INTEGRATION_RUN_LOG_FRAMES=1000000                          # default 1000000
+INTEGRATION_RUN_RETENTION_SECONDS=604800                    # default 604800 (7 days)
 INTEGRATION_DELIVERIES_IN_FLIGHT=16                         # default 16
 INTEGRATION_PAYLOAD_JDBC_URL=jdbc:sqlite:/data/payloads.db  # unset: in memory
 INTEGRATION_SECRET_KEY=<32 random bytes, base64>            # required
@@ -427,9 +428,18 @@ while other calls to it wait. It is also the page size of `ListAssets` and
 `ListUndelivered`.
 
 `INTEGRATION_RUN_LOG_FRAMES` is how many of its newest frames each run's log
-always keeps. Older ones are pruned as the run logs more: `Run.first_sequence`
+keeps. Older ones are pruned as the run logs more: `Run.first_sequence`
 is the oldest frame left, and a `WatchRun` from before it is refused with
 OUT_OF_RANGE / `RUN_LOG_PRUNED`.
+
+`INTEGRATION_RUN_RETENTION_SECONDS` is how long the core keeps runs. An ended
+run is removed that long after it ended, with its log and the scope markers of
+its passes; naming it then answers NOT_FOUND. Of a run that goes on, such as a
+watch run, the frames logged longer ago are removed, all but the newest, and
+the markers of the passes that ended longer ago, so those can no longer be
+reconciled by `ReconcileEntities`. A run resumes from the checkpoint in the
+ledger, which this leaves alone. SQLite uses the space again for what comes
+next; the file does not shrink.
 
 `INTEGRATION_DELIVERIES_IN_FLIGHT` is how many deliveries of one sink binding
 may wait for their answers at once. A sink that reads the bytes of an entity
@@ -439,9 +449,9 @@ as many requests side by side. 1 delivers one row after another.
 The catalog seals the secrets of connections and sink bindings with
 `INTEGRATION_SECRET_KEY` (AES-256-GCM); it never returns them. The process
 does not start without the key, or with a port that is not a whole number
-from 0 to 65535, or with a ledger batch size, a number of run log frames or a
-number of deliveries in flight that is not a whole number of 1 or more, or with
-a transport setting it cannot use.
+from 0 to 65535, or with a ledger batch size, a number of run log frames, a run
+retention or a number of deliveries in flight that is not a whole number of 1
+or more, or with a transport setting it cannot use.
 
 ## MCP (Streamable HTTP)
 

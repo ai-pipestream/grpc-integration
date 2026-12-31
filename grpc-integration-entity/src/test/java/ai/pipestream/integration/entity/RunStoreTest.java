@@ -14,7 +14,11 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.InstantSource;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -45,12 +49,12 @@ class RunStoreTest {
         store.put(run("run-b", 20));
         store.append("run-a", completed("run-a"));
         store.append("run-a", completed("run-a"));
-        store.beginPass("run-a", "conn-1", 5);
+        store.beginPass("run-a", "run-a", "conn-1", 5);
         store.addMarker("run-a", marker("dropped", 5));
-        store.beginPass("run-a", "conn-1", 7);
+        store.beginPass("run-a", "run-a", "conn-1", 7);
         store.addMarker("run-a", marker("first", 7));
         store.addMarker("run-a", marker("second", 5));
-        store.beginPass("run-b-pass-1", "conn-2", 9);
+        store.beginPass("run-b-pass-1", "run-b", "conn-2", 9);
         store.addMergedScopes("run-a", List.of(EntityRef.getDefaultInstance(), SPACE));
         store.addMergedScopes("run-a", List.of(SPACE));
         store.addSweepingScope("run-a", SPACE);
@@ -111,6 +115,79 @@ class RunStoreTest {
                 .build());
     }
 
+    /**
+     * Removes what is older than day 10 of a run that ended on day 2, one
+     * that ended on day 11 and one that goes on since day 1.
+     */
+    private static void removeOld(RunStore store, AtomicReference<Instant> now) {
+        for (int day = 1; day <= 12; day++) {
+            now.set(day(day));
+            store.put(run("watch", 1));
+            store.append("watch", completed("watch"));
+            store.beginPass("watch-pass-" + day, "watch", "conn-1", day);
+            store.addMarker("watch-pass-" + day, marker("day " + day, day));
+        }
+        store.addMergedScopes("watch", List.of(SPACE));
+        now.set(day(1));
+        for (String id : List.of("old", "recent")) {
+            for (int frame = 0; frame < 5; frame++) {
+                store.append(id, completed(id));
+            }
+            store.beginPass(id, id, "conn-1", 1);
+            store.addMarker(id, marker("kept", 1));
+            store.addMergedScopes(id, List.of(SPACE));
+            store.addSweepingScope(id, SPACE);
+        }
+        store.put(ended("old", day(2)));
+        store.put(ended("recent", day(11)));
+        store.put(run("quiet", 1));
+        store.append("quiet", completed("quiet"));
+        store.append("quiet", completed("quiet"));
+
+        int calls = 1;
+        while (store.removeBefore(day(10), 3)) {
+            assertThat(calls++).as("calls").isLessThan(100);
+        }
+
+        assertThat(store.all()).extracting(Run::getRunId).containsExactlyInAnyOrder("watch", "recent", "quiet");
+        assertThat(store.get("old")).isEmpty();
+        assertThat(store.after("old", 0, 10)).isEmpty();
+        assertThat(store.pass("old")).isEmpty();
+        assertThat(store.mergedScopes("old")).isEmpty();
+        assertThat(store.sweepingScopes("old")).isEmpty();
+        assertThat(store.after("recent", 0, 10)).hasSize(5);
+        assertThat(store.pass("recent").orElseThrow().markers()).containsExactly(marker("kept", 1));
+        assertThat(store.after("quiet", 0, 10)).extracting(WatchRunResponse::getSequence).containsExactly(2L);
+        assertThat(store.after("watch", 0, 20)).extracting(WatchRunResponse::getSequence)
+                .containsExactly(10L, 11L, 12L);
+        assertThat(store.get("watch").orElseThrow().getFirstSequence()).isEqualTo(10);
+        assertThat(store.mergedScopes("watch")).containsExactly(SPACE);
+        // pass 9 was going on until pass 10 began on day 10, so it did not end before that day
+        assertThat(store.pass("watch-pass-8")).isEmpty();
+        for (int day = 9; day <= 12; day++) {
+            assertThat(store.pass("watch-pass-" + day).orElseThrow().markers())
+                    .containsExactly(marker("day " + day, day));
+        }
+
+        while (store.removeBefore(day(100), 3)) {
+            assertThat(calls++).as("calls").isLessThan(100);
+        }
+
+        assertThat(store.all()).extracting(Run::getRunId).containsExactlyInAnyOrder("watch", "quiet");
+        assertThat(store.after("watch", 0, 20)).extracting(WatchRunResponse::getSequence).containsExactly(12L);
+        assertThat(store.append("watch", completed("watch")).getSequence()).isEqualTo(13);
+        assertThat(store.pass("watch-pass-11")).isEmpty();
+        assertThat(store.pass("watch-pass-12")).isPresent();
+    }
+
+    private static Instant day(int day) {
+        return Instant.EPOCH.plus(Duration.ofDays(day));
+    }
+
+    private static Run ended(String id, Instant at) {
+        return ended(id).toBuilder().setFinishedAt(Timestamp.newBuilder().setSeconds(at.getEpochSecond())).build();
+    }
+
     private static Run ended(String id) {
         return run(id, 20).toBuilder().setState(RunState.RUN_STATE_COMPLETED).build();
     }
@@ -138,6 +215,25 @@ class RunStoreTest {
             assertThat(reopened.get("run-a").orElseThrow().getState()).isEqualTo(RunState.RUN_STATE_COMPLETED);
             prune(reopened);
             end(reopened);
+        }
+    }
+
+    @Test
+    void bothStoresRemoveWhatIsOlderThanATime() throws Exception {
+        AtomicReference<Instant> now = new AtomicReference<>();
+        InstantSource clock = now::get;
+        String url = "jdbc:sqlite:" + dir.resolve("runs.db");
+        try (RunStore memory = new MemoryRunStore(clock); RunStore sqlite = SqliteRunStore.open(url, clock)) {
+            removeOld(memory, now);
+            removeOld(sqlite, now);
+        }
+        try (Connection db = DriverManager.getConnection(url); Statement statement = db.createStatement()) {
+            for (String table : List.of("runs", "run_frames", "run_passes", "run_pass_markers", "run_merged_scopes",
+                    "run_sweeping_scopes")) {
+                String id = table.equals("run_pass_markers") ? "pass_run_id" : "run_id";
+                assertThat(statement.executeQuery("SELECT COUNT(*) FROM " + table + " WHERE " + id
+                        + " IN ('old', 'recent')").getInt(1)).as(table).isZero();
+            }
         }
     }
 
